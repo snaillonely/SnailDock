@@ -34,6 +34,8 @@ mod macos_appkit {
     }
     stubs! {
         pub(crate) fn lookup_bound_nswindow_ptr(_: u64) -> Option<usize> { None }
+        pub fn try_read_system_clipboard_text() -> Option<Option<String>> { None }
+        pub fn write_system_clipboard_text(_: &str) -> bool { false }
         pub fn stage_clipboard_image_to_temp() -> Option<PathBuf> { None }
         pub fn macos_prefers_reduced_motion() -> bool { false }
         pub fn macos_is_frontmost_this_app_bundle() -> bool { true }
@@ -379,54 +381,6 @@ fn parse_app_bundle_from_shell_exe(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-#[cfg(target_os = "macos")]
-fn parse_kern_procargs2_exec_path(raw: &[u8]) -> Option<PathBuf> {
-    if raw.len() <= 4 {
-        return None;
-    }
-    let tail = &raw[4..];
-    let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    let path_str = std::str::from_utf8(&tail[..nul]).ok()?;
-    (!path_str.is_empty()).then(|| PathBuf::from(path_str))
-}
-
-#[cfg(target_os = "macos")]
-fn pid_exec_path_via_procargs2(pid: libc::c_int) -> Option<PathBuf> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut size: libc::size_t = 0;
-    let probe = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let cap = if probe == 0 && size > 4 {
-        size.saturating_add(4096).min(1024 * 1024)
-    } else {
-        16 * 1024
-    };
-    let mut buf = vec![0u8; cap];
-    let mut len = buf.len() as libc::size_t;
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len <= 4 {
-        return None;
-    }
-    parse_kern_procargs2_exec_path(&buf[..len])
-}
-
 /// Resolve the `.app` bundle path of the parent process (used by slotted Tier 2 UI Workers under
 /// `<data_dir>/releases/` to locate the host `/Applications/SnailDock.app` bundle).
 ///
@@ -466,7 +420,8 @@ pub fn parent_app_bundle_path() -> Option<PathBuf> {
                 }
             }
         }
-        pid_exec_path_via_procargs2(ppid).and_then(|p| parse_app_bundle_from_shell_exe(&p))
+        macos_libproc::read_procargs2(ppid)
+            .and_then(|(exec_path, _)| parse_app_bundle_from_shell_exe(Path::new(&exec_path)))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -900,27 +855,19 @@ mod macos_libproc {
         (kids, info)
     }
 
-    pub(super) fn read_procargs2(pid: i32) -> Option<(String, Vec<String>)> {
-        if pid <= 0 {
+    pub(super) fn parse_procargs2(buf: &[u8]) -> Option<(String, Vec<String>)> {
+        if buf.len() <= 4 {
             return None;
         }
-        let mut mib = [CTL_KERN, KERN_PROCARGS2, pid];
-        let mut sc = |p: *mut u8, sz: &mut usize| unsafe {
-            sysctl(mib.as_mut_ptr(), 3, p.cast(), sz, ptr::null_mut(), 0) == 0 && *sz >= 4
-        };
-        let mut sz: size_t = 0;
-        if !sc(ptr::null_mut(), &mut sz) {
-            return None;
-        }
-        let mut buf = vec![0u8; sz.saturating_add(256).min(512 * 1024)];
-        let mut actual = buf.len();
-        if !sc(buf.as_mut_ptr(), &mut actual) {
-            return None;
-        }
-        buf.truncate(actual);
-        let argc = ne_i32(&buf, 0).clamp(0, 256) as usize;
-        let exec_end = 4 + buf[4..].iter().position(|&b| b == 0)?;
+        let argc = ne_i32(buf, 0).clamp(0, 256) as usize;
+        let exec_end = buf[4..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(buf.len(), |r| 4 + r);
         let exec_path = String::from_utf8_lossy(&buf[4..exec_end]).into_owned();
+        if exec_path.is_empty() {
+            return None;
+        }
         let mut pos = exec_end;
         while pos < buf.len() && buf[pos] == 0 {
             pos += 1;
@@ -938,6 +885,28 @@ mod macos_libproc {
             pos = end + 1;
         }
         Some((exec_path, argv))
+    }
+
+    pub(super) fn read_procargs2(pid: i32) -> Option<(String, Vec<String>)> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut mib = [CTL_KERN, KERN_PROCARGS2, pid];
+        let mut sc = |p: *mut u8, sz: &mut usize| unsafe {
+            sysctl(mib.as_mut_ptr(), 3, p.cast(), sz, ptr::null_mut(), 0) == 0 && *sz > 4
+        };
+        let mut sz: size_t = 0;
+        let cap = if sc(ptr::null_mut(), &mut sz) {
+            sz.saturating_add(4096).min(1024 * 1024)
+        } else {
+            16 * 1024
+        };
+        let mut buf = vec![0u8; cap];
+        let mut actual = buf.len();
+        if !sc(buf.as_mut_ptr(), &mut actual) {
+            return None;
+        }
+        parse_procargs2(&buf[..actual])
     }
 
     pub(super) fn read_pid_cwd(pid: i32) -> Option<String> {
@@ -2080,16 +2049,14 @@ mod tests {
             let mut raw = 1i32.to_ne_bytes().to_vec();
             raw.extend_from_slice(b"/Applications/SnailDock.app/Contents/MacOS/snaildock\0/Applications/SnailDock.app/Contents/MacOS/snaildock\0");
             assert_eq!(
-                parse_kern_procargs2_exec_path(&raw),
-                Some(PathBuf::from(
-                    "/Applications/SnailDock.app/Contents/MacOS/snaildock"
-                ))
+                macos_libproc::parse_procargs2(&raw).map(|(p, _)| p),
+                Some("/Applications/SnailDock.app/Contents/MacOS/snaildock".to_string())
             );
-            assert!(parse_kern_procargs2_exec_path(&[1, 0, 0, 0]).is_none());
-            assert!(parse_kern_procargs2_exec_path(&[1, 0, 0, 0, 0]).is_none());
-            let self_path = pid_exec_path_via_procargs2(std::process::id() as libc::c_int)
+            assert!(macos_libproc::parse_procargs2(&[1, 0, 0, 0]).is_none());
+            assert!(macos_libproc::parse_procargs2(&[1, 0, 0, 0, 0]).is_none());
+            let (self_path, _) = macos_libproc::read_procargs2(std::process::id() as i32)
                 .expect("KERN_PROCARGS2 must resolve current test binary path");
-            assert!(self_path.is_file());
+            assert!(Path::new(&self_path).is_file());
         }
         let _ = fs::remove_dir_all(&base);
     }

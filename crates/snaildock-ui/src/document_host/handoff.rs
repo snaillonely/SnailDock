@@ -24,12 +24,7 @@ pub fn char_offset_to_utf8_byte(text: &str, char_offset: usize) -> usize {
 
 /// Convert a UTF-8 byte offset into a Unicode scalar (`char`) offset for legacy rollback compatibility.
 pub fn utf8_byte_to_char_offset(text: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(text.len());
-    let mut safe = clamped;
-    while safe > 0 && !text.is_char_boundary(safe) {
-        safe -= 1;
-    }
-    text[..safe].chars().count()
+    text[..text.floor_char_boundary(byte_offset)].chars().count()
 }
 
 pub fn newline_to_str(nl: NewlineStyle) -> &'static str {
@@ -222,18 +217,6 @@ pub struct RestoredHandoffDocument {
     pub last_confirmed_save_op: Option<u64>,
 }
 
-fn parse_digest_hex(hex: &str) -> Option<ContentDigest> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
-        let s = std::str::from_utf8(chunk).ok()?;
-        out[i] = u8::from_str_radix(s, 16).ok()?;
-    }
-    Some(ContentDigest(out))
-}
-
 /// Extract handoff state for a specific `window_id`, preferring `SECTION_DOCUMENT_WORKBENCH_V2`
 /// and gracefully falling back to legacy `SECTION_DECK_DRAFTS` (Old → New upgrade).
 ///
@@ -266,7 +249,7 @@ pub fn extract_window_handoff(
                 raw_byte_len: s.base_disk_size as usize,
                 truncated: false,
             };
-            let base_disk_version = parse_digest_hex(&s.base_disk_digest_hex).map(|digest| {
+            let base_disk_version = ContentDigest::from_hex(&s.base_disk_digest_hex).map(|digest| {
                 DiskVersion {
                     mtime_ns: s.base_disk_mtime_ns,
                     byte_len: s.base_disk_size,

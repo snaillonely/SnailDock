@@ -1577,7 +1577,7 @@ impl DocumentWorkbench {
         }
         if let Some(ref mut mv) = self.markdown_view {
             for cam_h in &restored.diagram_cameras {
-                if let Some(dig) = parse_digest_hex_64(&cam_h.digest_hex) {
+                if let Some(dig) = ContentDigest::from_hex(&cam_h.digest_hex) {
                     mv.diagram_cameras.insert(
                         (NodeId(cam_h.node_id), dig),
                         DiagramCamera {
@@ -1594,18 +1594,6 @@ impl DocumentWorkbench {
         }
         true
     }
-}
-
-fn parse_digest_hex_64(hex: &str) -> Option<ContentDigest> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
-        let s = std::str::from_utf8(chunk).ok()?;
-        out[i] = u8::from_str_radix(s, 16).ok()?;
-    }
-    Some(ContentDigest(out))
 }
 
 fn non_colliding_sibling_path(orig: &Path, suffix: &str) -> PathBuf {

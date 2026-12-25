@@ -13,8 +13,8 @@ use snaildock_domain::{
 };
 use snaildock_platform::verify_macos_app_bundle_signature_and_arch as verify_app_bundle;
 use snaildock_sys::{
-    monotonic_ms, sha256_file_hex, sign_bytes_ed25519_dev, verify_manifest_with_trusted_keys,
-    ReleaseSlotStore,
+    is_dev_update_override_enabled, monotonic_ms, sha256_file_hex, sign_bytes_ed25519_dev,
+    verify_manifest_with_trusted_keys, ReleaseSlotStore,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -148,31 +148,20 @@ fn ensure_https(url: &str, pfx: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn is_dev_local_update_enabled() -> bool {
-    let v = env_nonempty("SNAILDOCK_ALLOW_DEV_LOCAL_UPDATE");
-    v.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
 pub fn validate_sha256_hex(raw: Option<&str>) -> Result<String> {
     let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         bail!("更新清单缺少必需的 SHA-256 校验摘要（已拒绝未校验安装包）");
     };
-    if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let Some(bytes) = snaildock_domain::decode_hex_32(t) else {
         bail!(
             "更新清单 SHA-256 格式非法（需要 64 位十六进制，实际长度 {}）",
             t.len()
         );
-    }
-    Ok(t.to_ascii_lowercase())
+    };
+    Ok(snaildock_domain::encode_hex_lower(&bytes))
 }
 
-fn host_release_arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x86_64"
-    }
-}
+use snaildock_domain::host_release_arch;
 
 fn validate_manifest_arch(arch: Option<&str>) -> Result<()> {
     let Some(a) = arch.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -227,7 +216,7 @@ pub fn select_preferred_hot_update(
 }
 
 pub fn discover_local_staging_app(project_paths: &[String]) -> Option<AvailableHotUpdate> {
-    is_dev_local_update_enabled()
+    is_dev_update_override_enabled()
         .then(|| discover_local_dev_staging_app_impl(project_paths, true))
         .flatten()
 }
@@ -893,7 +882,7 @@ pub fn download_and_stage_remote_update_verified_with_options(
                     on_progress(downloaded, total);
                 }
                 f.flush()?;
-                Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+                Ok(snaildock_domain::encode_hex_lower(&h.finalize()))
             })();
             let act = match stream_res {
                 Ok(act) => act,
@@ -1094,7 +1083,7 @@ pub fn stage_immutable_release_slot_with_signed_manifest(
 
     // 3. Explicit local-dev fallback ONLY when permitted (never allowed to forge publisher trust
     // for remote releases in production builds).
-    if !allow_dev_resign || (!cfg!(debug_assertions) && !is_dev_local_update_enabled()) {
+    if !allow_dev_resign || (!cfg!(debug_assertions) && !is_dev_update_override_enabled()) {
         bail!(
             "missing publisher-signed latest-v2.json + latest-v2.json.sig for v{version}; refusing to locally fabricate a dev Ed25519 signature"
         );
@@ -1371,7 +1360,7 @@ mod tests {
             .iter()
             .map(|s| tmp.join(s).to_string_lossy().into())
             .collect();
-        if !is_dev_local_update_enabled() {
+        if !is_dev_update_override_enabled() {
             assert!(discover_local_staging_app(&paths).is_none());
         }
         let c = discover_local_dev_staging_app_impl(&paths, false).unwrap();

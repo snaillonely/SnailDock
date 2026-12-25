@@ -5,23 +5,27 @@ use crate::{CtlRequest, CtlResponse, HookEnvelope, OrchestrationStoreFile, Setti
 pub const CORED_PROTOCOL_VERSION: u32 = 1;
 pub const CORED_HANDOFF_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CoredMediaMode {
+pub enum MediaViewerMode {
     Image,
     Video,
     Audio,
     RawDocument,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoredMediaColors {
+pub type CoredMediaMode = MediaViewerMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PreviewThemeColors {
     pub bg: u32,
     pub fg: u32,
     pub card_bg: u32,
     pub accent: u32,
     pub muted: u32,
 }
+
+pub type CoredMediaColors = PreviewThemeColors;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerializedMediaGrant {

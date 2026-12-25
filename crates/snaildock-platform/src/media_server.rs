@@ -11,9 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use snaildock_domain::{
-    CoredMediaColors, CoredMediaMode, CoredRequest, CoredResponse, SerializedMediaGrant,
-};
+use snaildock_domain::{CoredRequest, CoredResponse, SerializedMediaGrant};
+pub use snaildock_domain::{MediaViewerMode, PreviewThemeColors};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 const TPL_STATUS: &str = include_str!("../../../assets/templates/status.html");
@@ -26,69 +25,6 @@ const SEG_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 const DEFAULT_ERR_COLORS: [&str; 5] = ["#16171f", "#e5e7ef", "#1e202b", "#58a6ff", "#8b95a7"];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreviewThemeColors {
-    pub bg: u32,
-    pub fg: u32,
-    pub card_bg: u32,
-    pub accent: u32,
-    pub muted: u32,
-}
-
-impl From<PreviewThemeColors> for CoredMediaColors {
-    fn from(c: PreviewThemeColors) -> Self {
-        Self {
-            bg: c.bg,
-            fg: c.fg,
-            card_bg: c.card_bg,
-            accent: c.accent,
-            muted: c.muted,
-        }
-    }
-}
-
-impl From<CoredMediaColors> for PreviewThemeColors {
-    fn from(c: CoredMediaColors) -> Self {
-        Self {
-            bg: c.bg,
-            fg: c.fg,
-            card_bg: c.card_bg,
-            accent: c.accent,
-            muted: c.muted,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaViewerMode {
-    Image,
-    Video,
-    Audio,
-    RawDocument,
-}
-
-impl From<MediaViewerMode> for CoredMediaMode {
-    fn from(m: MediaViewerMode) -> Self {
-        match m {
-            MediaViewerMode::Image => Self::Image,
-            MediaViewerMode::Video => Self::Video,
-            MediaViewerMode::Audio => Self::Audio,
-            MediaViewerMode::RawDocument => Self::RawDocument,
-        }
-    }
-}
-
-impl From<CoredMediaMode> for MediaViewerMode {
-    fn from(m: CoredMediaMode) -> Self {
-        match m {
-            CoredMediaMode::Image => Self::Image,
-            CoredMediaMode::Video => Self::Video,
-            CoredMediaMode::Audio => Self::Audio,
-            CoredMediaMode::RawDocument => Self::RawDocument,
-        }
-    }
-}
 
 type CacheKey = (
     Option<PathBuf>,
@@ -570,8 +506,8 @@ impl LocalMediaServer {
                 window_id: window,
                 project_root: project_root.map(|p| p.to_string_lossy().into_owned()),
                 file_path: file_path.to_string_lossy().into_owned(),
-                mode: mode.into(),
-                colors: colors.into(),
+                mode,
+                colors,
             };
             if let Some(CoredResponse::MediaGranted { url, .. }) = send_cored_media_rpc(&sock, &req)
             {

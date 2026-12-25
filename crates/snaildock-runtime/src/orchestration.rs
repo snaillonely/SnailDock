@@ -841,11 +841,7 @@ pub fn collect_local_pr_git_evidence(
         .map_err(|e| format!("采集 PR diff 内容失败（{range}）：{e}"))?;
     const CAP: usize = 256 * 1024;
     if diff.len() > CAP {
-        let mut end = CAP;
-        while end > 0 && !diff.is_char_boundary(end) {
-            end -= 1;
-        }
-        diff.truncate(end);
+        diff.truncate(diff.floor_char_boundary(CAP));
         diff.push_str("\n... [diff truncated at 256 KiB]\n");
     }
     Ok((head, files, stat, diff))

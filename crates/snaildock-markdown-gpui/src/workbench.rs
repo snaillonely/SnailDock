@@ -285,29 +285,9 @@ impl MarkdownViewState {
         }
     }
 
-    /// Compute `(word_or_cjk_count, estimated_reading_minutes, diagnostic_count)` for status bar.
+    /// Return `(word_or_cjk_count, estimated_reading_minutes, diagnostic_count)` for status bar,
+    /// reusing the AST-projected statistics computed once during `parse_markdown_snapshot`.
     pub fn document_stats(&self) -> (usize, usize, usize) {
-        let txt = self.doc.text_projection.text.as_str();
-        let mut units = 0usize;
-        let mut in_word = false;
-        for ch in txt.chars() {
-            let is_cjk = matches!(
-                ch as u32,
-                0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x30FF | 0xAC00..=0xD7AF
-            );
-            if is_cjk {
-                units += 1;
-                in_word = false;
-            } else if ch.is_alphanumeric() {
-                if !in_word {
-                    units += 1;
-                    in_word = true;
-                }
-            } else {
-                in_word = false;
-            }
-        }
-        let mins = ((units + 249) / 250).max(usize::from(units > 0));
         let math_errs = self.equation_cache.values().filter(|r| r.is_err()).count()
             + self
                 .inline_math_cache
@@ -316,7 +296,7 @@ impl MarkdownViewState {
                 .count();
         let diag_errs = self.diagram_cache.values().filter(|r| r.is_err()).count();
         let total_diags = self.doc.diagnostics.len() + math_errs + diag_errs;
-        (units, mins, total_diags)
+        (self.doc.word_count, self.doc.read_minutes, total_diags)
     }
 
     /// Ensure code syntax highlighting, RaTeX math, and Merman diagrams are prepared for current theme.

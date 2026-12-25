@@ -59,8 +59,8 @@ pub use snaildock_sys::{
 };
 pub use updater::{
     check_remote_hot_update_with_proxy, compare_semver, discover_local_staging_app,
-    download_and_stage_remote_update_verified_with_options, is_dev_local_update_enabled,
-    parse_release_manifest_v2_verified, resolved_update_repo, select_preferred_hot_update,
+    download_and_stage_remote_update_verified_with_options, parse_release_manifest_v2_verified,
+    resolved_update_repo, select_preferred_hot_update,
     stage_immutable_release_slot_with_signed_manifest, validate_sha256_hex, AvailableHotUpdate,
     UpdateProxy, DEFAULT_GITHUB_UPDATE_REPO,
 };

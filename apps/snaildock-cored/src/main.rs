@@ -15,68 +15,27 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use snaildock_domain::{
-    build_ctl_guide_json, CoredCtlIdentityRecord, CoredPendingCtlDelivery, CoredRequest,
-    CoredResponse, CoredSequencedHook, CtlCommand, CtlRequest, CtlResponse, HookEnvelope,
-    OrchestrationStoreFile, SerializedMediaGrant, Settings, WorktreeStoreFile,
+    build_ctl_guide_json, sha256_hex_bytes, CoredCtlIdentityRecord, CoredPendingCtlDelivery,
+    CoredRequest, CoredResponse, CoredSequencedHook, CtlCommand, CtlRequest, CtlResponse,
+    HookEnvelope, OrchestrationStoreFile, SerializedMediaGrant, Settings, WorktreeStoreFile,
     CORED_HANDOFF_SCHEMA_VERSION, CORED_PROTOCOL_VERSION, CTL_PROTOCOL_VERSION,
 };
-use snaildock_platform::{HostedMediaServer, MediaViewerMode, PreviewThemeColors};
+use snaildock_platform::HostedMediaServer;
 use snaildock_runtime::OrchestrationWaitHub;
 use snaildock_storage::SnailDockStorage;
 use snaildock_sys::{
-    cored_socket_path, ctl_socket_path, hook_socket_path, monotonic_ms, recv_fds_with_payload,
-    send_fds_with_payload, write_atomic_durable,
+    cored_socket_path, ctl_socket_path, daemonize_double_fork, decode_lz4_handoff_json,
+    drain_wake_pipe as drain_pipe, encode_lz4_handoff_json, hook_socket_path, make_wake_pipe,
+    monotonic_ms, preflight_daemon_self_check, recv_fds_with_payload, send_fds_with_payload,
+    set_fd_cloexec as cloexec, signal_wake_pipe as signal_pipe, write_atomic_durable,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const VER: &str = env!("CARGO_PKG_VERSION");
 const MAX_HOOK_RING: usize = 2048;
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const HANDOFF_MAGIC: &[u8; 4] = b"SCRD";
-
-fn cloexec(fd: RawFd) {
-    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-}
-
-fn make_wake_pipe() -> (RawFd, RawFd) {
-    let mut fds = [-1i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
-        for fd in fds {
-            cloexec(fd);
-            unsafe {
-                let fl = libc::fcntl(fd, libc::F_GETFL, 0);
-                if fl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
-            }
-        }
-        (fds[0], fds[1])
-    } else {
-        (-1, -1)
-    }
-}
-
-fn signal_pipe(wr: RawFd) {
-    if wr >= 0 {
-        let b = [1u8; 1];
-        let _ = unsafe { libc::write(wr, b.as_ptr().cast(), 1) };
-    }
-}
-
-fn drain_pipe(rd: RawFd) {
-    if rd >= 0 {
-        let mut buf = [0u8; 64];
-        while unsafe { libc::read(rd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
-    }
-}
-
-fn sha256_hex(input: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(input.as_bytes());
-    format!("{:x}", h.finalize())
-}
 
 #[derive(Serialize, Deserialize)]
 struct CoredHandoffState {
@@ -211,7 +170,7 @@ impl CoredState {
         if raw.is_empty() {
             return None;
         }
-        let hash = sha256_hex(raw);
+        let hash = sha256_hex_bytes(raw.as_bytes());
         let map = self.ctl_identities.lock();
         map.get(&hash).or_else(|| map.get(raw)).cloned()
     }
@@ -417,65 +376,23 @@ fn handle_ctl_conn(st: Arc<CoredState>, mut stream: UnixStream) {
 }
 
 fn preflight_cored_binary(binary: &Path, expected_version: Option<&str>) -> Result<()> {
-    ensure!(
-        binary.is_file(),
-        "cored target binary does not exist: {}",
-        binary.display()
-    );
-    let out = Command::new(binary)
-        .arg("--self-check")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to run --self-check on {}", binary.display()))?;
-    ensure!(
-        out.status.success(),
-        "cored --self-check failed ({}): {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("invalid cored --self-check JSON")?;
-    ensure!(v["ok"] == true, "cored --self-check ok != true");
-    ensure!(
-        v["protocol_version"].as_u64() == Some(CORED_PROTOCOL_VERSION as u64),
-        "cored protocol_version mismatch"
-    );
-    ensure!(
-        v["handoff_schema_version"].as_u64() == Some(CORED_HANDOFF_SCHEMA_VERSION as u64),
-        "cored handoff_schema_version mismatch"
-    );
-    if let Some(exp) = expected_version.filter(|s| !s.trim().is_empty()) {
-        let got = v["version"].as_str().unwrap_or("");
-        ensure!(
-            got == exp,
-            "cored version mismatch: expected '{exp}', got '{got}'"
-        );
-    }
-    Ok(())
+    preflight_daemon_self_check(
+        "cored",
+        binary,
+        CORED_PROTOCOL_VERSION,
+        "handoff_schema_version",
+        CORED_HANDOFF_SCHEMA_VERSION,
+        expected_version,
+    )
 }
 
 fn encode_handoff(st: &CoredHandoffState) -> Result<Vec<u8>> {
-    let raw = serde_json::to_vec(st).context("serialize CoredHandoffState")?;
-    let comp = lz4_flex::compress_prepend_size(&raw);
-    let mut out = Vec::with_capacity(8 + comp.len());
-    out.extend_from_slice(HANDOFF_MAGIC);
-    out.extend_from_slice(&CORED_HANDOFF_SCHEMA_VERSION.to_be_bytes());
-    out.extend_from_slice(&comp);
-    Ok(out)
+    encode_lz4_handoff_json(HANDOFF_MAGIC, CORED_HANDOFF_SCHEMA_VERSION, st)
 }
 
 fn decode_handoff(bytes: &[u8]) -> Result<CoredHandoffState> {
-    ensure!(bytes.len() >= 12, "cored handoff payload too short");
-    ensure!(&bytes[..4] == HANDOFF_MAGIC, "invalid cored handoff magic");
-    let ver = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-    ensure!(
-        ver == CORED_HANDOFF_SCHEMA_VERSION,
-        "unsupported cored handoff schema version {ver}"
-    );
-    let raw = lz4_flex::decompress_size_prepended(&bytes[8..])
-        .context("decompress CoredHandoffState")?;
     let state: CoredHandoffState =
-        serde_json::from_slice(&raw).context("deserialize CoredHandoffState")?;
+        decode_lz4_handoff_json("cored", HANDOFF_MAGIC, CORED_HANDOFF_SCHEMA_VERSION, bytes)?;
     ensure!(
         state.schema_version == CORED_HANDOFF_SCHEMA_VERSION,
         "inner cored handoff schema mismatch"
@@ -862,8 +779,8 @@ fn dispatch_rpc(st: &Arc<CoredState>, req: CoredRequest) -> CoredResponse {
                 window_id,
                 project_root.as_deref().map(Path::new),
                 Path::new(&file_path),
-                MediaViewerMode::from(mode),
-                PreviewThemeColors::from(colors),
+                mode,
+                colors,
             );
             CoredResponse::MediaGranted {
                 url,
@@ -1042,28 +959,7 @@ fn run_fresh(
     daemonize: bool,
 ) -> Result<()> {
     if daemonize {
-        for first in [true, false] {
-            let p = unsafe { libc::fork() };
-            ensure!(p >= 0, "cored daemonize fork failed");
-            if p > 0 {
-                std::process::exit(0);
-            }
-            if first {
-                ensure!(unsafe { libc::setsid() } >= 0, "cored setsid failed");
-            }
-        }
-        let _ = env::set_current_dir("/");
-        unsafe {
-            let dn = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-            if dn >= 0 {
-                for fd in [0, 1, 2] {
-                    libc::dup2(dn, fd);
-                }
-                if dn > 2 {
-                    libc::close(dn);
-                }
-            }
-        }
+        daemonize_double_fork("cored")?;
     }
 
     fs::create_dir_all(&data_dir)?;

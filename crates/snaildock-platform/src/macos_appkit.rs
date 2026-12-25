@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker};
+use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
     NSApplicationActivationOptions as ActOpt, NSBitmapImageFileType, NSBitmapImageRep,
@@ -355,13 +355,52 @@ fn ensure_observers_registered() {
     });
 }
 
+fn try_general_pasteboard() -> Option<Retained<NSPasteboard>> {
+    unsafe { msg_send![NSPasteboard::class(), generalPasteboard] }
+}
+
+fn read_pasteboard_plain_text(pb: &NSPasteboard) -> Option<String> {
+    for ty in ["public.utf8-plain-text", "NSStringPboardType"] {
+        if let Some(s) = pb.stringForType(&ns(ty)) {
+            let txt = s.to_string();
+            if !txt.is_empty() {
+                return Some(txt);
+            }
+        }
+    }
+    None
+}
+
+fn write_pasteboard_plain_text(pb: &NSPasteboard, text: &str) -> bool {
+    pb.clearContents();
+    pb.setString_forType(&ns(text), &ns("public.utf8-plain-text"))
+}
+
+/// Read UTF-8 plain text directly from macOS `NSPasteboard::generalPasteboard()`.
+///
+/// Returns `Some(Some(text))` when the system pasteboard contains non-empty plain text,
+/// `Some(None)` when the system pasteboard is accessible but currently holds no plain text
+/// (e.g. empty or image-only), or `None` when the pasteboard service is unreachable (e.g.
+/// restricted sandbox or non-macOS). `NSPasteboard` talks directly to `pbs` over XPC without
+/// initializing `NSApplication` or connecting to WindowServer, so Tier 2 UI Workers can read
+/// external-app clipboard contents synchronously without acquiring a Dock icon.
+pub fn try_read_system_clipboard_text() -> Option<Option<String>> {
+    let pb = try_general_pasteboard()?;
+    Some(read_pasteboard_plain_text(&pb))
+}
+
+/// Write UTF-8 plain text directly to macOS `NSPasteboard::generalPasteboard()`.
+pub fn write_system_clipboard_text(text: &str) -> bool {
+    let Some(pb) = try_general_pasteboard() else {
+        return false;
+    };
+    write_pasteboard_plain_text(&pb, text)
+}
+
 pub fn stage_clipboard_image_to_temp() -> Option<PathBuf> {
     let _mtm = MainThreadMarker::new()?;
-    let pb = NSPasteboard::generalPasteboard();
-    if pb
-        .stringForType(&ns("public.utf8-plain-text"))
-        .is_some_and(|s| !s.is_empty())
-    {
+    let pb = try_general_pasteboard()?;
+    if read_pasteboard_plain_text(&pb).is_some() {
         return None;
     }
     let png = pb.dataForType(&ns("public.png")).or_else(|| {
@@ -990,4 +1029,50 @@ pub fn macos_reveal_hidden_fullscreen_windows_background() {
         w.orderBack(None);
         w.setAnimationBehavior(Anim::Default);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_pasteboard_plain_text_roundtrip_and_external_overwrite() {
+        let pb: Option<Retained<NSPasteboard>> =
+            unsafe { msg_send![NSPasteboard::class(), pasteboardWithUniqueName] };
+        let Some(pb) = pb else {
+            assert_eq!(try_read_system_clipboard_text(), None);
+            assert!(!write_system_clipboard_text("sandbox-fallback"));
+            return;
+        };
+        assert_eq!(read_pasteboard_plain_text(&pb), None);
+
+        assert!(write_pasteboard_plain_text(&pb, "in-app copied text"));
+        assert_eq!(
+            read_pasteboard_plain_text(&pb).as_deref(),
+            Some("in-app copied text")
+        );
+
+        // Simulate external macOS app overwriting pasteboard with UTF-8 plain text.
+        pb.clearContents();
+        assert!(pb.setString_forType(
+            &ns("从外部浏览器或微信复制的文字 🚀"),
+            &ns("public.utf8-plain-text")
+        ));
+        assert_eq!(
+            read_pasteboard_plain_text(&pb).as_deref(),
+            Some("从外部浏览器或微信复制的文字 🚀")
+        );
+
+        // Simulate legacy app writing NSStringPboardType only.
+        pb.clearContents();
+        assert!(pb.setString_forType(&ns("legacy app text"), &ns("NSStringPboardType")));
+        assert_eq!(
+            read_pasteboard_plain_text(&pb).as_deref(),
+            Some("legacy app text")
+        );
+
+        // Clearing pasteboard (or image-only pasteboard) must return None, never stale text.
+        pb.clearContents();
+        assert_eq!(read_pasteboard_plain_text(&pb), None);
+    }
 }

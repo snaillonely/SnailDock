@@ -1248,8 +1248,6 @@ fn assign_stable_ids_rec(
     parent_hash: u64,
     occ: &mut std::collections::HashMap<(u8, u64), u32>,
 ) {
-    use sha2::{Digest, Sha256};
-
     for blk in blocks.iter_mut() {
         let (kind_tag, fingerprint_str): (u8, String) = match &blk.kind {
             BlockKind::Paragraph(inlines) => (1, inlines_plain_text(inlines)),
@@ -1281,20 +1279,18 @@ fn assign_stable_ids_rec(
             BlockKind::Unsupported { reason, .. } => (13, reason.clone()),
         };
 
-        let mut h = Sha256::new();
-        h.update(parent_hash.to_le_bytes());
-        h.update([kind_tag]);
-        h.update(fingerprint_str.as_bytes());
-        let d = h.finalize();
+        let d = ContentDigest::from_parts(&[
+            &parent_hash.to_le_bytes(),
+            &[kind_tag],
+            fingerprint_str.as_bytes(),
+        ])
+        .0;
         let fp64 = u64::from_le_bytes(d[..8].try_into().unwrap());
         let count = occ.entry((kind_tag, fp64)).or_insert(0);
         let cur_occ = *count;
         *count += 1;
 
-        let mut h2 = Sha256::new();
-        h2.update(fp64.to_le_bytes());
-        h2.update(cur_occ.to_le_bytes());
-        let d2 = h2.finalize();
+        let d2 = ContentDigest::from_parts(&[&fp64.to_le_bytes(), &cur_occ.to_le_bytes()]).0;
         let stable_raw = u64::from_le_bytes(d2[..8].try_into().unwrap()).max(1);
         blk.id = NodeId(stable_raw);
 

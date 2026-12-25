@@ -102,12 +102,40 @@ impl TrustedWorktreeConfigs {
     }
 }
 
-pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(64);
-    Sha256::digest(bytes)
-        .into_iter()
-        .for_each(|b| _ = write!(out, "{b:02x}"));
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
     out
+}
+
+pub fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let t = hex.trim();
+    if t.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in t.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    encode_hex_lower(&sha256_bytes(bytes))
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    sha256_hex_bytes(input.as_bytes())
 }
 
 pub fn discover_worktree_config_manifest(repo_root: &Path) -> Option<WorktreeConfigManifest> {

@@ -1,6 +1,10 @@
 use gpui::{rgb, rgba, FontStyle, FontWeight, Hsla, SharedString};
 use snaildock_code::TokenKind;
 
+pub fn hex_with_alpha(hex_rgb: u32, alpha: f32) -> Hsla {
+    rgba((hex_rgb << 8) | (alpha.clamp(0.0, 1.0) * 255.0).round() as u32).into()
+}
+
 /// Complete theme specification for `CodeSurface` & JSON panels, constructed by the host
 /// from `ThemePalette` (zero hardcoded hex literals inside UI production crates).
 #[derive(Debug, Clone)]
@@ -63,10 +67,6 @@ impl CodeTheme {
         font_size_px: f32,
         ui_scale: f32,
     ) -> Self {
-        let with_alpha = |hex: u32, a: f32| -> Hsla {
-            let alpha_u8 = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
-            rgba((hex << 8) | alpha_u8).into()
-        };
         let fs = font_size_px.clamp(9.0, 28.0);
         let lh = (fs * 1.52).round().max(15.0);
         Self {
@@ -77,8 +77,8 @@ impl CodeTheme {
             card_bg: rgb(card_bg).into(),
             row_hover_bg: rgb(row_hover_bg).into(),
             row_active_bg: rgb(row_active_bg).into(),
-            border_subtle: with_alpha(border_subtle, 0.72),
-            border_active: with_alpha(border_active, 0.85),
+            border_subtle: hex_with_alpha(border_subtle, 0.72),
+            border_active: hex_with_alpha(border_active, 0.85),
             text_primary: rgb(text_primary).into(),
             text_secondary: rgb(text_secondary).into(),
             text_muted: rgb(text_muted).into(),
@@ -89,12 +89,12 @@ impl CodeTheme {
             purple: rgb(purple).into(),
             cyan: rgb(cyan).into(),
             info: rgb(info).into(),
-            selection_bg: with_alpha(accent, if is_light { 0.24 } else { 0.34 }),
-            search_match_bg: with_alpha(warning, if is_light { 0.28 } else { 0.24 }),
-            active_match_bg: with_alpha(warning, if is_light { 0.56 } else { 0.48 }),
-            bracket_match_bg: with_alpha(cyan, if is_light { 0.22 } else { 0.26 }),
-            fold_badge_bg: with_alpha(accent, 0.16),
-            indent_guide: with_alpha(border_subtle, 0.45),
+            selection_bg: hex_with_alpha(accent, if is_light { 0.24 } else { 0.34 }),
+            search_match_bg: hex_with_alpha(warning, if is_light { 0.28 } else { 0.24 }),
+            active_match_bg: hex_with_alpha(warning, if is_light { 0.56 } else { 0.48 }),
+            bracket_match_bg: hex_with_alpha(cyan, if is_light { 0.22 } else { 0.26 }),
+            fold_badge_bg: hex_with_alpha(accent, 0.16),
+            indent_guide: hex_with_alpha(border_subtle, 0.45),
             font_family: font_family.into(),
             font_size_px: fs,
             line_height_px: lh,

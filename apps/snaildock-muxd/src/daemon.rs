@@ -2,7 +2,6 @@ use std::ffi::CString;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::{fs::OpenOptionsExt, fs::PermissionsExt, io::*, net::*};
 use std::panic::{catch_unwind, AssertUnwindSafe as AUW};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{Ordering::*, *};
 use std::sync::mpsc::{self, TrySendError::*};
 use std::{
@@ -16,7 +15,12 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use snaildock_sys::{file_build_signature, format_muxd_build_id, try_flock_exclusive};
+use snaildock_sys::{
+    clear_fd_cloexec as clear_cloexec, daemonize_double_fork, decode_lz4_handoff_postcard,
+    drain_wake_pipe as drain_pipe, encode_lz4_handoff_postcard, file_build_signature,
+    format_muxd_build_id, make_wake_pipe, preflight_daemon_self_check, set_fd_cloexec as cloexec,
+    signal_wake_pipe as signal_pipe, try_flock_exclusive,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use snaildock_terminal::mux_protocol::{
@@ -57,41 +61,6 @@ type JH = io::Result<thread::JoinHandle<()>>;
 
 fn spawn_t(n: impl Into<String>, f: impl FnOnce() + Send + 'static) -> JH {
     thread::Builder::new().name(n.into()).spawn(f)
-}
-fn cloexec(fd: RawFd) {
-    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-}
-fn clear_cloexec(fd: RawFd) {
-    unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
-}
-fn make_wake_pipe() -> (RawFd, RawFd) {
-    let mut fds = [-1i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
-        for fd in fds {
-            cloexec(fd);
-            unsafe {
-                let fl = libc::fcntl(fd, libc::F_GETFL, 0);
-                if fl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
-            }
-        }
-        (fds[0], fds[1])
-    } else {
-        (-1, -1)
-    }
-}
-fn signal_pipe(wr: RawFd) {
-    if wr >= 0 {
-        let b = [1u8; 1];
-        let _ = unsafe { libc::write(wr, b.as_ptr().cast(), 1) };
-    }
-}
-fn drain_pipe(rd: RawFd) {
-    if rd >= 0 {
-        let mut buf = [0u8; 64];
-        while unsafe { libc::read(rd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
-    }
 }
 #[derive(Serialize, Deserialize)]
 struct AdoptedMuxSession {
@@ -1000,63 +969,21 @@ fn spawn_pty_reader_thread(st: &Arc<DaemonState>, s: &Arc<ManagedMuxSession>, fd
     }
 }
 fn preflight_exec_binary(binary: &Path, expected_version: Option<&str>) -> Result<()> {
-    ensure!(
-        binary.is_file(),
-        "muxd target binary does not exist: {}",
-        binary.display()
-    );
-    let out = Command::new(binary)
-        .arg("--self-check")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to execute --self-check on {}", binary.display()))?;
-    ensure!(
-        out.status.success(),
-        "muxd --self-check failed ({}): {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("invalid --self-check JSON output")?;
-    ensure!(v["ok"] == true, "muxd --self-check did not report ok=true");
-    ensure!(
-        v["protocol_version"].as_u64() == Some(MUX_PROTOCOL_VERSION as u64),
-        "muxd protocol_version mismatch in target binary"
-    );
-    ensure!(
-        v["state_schema_version"].as_u64() == Some(EXEC_STATE_SCHEMA_VERSION as u64),
-        "muxd state_schema_version mismatch in target binary"
-    );
-    if let Some(exp) = expected_version.filter(|s| !s.trim().is_empty()) {
-        let got = v["version"].as_str().unwrap_or("");
-        ensure!(
-            got == exp,
-            "muxd version mismatch: expected '{exp}', got '{got}'"
-        );
-    }
-    Ok(())
+    preflight_daemon_self_check(
+        "muxd",
+        binary,
+        MUX_PROTOCOL_VERSION,
+        "state_schema_version",
+        EXEC_STATE_SCHEMA_VERSION,
+        expected_version,
+    )
 }
 fn encode_exec_state(state: &MuxExecHandoffState) -> Result<Vec<u8>> {
-    let raw = postcard::to_allocvec(state).context("serialize MuxExecHandoffState")?;
-    let comp = lz4_flex::compress_prepend_size(&raw);
-    let mut out = Vec::with_capacity(8 + comp.len());
-    out.extend_from_slice(EXEC_STATE_MAGIC);
-    out.extend_from_slice(&EXEC_STATE_SCHEMA_VERSION.to_be_bytes());
-    out.extend_from_slice(&comp);
-    Ok(out)
+    encode_lz4_handoff_postcard(EXEC_STATE_MAGIC, EXEC_STATE_SCHEMA_VERSION, state)
 }
 fn decode_exec_state(bytes: &[u8]) -> Result<MuxExecHandoffState> {
-    ensure!(bytes.len() >= 12, "exec state payload too short");
-    ensure!(&bytes[..4] == EXEC_STATE_MAGIC, "invalid exec state magic");
-    let ver = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-    ensure!(
-        ver == EXEC_STATE_SCHEMA_VERSION,
-        "unsupported exec state schema version {ver}"
-    );
-    let raw = lz4_flex::decompress_size_prepended(&bytes[8..])
-        .context("decompress MuxExecHandoffState")?;
     let st: MuxExecHandoffState =
-        postcard::from_bytes(&raw).context("deserialize MuxExecHandoffState")?;
+        decode_lz4_handoff_postcard("muxd", EXEC_STATE_MAGIC, EXEC_STATE_SCHEMA_VERSION, bytes)?;
     ensure!(
         st.schema_version == EXEC_STATE_SCHEMA_VERSION,
         "inner exec state schema mismatch"
@@ -1291,18 +1218,7 @@ pub fn run_daemon_adopt(state_fd: RawFd) -> Result<()> {
 pub fn run_daemon(sock: PathBuf, dmz: bool, idle_secs: u64, wd: Option<u32>) -> Result<()> {
     let _ = unsafe { [libc::SIGPIPE, libc::SIGHUP].map(|s| libc::signal(s, libc::SIG_IGN)) };
     if dmz {
-        for first in [true, false] {
-            let p = unsafe { libc::fork() };
-            ensure!(p >= 0, "daemonize fork failed");
-            let _ = (p > 0).then(|| std::process::exit(0));
-            ensure!(!first || unsafe { libc::setsid() } >= 0, "setsid failed");
-        }
-        let _ = env::set_current_dir("/");
-        unsafe {
-            let dn = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-            let _ = (dn >= 0).then(|| [0, 1, 2].map(|fd| libc::dup2(dn, fd)));
-            let _ = (dn > 2).then(|| libc::close(dn));
-        }
+        daemonize_double_fork("muxd")?;
     }
     let sd = sock.display();
     let Some(lock_file) = acquire_socket_lock(&sock)? else {

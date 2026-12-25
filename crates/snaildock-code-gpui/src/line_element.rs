@@ -77,10 +77,7 @@ impl ShapedCodeLineElement {
         let mut preedit_range: Option<(usize, usize)> = None;
         if let (Some(caret), Some(ref preedit)) = (overlay.caret_disp, &overlay.ime_preedit) {
             if !preedit.is_empty() {
-                let mut ins = caret.min(display_text.len());
-                while ins > 0 && !display_text.is_char_boundary(ins) {
-                    ins -= 1;
-                }
+                let ins = display_text.floor_char_boundary(caret);
                 let plen = preedit.len();
                 display_text.insert_str(ins, preedit);
                 preedit_range = Some((ins, ins + plen));

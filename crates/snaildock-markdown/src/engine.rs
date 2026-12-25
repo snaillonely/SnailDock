@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use snaildock_document::{CacheBudgetTracker, CancellationToken, ResourceBudget};
+use snaildock_document::{CacheBudgetTracker, CancellationToken, ContentDigest, ResourceBudget};
 use merman::model::SemanticDiagramModel;
 use merman::svg::SvgPipeline;
 use merman::theme::{Appearance, BuiltinPreset};
@@ -17,7 +17,6 @@ use ratex_svg::SvgOptions;
 use ratex_types::color::Color as RatexColor;
 use ratex_types::math_style::MathStyle;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
@@ -1007,11 +1006,7 @@ impl ArtifactCacheKey {
         font_size_px: f32,
         scale_factor: f32,
     ) -> Self {
-        let mut h = Sha256::new();
-        h.update(source.as_bytes());
-        let digest = h.finalize();
-        let mut content_hash = [0u8; 32];
-        content_hash.copy_from_slice(&digest);
+        let content_hash = ContentDigest::from_bytes(source.as_bytes()).0;
         Self {
             kind,
             engine_version,

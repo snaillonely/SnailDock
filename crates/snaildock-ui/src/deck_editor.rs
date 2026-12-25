@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use snaildock_document::utf8_floor_char_boundary;
 use snaildock_runtime::{classify_file_kind, FilePreviewKind};
 
 use crate::text_input::TextInputBuffer;
@@ -60,25 +61,6 @@ deck_doc_structs!(
     external_conflict: bool = false, readonly_reason: Option<S> = None,
     save_error: Option<S> = None, pending_unsaved_action: Option<Act> = None,
 );
-
-pub fn utf8_floor_char_boundary(bytes: &[u8], limit: usize) -> usize {
-    let mut end = limit.min(bytes.len());
-    while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
-        end -= 1;
-    }
-    if end == 0 {
-        return 0;
-    }
-    let mut i = end - 1;
-    while i > 0 && (bytes[i] & 0xC0) == 0x80 {
-        i -= 1;
-    }
-    let n = [2, 2, 2, 2, 3, 3, 4]
-        .get((bytes[i] >> 3).wrapping_sub(24) as usize)
-        .copied()
-        .unwrap_or(1);
-    pick(i + n > end, i, end)
-}
 
 fn ro_any(xs: &[(bool, &str)]) -> Option<S> {
     xs.iter().find_map(|&(c, k)| c.then(|| k.into()))

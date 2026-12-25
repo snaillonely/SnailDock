@@ -454,10 +454,7 @@ fn slice_long_line_segments(line: &str, max_bytes: usize) -> Vec<(usize, usize)>
     let mut segs = Vec::new();
     let mut start = 0usize;
     while start < line.len() {
-        let mut end = (start + max_bytes).min(line.len());
-        while end > start && !line.is_char_boundary(end) {
-            end -= 1;
-        }
+        let mut end = line.floor_char_boundary(start.saturating_add(max_bytes)).max(start);
         if end == start {
             end = line[start..]
                 .chars()

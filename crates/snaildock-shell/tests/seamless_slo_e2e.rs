@@ -176,11 +176,7 @@ fn stage_signed_slot(
         min_shell_version: "0.1.0".into(),
         min_muxd_protocol: 1,
         update_tier: tier,
-        arch: if cfg!(target_arch = "aarch64") {
-            "arm64".into()
-        } else {
-            "x86_64".into()
-        },
+        arch: snaildock_domain::host_release_arch().into(),
         commit_sha: Some("deadbeef".into()),
         published_at: Some("2026-12-23T00:00:00Z".into()),
         notes: Some("SLO test release".into()),

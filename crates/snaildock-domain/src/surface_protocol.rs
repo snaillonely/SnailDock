@@ -217,6 +217,14 @@ pub struct ReleaseManifestV2 {
     pub artifacts: ReleaseArtifactsV2,
 }
 
+pub const fn host_release_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    }
+}
+
 impl Default for ReleaseManifestV2 {
     fn default() -> Self {
         Self {
@@ -226,11 +234,7 @@ impl Default for ReleaseManifestV2 {
             min_shell_version: "0.1.0".into(),
             min_muxd_protocol: 1,
             update_tier: UpdateTier::WorkerAndDaemon,
-            arch: if cfg!(target_arch = "aarch64") {
-                "arm64".into()
-            } else {
-                "x86_64".into()
-            },
+            arch: host_release_arch().into(),
             commit_sha: None,
             published_at: None,
             notes: None,

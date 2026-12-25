@@ -23,12 +23,6 @@ pub(crate) fn secs(n: u64) -> Duration {
 pub fn default_app_data_dir() -> PathBuf {
     DATA_DIR.get_or_init(snaildock_sys::app_data_dir).clone()
 }
-pub fn default_mux_socket_path() -> PathBuf {
-    match env::var("SNAILDOCK_MUX_SOCK") {
-        Ok(s) if !s.trim().is_empty() => PathBuf::from(s),
-        _ => default_app_data_dir().join(format!("snaildock-muxd-v{MUX_PROTOCOL_VERSION}.sock")),
-    }
-}
 pub(crate) fn log_muxd_in(data_dir: &Path, msg: &str) {
     let (ts, pid) = (chrono::Utc::now().to_rfc3339(), std::process::id());
     let line = format!("[{ts}] [pid={pid}] {msg}\n");
@@ -90,7 +84,12 @@ fn main() -> Result<()> {
     if let Some(fd) = adopt_fd {
         return daemon::run_daemon_adopt(fd);
     }
-    daemon::run_daemon(sock.unwrap_or_else(default_mux_socket_path), dmz, idle, wd)
+    daemon::run_daemon(
+        sock.unwrap_or_else(snaildock_sys::mux_socket_path),
+        dmz,
+        idle,
+        wd,
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -105,7 +104,7 @@ mod tests {
         assert!(snaildock_sys::file_build_signature(&tmp.join("missing")).is_none());
         fs::write(&fp, b"abc").unwrap();
         assert!(snaildock_sys::format_muxd_build_id("0.1.0", &fp).starts_with("0.1.0:3:"));
-        let sp = default_mux_socket_path;
+        let sp = snaildock_sys::mux_socket_path;
         unsafe { env::set_var("SNAILDOCK_MUX_SOCK", "/tmp/custom-mux.sock") };
         assert_eq!(sp(), Path::new("/tmp/custom-mux.sock"));
         unsafe { env::remove_var("SNAILDOCK_MUX_SOCK") };

@@ -1,5 +1,5 @@
-use gpui::{rgb, rgba, Hsla, SharedString};
-use snaildock_code_gpui::CodeTheme;
+use gpui::{rgb, Hsla, SharedString};
+use snaildock_code_gpui::{hex_with_alpha, CodeTheme};
 
 /// Complete theme specification for `snaildock-markdown-gpui`, derived from host `ThemePalette`.
 #[derive(Debug, Clone)]
@@ -61,10 +61,6 @@ impl MarkdownTheme {
         ui_scale: f32,
         font_scale: f32,
     ) -> Self {
-        let with_alpha = |hex: u32, a: f32| -> Hsla {
-            let alpha_u8 = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
-            rgba((hex << 8) | alpha_u8).into()
-        };
         let us = ui_scale.max(0.75);
         let fs = font_scale.clamp(0.80, 1.50);
         let body_font_size = (13.5 * us * fs).clamp(10.0, 26.0);
@@ -102,8 +98,8 @@ impl MarkdownTheme {
             surface_bg: rgb(drawer_bg).into(),
             card_bg: rgb(card_bg).into(),
             topbar_bg: rgb(topbar_bg).into(),
-            border_subtle: with_alpha(border_subtle, 0.72),
-            border_active: with_alpha(border_active, 0.85),
+            border_subtle: hex_with_alpha(border_subtle, 0.72),
+            border_active: hex_with_alpha(border_active, 0.85),
             text_primary: rgb(text_primary).into(),
             text_secondary: rgb(text_secondary).into(),
             text_muted: rgb(text_muted).into(),
@@ -115,12 +111,12 @@ impl MarkdownTheme {
             purple: rgb(purple).into(),
             cyan: rgb(cyan).into(),
             info: rgb(info).into(),
-            selection_bg: with_alpha(accent, if is_light { 0.24 } else { 0.34 }),
-            search_match_bg: with_alpha(warning, if is_light { 0.32 } else { 0.28 }),
-            inline_code_bg: with_alpha(card_bg, 0.92),
-            quote_bg: with_alpha(card_bg, 0.55),
-            table_header_bg: with_alpha(topbar_bg, 0.85),
-            table_stripe_bg: with_alpha(card_bg, 0.45),
+            selection_bg: hex_with_alpha(accent, if is_light { 0.24 } else { 0.34 }),
+            search_match_bg: hex_with_alpha(warning, if is_light { 0.32 } else { 0.28 }),
+            inline_code_bg: hex_with_alpha(card_bg, 0.92),
+            quote_bg: hex_with_alpha(card_bg, 0.55),
+            table_header_bg: hex_with_alpha(topbar_bg, 0.85),
+            table_stripe_bg: hex_with_alpha(card_bg, 0.45),
             body_font_family: SharedString::from(".SystemUIFont"),
             mono_font_family: mono,
             body_font_size,

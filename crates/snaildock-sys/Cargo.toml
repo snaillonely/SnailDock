@@ -10,6 +10,7 @@ chrono.workspace = true
 dirs.workspace = true
 snaildock-domain.workspace = true
 libc.workspace = true
+lz4_flex.workspace = true
 postcard.workspace = true
 ring.workspace = true
 serde.workspace = true

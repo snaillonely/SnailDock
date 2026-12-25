@@ -19,7 +19,7 @@ pub use surface::{
     standalone_code_gutter_width_px, CodeSurfaceState, EmbeddedCodeRenderOptions, JsonViewTab,
     PresentationMode,
 };
-pub use theme::CodeTheme;
+pub use theme::{hex_with_alpha, CodeTheme};
 
 #[cfg(test)]
 mod tests {

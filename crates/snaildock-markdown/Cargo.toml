@@ -16,7 +16,6 @@ ratex-svg.workspace = true
 ratex-types.workspace = true
 resvg.workspace = true
 serde.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true
 ttf-parser.workspace = true

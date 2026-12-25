@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 pub const USAGE_PARSER_VERSION: &str = "local-usage-v3-snaildock";
-pub use snaildock_domain::sha256_hex_bytes as sha256_bytes_hex;
+pub use snaildock_domain::{sha256_hex, sha256_hex_bytes as sha256_bytes_hex};
 const ORCH_FILE: &str = "orchestration_runs.json";
 
 macro_rules! row_struct {
@@ -66,9 +66,6 @@ macro_rules! records {
     };
 }
 
-pub fn sha256_hex(input: &str) -> String {
-    sha256_bytes_hex(input.as_bytes())
-}
 pub fn heatmap_start_date(today: NaiveDate) -> NaiveDate {
     today - Duration::days(52 * 7 + today.weekday().num_days_from_sunday() as i64)
 }

@@ -172,10 +172,7 @@ impl RopeText {
             carry.clear();
             let rem = &win[pos..];
             if !rem.is_empty() && ql > 1 {
-                let mut st = rem.len().saturating_sub(ql - 1);
-                while st < rem.len() && !rem.is_char_boundary(st) {
-                    st += 1;
-                }
+                let st = rem.ceil_char_boundary(rem.len().saturating_sub(ql - 1));
                 carry.push_str(&rem[st..]);
             }
         }
@@ -685,12 +682,7 @@ pub fn hit_test_single_line_char_idx(text: &str, fs: f32, rel_x: f32, win: &Wind
     if text.is_empty() || rel_x <= 0.0 {
         return 0;
     }
-    let mut b = shape_single_line(text, fs, win)
-        .closest_index_for_x(px(rel_x))
-        .min(text.len());
-    while b > 0 && !text.is_char_boundary(b) {
-        b -= 1;
-    }
+    let b = text.floor_char_boundary(shape_single_line(text, fs, win).closest_index_for_x(px(rel_x)));
     text[..b].chars().count()
 }
 

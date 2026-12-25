@@ -242,30 +242,14 @@ impl TextProjection {
                     .saturating_sub(seg.source.start)
                     .min(slice.len());
                 let rel_e = range.end.saturating_sub(seg.source.start).min(slice.len());
-                let s = floor_char_boundary(slice, rel_s);
-                let e = ceil_char_boundary(slice, rel_e).max(s);
+                let s = slice.floor_char_boundary(rel_s);
+                let e = slice.ceil_char_boundary(rel_e).max(s);
                 out.push_str(&slice[s..e]);
             }
             last_blk = Some(seg.block_index);
         }
         out
     }
-}
-
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 /// Build unified outline, footnote, text projection, and reading statistics from parsed AST blocks.
@@ -289,7 +273,7 @@ pub fn build_document_indices(
     }
 
     let word_count = count_ast_words(&projection.text);
-    let read_minutes = (word_count / 240).max(1);
+    let read_minutes = word_count.div_ceil(240).max(usize::from(word_count > 0));
     (outline, footnotes, projection, word_count, read_minutes)
 }
 

@@ -1,6 +1,8 @@
+pub mod daemon;
 pub mod fd_passing;
 pub mod mach_surface;
 pub mod trust;
+pub use daemon::*;
 pub use fd_passing::{
     atomic_swap_paths_apfs, recv_fds_with_payload, send_fds_with_payload,
     sync_staged_app_bundle_atomic, MAX_SCM_RIGHTS_FDS,
@@ -157,13 +159,7 @@ pub fn shell_control_socket_path() -> PathBuf {
     }
 }
 
-pub fn host_release_arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x86_64"
-    }
-}
+pub use snaildock_domain::host_release_arch;
 
 pub fn file_build_signature(path: &Path) -> Option<String> {
     let m = fs::metadata(path).ok()?;

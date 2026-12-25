@@ -3,7 +3,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
-use gpui::{rgb, rgba, Hsla, Rgba};
+use gpui::{rgb, Rgba};
+pub use snaildock_code_gpui::hex_with_alpha;
 use snaildock_domain::{AgentKind, ThemeId};
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -802,10 +803,6 @@ pub fn remap_rgb_to_theme_ansi(r: u8, g: u8, b: u8, ansi: &[u32; 16]) -> u32 {
             2 * dr * dr + 4 * dg * dg + 3 * db * db
         })
         .unwrap_or(ansi[7])
-}
-
-pub fn hex_with_alpha(hex_rgb: u32, alpha: f32) -> Hsla {
-    rgba((hex_rgb << 8) | (alpha.clamp(0.0, 1.0) * 255.0).round() as u32).into()
 }
 
 #[cfg(test)]

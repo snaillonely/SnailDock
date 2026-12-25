@@ -79,15 +79,11 @@ pub fn verify_bytes_ed25519(public_key_32: &[u8; 32], payload: &[u8], sig_b64: &
         .map_err(|_| anyhow::anyhow!("Ed25519 manifest signature verification failed"))
 }
 
+pub use snaildock_domain::encode_hex_lower as encode_hex;
+
 pub fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
-    let t = hex.trim();
-    ensure!(t.len() == 64, "expected 64-char hex Ed25519 public key");
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16)
-            .context("invalid hex in Ed25519 public key")?;
-    }
-    Ok(out)
+    snaildock_domain::decode_hex_32(hex)
+        .ok_or_else(|| anyhow::anyhow!("expected valid 64-char hex Ed25519 public key"))
 }
 
 /// Parse one or more comma-separated 64-char hex Ed25519 public keys (supporting seamless key
@@ -109,15 +105,6 @@ pub fn decode_hex_32_list(spec: &str) -> Result<Vec<[u8; 32]>> {
         "expected at least one 64-char hex Ed25519 public key"
     );
     Ok(keys)
-}
-
-pub fn encode_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 pub fn is_dev_update_override_enabled() -> bool {
@@ -219,14 +206,13 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(format!("{:x}", h.finalize()))
+    Ok(encode_hex(&h.finalize()))
 }
 
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
-    let exp = expected_hex.trim().to_ascii_lowercase();
-    ensure!(
-        exp.len() == 64 && exp.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid expected sha256 hex"
+    let exp = encode_hex(
+        &snaildock_domain::decode_hex_32(expected_hex)
+            .ok_or_else(|| anyhow::anyhow!("invalid expected sha256 hex"))?,
     );
     let actual = sha256_file_hex(path)?;
     ensure!(

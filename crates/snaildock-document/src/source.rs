@@ -347,14 +347,24 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 }
 
 pub fn utf8_floor_char_boundary(bytes: &[u8], max_bytes: usize) -> usize {
-    let mut end = bytes.len().min(max_bytes);
-    while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+    let mut end = max_bytes.min(bytes.len());
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
         end -= 1;
-        if max_bytes.saturating_sub(end) >= 4 {
-            break;
-        }
     }
-    end
+    if end == 0 {
+        return 0;
+    }
+    let mut i = end - 1;
+    while i > 0 && (bytes[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    let width = match bytes[i] {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    };
+    if i + width > end { i } else { end }
 }
 
 pub fn detect_newline_style(text: &str) -> NewlineStyle {
@@ -414,13 +424,19 @@ fn normalize_logical_newlines(text: &str) -> String {
 pub struct ContentDigest(pub [u8; 32]);
 
 impl ContentDigest {
-    pub fn from_bytes(bytes: &[u8]) -> Self {
+    pub fn from_parts(parts: &[&[u8]]) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(bytes);
+        for part in parts {
+            hasher.update(part);
+        }
         let out = hasher.finalize();
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&out);
         Self(arr)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::from_parts(&[bytes])
     }
 
     pub fn from_rope(rope: &Rope) -> Self {
@@ -432,6 +448,19 @@ impl ContentDigest {
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&out);
         Self(arr)
+    }
+
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let t = hex.trim();
+        if t.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, chunk) in t.as_bytes().chunks_exact(2).enumerate() {
+            let s = std::str::from_utf8(chunk).ok()?;
+            out[i] = u8::from_str_radix(s, 16).ok()?;
+        }
+        Some(Self(out))
     }
 
     pub fn hex(&self) -> String {

@@ -775,12 +775,16 @@ impl RemoteSurfaceBridge for WorkerBridge {
 
     fn write_clipboard(&self, text: &str) {
         self.state.lock().clipboard_cache = Some(text.to_string());
+        let _ = snaildock_platform::write_system_clipboard_text(text);
         let _ = self.send(&WorkerToShell::ClipboardWrite {
             text: text.to_string(),
         });
     }
 
     fn read_clipboard(&self) -> Option<String> {
+        if let Some(sys_clip) = snaildock_platform::try_read_system_clipboard_text() {
+            return sys_clip;
+        }
         self.state.lock().clipboard_cache.clone()
     }
 
