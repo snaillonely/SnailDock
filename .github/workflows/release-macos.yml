@@ -27,6 +27,9 @@ on:
 permissions:
   contents: write
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   bump-version:
     name: Auto-Bump Patch Version
@@ -51,10 +54,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
 
       - name: Bump patch version and push back to main
         id: bump
@@ -90,7 +94,7 @@ jobs:
           if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUMP_VERSION}" == "false" ]]; then
             SHOULD_BUMP="false"
             echo "Manual dispatch requested bump_version=false; keeping existing version."
-          elif [[ "${EVENT_NAME}" == "push" ]] && [[ -n "${BEFORE_SHA}" ]] && [[ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+          elif [[ "${EVENT_NAME}" == "push" ]] && [[ -n "${BEFORE_SHA}" ]] && [[ ! "${BEFORE_SHA}" =~ ^0+$ ]]; then
             PREV_VER="$(git show "${BEFORE_SHA}:Cargo.toml" 2>/dev/null | extract_ws_version || true)"
             CURR_VER="$(extract_ws_version < Cargo.toml || true)"
             if [[ -n "${PREV_VER}" && -n "${CURR_VER}" && "${PREV_VER}" != "${CURR_VER}" ]]; then
@@ -170,7 +174,7 @@ jobs:
 
     steps:
       - name: Checkout bumped commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.bump-version.outputs.release_sha }}
           fetch-depth: 2
