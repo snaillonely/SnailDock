@@ -2,7 +2,22 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PROFILE="${1:-debug}"
+PROFILE="debug"
+BUILD_DMG="${SNAILDOCK_BUNDLE_DMG:-0}"
+for arg in "$@"; do
+  case "${arg}" in
+    debug|release)
+      PROFILE="${arg}"
+      ;;
+    --dmg)
+      BUILD_DMG="1"
+      ;;
+    *)
+      echo "Usage: $0 [debug|release] [--dmg]" >&2
+      exit 1
+      ;;
+  esac
+done
 APP_NAME="SnailDock"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -177,6 +192,32 @@ CORED_SZ="$(stat -f%z "${CORED_HELPER_BUNDLE}/Contents/MacOS/snaildock-cored")"
 MUXD_SHA="$(shasum -a 256 "${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd" | awk '{print $1}')"
 MUXD_SZ="$(stat -f%z "${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd")"
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+SHELL_APP_JSON=""
+DMG_PATH="${ROOT_DIR}/dist/${APP_NAME}-macos-${NORM_ARCH}.dmg"
+
+if [[ "${BUILD_DMG}" == "1" ]]; then
+  DMG_STAGE="${ROOT_DIR}/dist/.dmg-staging-$$"
+  rm -rf "${DMG_STAGE}" "${DMG_PATH}"
+  mkdir -p "${DMG_STAGE}"
+  /usr/bin/ditto "${APP_BUNDLE}" "${DMG_STAGE}/${APP_NAME}.app"
+  ln -s /Applications "${DMG_STAGE}/Applications"
+  /usr/bin/hdiutil create \
+    -volname "${APP_NAME}" \
+    -srcfolder "${DMG_STAGE}" \
+    -ov \
+    -format UDZO \
+    "${DMG_PATH}" >/dev/null
+  rm -rf "${DMG_STAGE}"
+  codesign --force --sign "${SIGN_ID}" "${DMG_PATH}" >/dev/null 2>&1 || true
+  DMG_SHA="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
+  DMG_SZ="$(stat -f%z "${DMG_PATH}")"
+  SHELL_APP_JSON=",
+    \"shell_app\": {
+      \"url\": \"file://${DMG_PATH}\",
+      \"sha256\": \"${DMG_SHA}\",
+      \"size_bytes\": ${DMG_SZ}
+    }"
+fi
 
 cat > "${ROOT_DIR}/dist/latest-v2.json" <<MANIFEST
 {
@@ -203,7 +244,7 @@ cat > "${ROOT_DIR}/dist/latest-v2.json" <<MANIFEST
       "url": "file://${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd",
       "sha256": "${MUXD_SHA}",
       "size_bytes": ${MUXD_SZ}
-    }
+    }${SHELL_APP_JSON}
   }
 }
 MANIFEST
@@ -216,4 +257,8 @@ else
   "${MACOS_DIR}/snaildock" --verify-manifest "${ROOT_DIR}/dist/latest-v2.json" "${ROOT_DIR}/dist/latest-v2.json.sig" >/dev/null
 fi
 
-echo "Packaged 3-tier ${APP_BUNDLE} (v${APP_VERSION}, Build ${APP_BUILD}) + Ed25519-signed dist/latest-v2.json"
+if [[ "${BUILD_DMG}" == "1" ]]; then
+  echo "Packaged 3-tier ${APP_BUNDLE} + ${DMG_PATH} (v${APP_VERSION}, Build ${APP_BUILD})"
+else
+  echo "Packaged 3-tier ${APP_BUNDLE} (v${APP_VERSION}, Build ${APP_BUILD}) + Ed25519-signed dist/latest-v2.json"
+fi

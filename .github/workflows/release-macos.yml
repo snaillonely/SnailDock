@@ -189,7 +189,7 @@ jobs:
         with:
           shared-key: macos-arm64-release
 
-      - name: Build and bundle 3-tier release SnailDock.app
+      - name: Build and bundle 3-tier release SnailDock.app + DMG
         shell: bash
         env:
           APP_VERSION: ${{ needs.bump-version.outputs.version }}
@@ -197,7 +197,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x scripts/bundle_macos_app.sh
-          ./scripts/bundle_macos_app.sh release
+          ./scripts/bundle_macos_app.sh release --dmg
           codesign --verify --deep --strict dist/SnailDock.app
           BIN_VER="$(dist/SnailDock.app/Contents/MacOS/snaildock --version)"
           echo "Built binary version: ${BIN_VER}"
@@ -210,7 +210,7 @@ jobs:
           dist/SnailDock.app/Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored --self-check
           dist/SnailDock.app/Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd --self-check
 
-      - name: Archive 3-tier artifacts and generate Ed25519-signed manifests
+      - name: Generate Ed25519-signed manifest for single-DMG release
         shell: bash
         env:
           APP_VERSION: ${{ needs.bump-version.outputs.version }}
@@ -222,57 +222,43 @@ jobs:
           SNAILDOCK_ED25519_PRIVATE_KEY_B64: ${{ secrets.SNAILDOCK_ED25519_PRIVATE_KEY_B64 }}
         run: |
           set -euo pipefail
-          ASSET_NAME="SnailDock-macos-arm64.zip"
-          ARCHIVE_PATH="dist/${ASSET_NAME}"
-          WORKER_ASSET="snaildock-ui-worker-macos-arm64"
-          CORED_ASSET="snaildock-cored-macos-arm64"
-          MUXD_ASSET="snaildock-muxd-macos-arm64"
+          ASSET_NAME="SnailDock-macos-arm64.dmg"
+          DMG_PATH="dist/${ASSET_NAME}"
+          if [[ ! -f "${DMG_PATH}" ]]; then
+            echo "Missing expected DMG artifact: ${DMG_PATH}" >&2
+            exit 1
+          fi
 
-          rm -f "${ARCHIVE_PATH}" dist/latest.json dist/latest-v2.json dist/latest-v2.json.sig
-          ditto -c -k --sequesterRsrc --keepParent dist/SnailDock.app "${ARCHIVE_PATH}"
-          cp dist/SnailDock.app/Contents/Helpers/snaildock-ui-worker "dist/${WORKER_ASSET}"
-          cp dist/SnailDock.app/Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored "dist/${CORED_ASSET}"
-          cp dist/SnailDock.app/Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd "dist/${MUXD_ASSET}"
+          rm -f dist/latest.json dist/latest-v2.json dist/latest-v2.json.sig
+          WORKER_PATH="dist/SnailDock.app/Contents/Helpers/snaildock-ui-worker"
+          CORED_PATH="dist/SnailDock.app/Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored"
+          MUXD_PATH="dist/SnailDock.app/Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd"
 
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
-          ZIP_SHA="$(shasum -a 256 "${ARCHIVE_PATH}" | awk '{print $1}')"
-          ZIP_SZ="$(stat -f%z "${ARCHIVE_PATH}")"
-          WORKER_SHA="$(shasum -a 256 "dist/${WORKER_ASSET}" | awk '{print $1}')"
-          WORKER_SZ="$(stat -f%z "dist/${WORKER_ASSET}")"
-          CORED_SHA="$(shasum -a 256 "dist/${CORED_ASSET}" | awk '{print $1}')"
-          CORED_SZ="$(stat -f%z "dist/${CORED_ASSET}")"
-          MUXD_SHA="$(shasum -a 256 "dist/${MUXD_ASSET}" | awk '{print $1}')"
-          MUXD_SZ="$(stat -f%z "dist/${MUXD_ASSET}")"
+          DMG_URL="${BASE_URL}/${ASSET_NAME}"
+          DMG_SHA="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
+          DMG_SZ="$(stat -f%z "${DMG_PATH}")"
+          WORKER_SHA="$(shasum -a 256 "${WORKER_PATH}" | awk '{print $1}')"
+          WORKER_SZ="$(stat -f%z "${WORKER_PATH}")"
+          CORED_SHA="$(shasum -a 256 "${CORED_PATH}" | awk '{print $1}')"
+          CORED_SZ="$(stat -f%z "${CORED_PATH}")"
+          MUXD_SHA="$(shasum -a 256 "${MUXD_PATH}" | awk '{print $1}')"
+          MUXD_SZ="$(stat -f%z "${MUXD_PATH}")"
 
           python3 - <<'PY' \
-            "${APP_VERSION}" "${BASE_URL}" "${ASSET_NAME}" "${ZIP_SHA}" "${ZIP_SZ}" \
-            "${WORKER_ASSET}" "${WORKER_SHA}" "${WORKER_SZ}" \
-            "${CORED_ASSET}" "${CORED_SHA}" "${CORED_SZ}" \
-            "${MUXD_ASSET}" "${MUXD_SHA}" "${MUXD_SZ}" \
+            "${APP_VERSION}" "${DMG_URL}" "${DMG_SHA}" "${DMG_SZ}" \
+            "${WORKER_SHA}" "${WORKER_SZ}" \
+            "${CORED_SHA}" "${CORED_SZ}" \
+            "${MUXD_SHA}" "${MUXD_SZ}" \
             "${SHORT_SHA}" "${BUILT_AT}" "${COMMIT_MSG}" "${UPDATE_TIER}"
           import json, sys
           (
-            version, base_url, asset_name, zip_sha, zip_sz,
-            worker_asset, worker_sha, worker_sz,
-            cored_asset, cored_sha, cored_sz,
-            muxd_asset, muxd_sha, muxd_sz,
+            version, dmg_url, dmg_sha, dmg_sz,
+            worker_sha, worker_sz,
+            cored_sha, cored_sz,
+            muxd_sha, muxd_sz,
             commit_sha, built_at, notes, update_tier
           ) = sys.argv[1:]
-
-          legacy = {
-            "version": version,
-            "url": f"{base_url}/{asset_name}",
-            "asset_name": asset_name,
-            "sha256": zip_sha,
-            "notes": notes,
-            "min_muxd_protocol": 1,
-            "commit_sha": commit_sha,
-            "arch": "arm64",
-            "published_at": built_at,
-          }
-          with open("dist/latest.json", "w", encoding="utf-8") as f:
-            json.dump(legacy, f, ensure_ascii=False, indent=2)
-            f.write("\n")
 
           v2 = {
             "schema_version": 2,
@@ -287,24 +273,24 @@ jobs:
             "notes": notes,
             "artifacts": {
               "ui_worker": {
-                "url": f"{base_url}/{worker_asset}",
+                "url": dmg_url,
                 "sha256": worker_sha,
                 "size_bytes": int(worker_sz),
               },
               "cored": {
-                "url": f"{base_url}/{cored_asset}",
+                "url": dmg_url,
                 "sha256": cored_sha,
                 "size_bytes": int(cored_sz),
               },
               "muxd": {
-                "url": f"{base_url}/{muxd_asset}",
+                "url": dmg_url,
                 "sha256": muxd_sha,
                 "size_bytes": int(muxd_sz),
               },
               "shell_app": {
-                "url": f"{base_url}/{asset_name}",
-                "sha256": zip_sha,
-                "size_bytes": int(zip_sz),
+                "url": dmg_url,
+                "sha256": dmg_sha,
+                "size_bytes": int(dmg_sz),
               },
             },
           }
@@ -317,7 +303,7 @@ jobs:
           dist/SnailDock.app/Contents/MacOS/snaildock --verify-manifest dist/latest-v2.json dist/latest-v2.json.sig
           cat dist/latest-v2.json
 
-      - name: Publish rolling GitHub Release
+      - name: Publish rolling GitHub Release (single DMG)
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -328,15 +314,11 @@ jobs:
           COMMIT_MSG: ${{ needs.bump-version.outputs.commit_msg }}
         run: |
           set -euo pipefail
-          NOTES="$(printf 'Automated macOS (Apple Silicon) 3-tier release for **v%s** (`%s`).\n\n- Commit: %s\n- Seamless 3-tier hot-upgrade (`Tier 1 Shell ABI v1`, `Tier 2 UI Worker`, `Tier 3a muxd execv`, `Tier 3b cored SCM_RIGHTS`, Ed25519-signed `latest-v2.json.sig`)\n' "${APP_VERSION}" "${SHORT_SHA}" "${COMMIT_MSG}")"
+          MANIFEST_B64="$(base64 < dist/latest-v2.json | tr -d '\r\n ')"
+          MANIFEST_SIG="$(tr -d '\r\n ' < dist/latest-v2.json.sig)"
+          NOTES="$(printf 'Automated macOS (Apple Silicon) release for **v%s** (`%s`).\n\n- Commit: %s\n- Install by opening `SnailDock-macos-arm64.dmg` and dragging `SnailDock.app` into `Applications`, or upgrade seamlessly via in-app hot update.\n\n<!-- snaildock-manifest-v2:base64=%s:sig=%s -->\n' "${APP_VERSION}" "${SHORT_SHA}" "${COMMIT_MSG}" "${MANIFEST_B64}" "${MANIFEST_SIG}")"
           ASSETS=(
-            dist/SnailDock-macos-arm64.zip
-            dist/snaildock-ui-worker-macos-arm64
-            dist/snaildock-cored-macos-arm64
-            dist/snaildock-muxd-macos-arm64
-            dist/latest.json
-            dist/latest-v2.json
-            dist/latest-v2.json.sig
+            dist/SnailDock-macos-arm64.dmg
           )
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber

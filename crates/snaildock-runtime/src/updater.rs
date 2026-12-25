@@ -1,11 +1,12 @@
 use std::cmp::Ordering;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 use snaildock_domain::{
     ProxyConfig, ProxyMode, ReleaseArtifactRef, ReleaseArtifactsV2, ReleaseManifestV2, UpdateTier,
     SHELL_ABI_VERSION,
@@ -84,7 +85,7 @@ pub struct AvailableHotUpdate {
     pub update_tier: Option<UpdateTier>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GitHubReleasePayload {
     tag_name: String,
     body: Option<String>,
@@ -93,12 +94,58 @@ struct GitHubReleasePayload {
     assets: Vec<GitHubReleaseAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GitHubReleaseAsset {
     name: String,
     url: String,
     #[serde(default)]
     browser_download_url: String,
+}
+
+const EMBEDDED_MANIFEST_V2_PREFIX: &str = "<!-- snaildock-manifest-v2:";
+
+fn is_supported_release_archive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dmg") || lower.ends_with(".zip") || lower.ends_with(".tar.gz")
+}
+
+/// Parse an Ed25519-signed `ReleaseManifestV2` embedded as an invisible HTML comment in GitHub
+/// Release notes (`<!-- snaildock-manifest-v2:base64=<B64>:sig=<SIG> -->`) so GitHub Releases only
+/// need to publish a single `.dmg` asset while keeping full cryptographic 3-tier hot-update verification.
+fn extract_embedded_manifest_v2_from_release_body(
+    body: Option<&str>,
+) -> Result<(Option<(Vec<u8>, String)>, Option<String>)> {
+    let Some(raw) = body else {
+        return Ok((None, None));
+    };
+    let Some(start) = raw.find(EMBEDDED_MANIFEST_V2_PREFIX) else {
+        return Ok((None, Some(raw.to_string())));
+    };
+    let after_prefix = &raw[start + EMBEDDED_MANIFEST_V2_PREFIX.len()..];
+    let Some(end_rel) = after_prefix.find("-->") else {
+        bail!("GitHub Release 说明中的 snaildock-manifest-v2 签名标记未闭合");
+    };
+    let inner = after_prefix[..end_rel].trim();
+    let Some((b64_kv, sig_kv)) = inner.split_once(":sig=") else {
+        bail!("GitHub Release 说明中的 snaildock-manifest-v2 缺少 :sig= 字段");
+    };
+    let Some(b64_raw) = b64_kv.trim().strip_prefix("base64=") else {
+        bail!("GitHub Release 说明中的 snaildock-manifest-v2 缺少 base64= 字段");
+    };
+    let manifest_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_raw.trim())
+        .context("解码 GitHub Release 内嵌 ReleaseManifestV2 Base64 失败")?;
+    let sig_str = sig_kv.trim();
+    if sig_str.is_empty() {
+        bail!("GitHub Release 说明中的 snaildock-manifest-v2 签名为空");
+    }
+    let end_idx = start + EMBEDDED_MANIFEST_V2_PREFIX.len() + end_rel + 3;
+    let mut cleaned = String::with_capacity(raw.len());
+    cleaned.push_str(&raw[..start]);
+    cleaned.push_str(&raw[end_idx..]);
+    let trimmed_notes = cleaned.trim();
+    let clean_notes = (!trimmed_notes.is_empty()).then(|| trimmed_notes.to_string());
+    Ok((Some((manifest_bytes, sig_str.to_string())), clean_notes))
 }
 
 fn env_nonempty(k: &str) -> Option<String> {
@@ -434,7 +481,7 @@ fn build_update_from_github_release(
         );
     };
     let arch = host_release_arch();
-    let is_arc = |a: &GitHubReleaseAsset| a.name.ends_with(".zip") || a.name.ends_with(".tar.gz");
+    let is_arc = |a: &GitHubReleaseAsset| is_supported_release_archive_name(&a.name);
     let asset = m
         .asset_name
         .as_deref()
@@ -516,9 +563,9 @@ pub fn fetch_github_latest_release_with_proxy(
     let rel: GitHubReleasePayload =
         serde_json::from_slice(&r.bytes()?).context("invalid GitHub Release API JSON")?;
 
-    // Prefer Ed25519-signed `latest-v2.json` + `latest-v2.json.sig`.
-    // If `latest-v2.json` is present, signature verification MUST succeed (NEVER silently downgrade
-    // to unsigned `latest.json` on missing/invalid signature!).
+    // 1. Prefer Ed25519-signed `latest-v2.json` + `latest-v2.json.sig` release assets if present.
+    //    If `latest-v2.json` is present, signature verification MUST succeed (NEVER silently downgrade
+    //    to unsigned `latest.json` on missing/invalid signature!).
     if let Some(v2_asset) = rel.assets.iter().find(|a| a.name == "latest-v2.json") {
         let Some(sig_asset) = rel.assets.iter().find(|a| a.name == "latest-v2.json.sig") else {
             bail!(
@@ -535,6 +582,24 @@ pub fn fetch_github_latest_release_with_proxy(
         return build_update_from_github_release_v2(
             &repo,
             &rel,
+            &v2_bytes,
+            &sig_str,
+            env!("CARGO_PKG_VERSION"),
+            tok.is_some(),
+        );
+    }
+
+    // 2. Single-DMG release format: Ed25519-signed `ReleaseManifestV2` embedded invisibly in the
+    //    GitHub Release notes (`<!-- snaildock-manifest-v2:base64=<B64>:sig=<SIG> -->`).
+    //    If present, Ed25519 verification MUST succeed (never silently downgraded).
+    let (embedded_v2, cleaned_body) =
+        extract_embedded_manifest_v2_from_release_body(rel.body.as_deref())?;
+    if let Some((v2_bytes, sig_str)) = embedded_v2 {
+        let mut clean_rel = rel.clone();
+        clean_rel.body = cleaned_body;
+        return build_update_from_github_release_v2(
+            &repo,
+            &clean_rel,
             &v2_bytes,
             &sig_str,
             env!("CARGO_PKG_VERSION"),
@@ -564,7 +629,7 @@ fn build_update_from_github_release_v2(
     let mut upd =
         parse_release_manifest_v2_verified(manifest_bytes, sig_b64, &format!("GitHub {repo}"), cur)?;
     let arch = host_release_arch();
-    let is_arc = |a: &GitHubReleaseAsset| a.name.ends_with(".zip") || a.name.ends_with(".tar.gz");
+    let is_arc = |a: &GitHubReleaseAsset| is_supported_release_archive_name(&a.name);
     let expected_name = upd
         .manifest_v2
         .as_ref()
@@ -723,6 +788,131 @@ fn cleanup_stale_update_entries(base: &Path, dl_dir: &Path, keep_archive: &Path,
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateArchiveKind {
+    Dmg,
+    TarGz,
+    Zip,
+}
+
+impl UpdateArchiveKind {
+    fn from_url(u: &str) -> Self {
+        let lower = u.to_ascii_lowercase();
+        if lower.contains(".dmg") {
+            Self::Dmg
+        } else if lower.contains(".tar.gz") || lower.contains(".tgz") {
+            Self::TarGz
+        } else {
+            Self::Zip
+        }
+    }
+
+    fn ext(self) -> &'static str {
+        match self {
+            Self::Dmg => "dmg",
+            Self::TarGz => "tar.gz",
+            Self::Zip => "zip",
+        }
+    }
+
+    fn detect_file(path: &Path, fallback: Self) -> Self {
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return fallback;
+        };
+        let mut head = [0u8; 4];
+        let n = f.read(&mut head).unwrap_or(0);
+        if n >= 4 && head == [0x50, 0x4B, 0x03, 0x04] {
+            return Self::Zip;
+        }
+        if n >= 2 && head[..2] == [0x1F, 0x8B] {
+            return Self::TarGz;
+        }
+        if let Ok(len) = f.metadata().map(|m| m.len()) {
+            if len >= 512 && f.seek(SeekFrom::End(-512)).is_ok() {
+                let mut koly = [0u8; 4];
+                if f.read_exact(&mut koly).is_ok() && &koly == b"koly" {
+                    return Self::Dmg;
+                }
+            }
+        }
+        fallback
+    }
+}
+
+fn extract_dmg_to_stage_dir(dmg_path: &Path, stage_dir: &Path) -> Result<()> {
+    struct DmgMountGuard<'a>(&'a Path);
+    impl Drop for DmgMountGuard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args([
+                    std::ffi::OsStr::new("detach"),
+                    self.0.as_os_str(),
+                    std::ffi::OsStr::new("-force"),
+                    std::ffi::OsStr::new("-quiet"),
+                ])
+                .status();
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+
+    let mount_dir = stage_dir.join(".dmg-mount");
+    std::fs::create_dir_all(&mount_dir)?;
+    let _guard = DmgMountGuard(&mount_dir);
+    let out = Command::new("/usr/bin/hdiutil")
+        .args([
+            std::ffi::OsStr::new("attach"),
+            dmg_path.as_os_str(),
+            std::ffi::OsStr::new("-mountpoint"),
+            mount_dir.as_os_str(),
+            std::ffi::OsStr::new("-nobrowse"),
+            std::ffi::OsStr::new("-readonly"),
+            std::ffi::OsStr::new("-noautoopen"),
+            std::ffi::OsStr::new("-quiet"),
+        ])
+        .output()
+        .context("invoke hdiutil attach on downloaded DMG")?;
+    if !out.status.success() {
+        bail!(
+            "failed to mount downloaded update DMG: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let is_valid_app = |p: &Path| {
+        p.extension().and_then(|e| e.to_str()) == Some("app")
+            && p.join("Contents/MacOS/snaildock").is_file()
+    };
+    let direct = mount_dir.join("SnailDock.app");
+    let mounted_app = if is_valid_app(&direct) {
+        direct
+    } else {
+        std::fs::read_dir(&mount_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| !e.file_type().is_ok_and(|t| t.is_symlink()))
+            .map(|e| e.path())
+            .find(|p| is_valid_app(p))
+            .ok_or_else(|| anyhow::anyhow!("mounted DMG did not contain a valid SnailDock.app"))?
+    };
+
+    let dst_app = stage_dir.join(
+        mounted_app
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("SnailDock.app")),
+    );
+    let copy_ok = Command::new("/usr/bin/ditto")
+        .args([mounted_app.as_os_str(), dst_app.as_os_str()])
+        .status()
+        .context("copy SnailDock.app out of mounted DMG")?
+        .success();
+    if !copy_ok {
+        bail!("failed to copy SnailDock.app from mounted update DMG");
+    }
+    Ok(())
+}
+
 pub fn download_and_stage_remote_update_verified(
     url: &str,
     expected_sha256: Option<&str>,
@@ -761,43 +951,46 @@ pub fn download_and_stage_remote_update_verified_with_options(
     std::fs::create_dir_all(&stage_dir)?;
 
     let res: Result<PathBuf> = (|| {
-        let url_tgz = url.contains(".tar.gz") || url.contains(".tgz");
-        let cached_arc = |is_tgz: bool| {
-            dl_dir.join(format!(
-                "SnailDock-update-{}.{}",
-                &exp[..12],
-                if is_tgz { "tar.gz" } else { "zip" }
-            ))
+        let url_kind = UpdateArchiveKind::from_url(url);
+        let cached_arc = |k: UpdateArchiveKind| {
+            dl_dir.join(format!("SnailDock-update-{}.{}", &exp[..12], k.ext()))
         };
-        let legacy_arc = |is_tgz: bool| {
-            dl_dir.join(if is_tgz {
-                "SnailDock-update.tar.gz"
-            } else {
-                "SnailDock-update.zip"
-            })
+        let legacy_arc = |k: UpdateArchiveKind| {
+            dl_dir.join(format!("SnailDock-update.{}", k.ext()))
         };
 
         // Fast-path: reuse a verified local archive whose SHA-256 already matches `exp` so we
-        // never waste bandwidth re-downloading an identical 44MB release bundle.
-        let mut verified_cache: Option<(PathBuf, bool)> = None;
-        for (cand, is_tgz) in [
-            (cached_arc(url_tgz), url_tgz),
-            (cached_arc(!url_tgz), !url_tgz),
-            (legacy_arc(url_tgz), url_tgz),
-            (legacy_arc(!url_tgz), !url_tgz),
-        ] {
-            if cand.is_file()
-                && sha256_file_hex(&cand).is_ok_and(|h| h.eq_ignore_ascii_case(&exp))
-            {
-                let sz = std::fs::metadata(&cand).map(|m| m.len()).unwrap_or(0);
-                on_progress(sz, (sz > 0).then_some(sz));
-                verified_cache = Some((cand, is_tgz));
+        // never waste bandwidth re-downloading an identical release bundle.
+        let all_kinds = [
+            url_kind,
+            UpdateArchiveKind::Dmg,
+            UpdateArchiveKind::Zip,
+            UpdateArchiveKind::TarGz,
+        ];
+        let mut verified_cache: Option<(PathBuf, UpdateArchiveKind)> = None;
+        for is_legacy in [false, true] {
+            for k in all_kinds {
+                let cand = if is_legacy {
+                    legacy_arc(k)
+                } else {
+                    cached_arc(k)
+                };
+                if cand.is_file()
+                    && sha256_file_hex(&cand).is_ok_and(|h| h.eq_ignore_ascii_case(&exp))
+                {
+                    let sz = std::fs::metadata(&cand).map(|m| m.len()).unwrap_or(0);
+                    on_progress(sz, (sz > 0).then_some(sz));
+                    verified_cache = Some((cand, k));
+                    break;
+                }
+            }
+            if verified_cache.is_some() {
                 break;
             }
         }
 
-        let (arc, tgz) = if let Some((cached, is_tgz)) = verified_cache {
-            (cached, is_tgz)
+        let (arc, kind) = if let Some((cached, k)) = verified_cache {
+            (cached, k)
         } else {
             let eff = if use_github_api_auth {
                 let Some(tok) = resolve_github_token() else {
@@ -819,8 +1012,12 @@ pub fn download_and_stage_remote_update_verified_with_options(
                 url.to_string()
             };
 
-            let is_tgz = eff.contains(".tar.gz") || eff.contains(".tgz");
-            let final_arc = cached_arc(is_tgz);
+            let eff_kind = if url_kind != UpdateArchiveKind::Zip {
+                url_kind
+            } else {
+                UpdateArchiveKind::from_url(&eff)
+            };
+            let final_arc = cached_arc(eff_kind);
             let part_arc = dl_dir.join(format!(
                 "SnailDock-update-{}-{}-{}-{seq}.part",
                 &exp[..12],
@@ -828,7 +1025,7 @@ pub fn download_and_stage_remote_update_verified_with_options(
                 monotonic_ms()
             ));
             // Use 20s connect timeout + TCP keepalive + generous 10-minute total timeout for
-            // 44MB+ release bundles so slow links finish without prematurely aborting.
+            // release bundles so slow links finish without prematurely aborting.
             let dl_client = http_client_with_options(20, Some(600), true, proxy)?;
             let mut r = http_get_ok_with_client(
                 &dl_client,
@@ -873,29 +1070,43 @@ pub fn download_and_stage_remote_update_verified_with_options(
                 let _ = std::fs::remove_file(&part_arc);
                 return Err(err).context("commit verified update archive");
             }
-            (final_arc, is_tgz)
+            (final_arc, eff_kind)
         };
 
         cleanup_stale_update_entries(&base, &dl_dir, &arc, &stage_dir);
 
-        let (bin, args): (&str, Vec<&std::ffi::OsStr>) = if tgz {
-            (
-                "/usr/bin/tar",
-                vec![
-                    "-xzf".as_ref(),
-                    arc.as_ref(),
-                    "-C".as_ref(),
-                    stage_dir.as_ref(),
-                ],
-            )
-        } else {
-            (
-                "/usr/bin/ditto",
-                vec!["-xk".as_ref(), arc.as_ref(), stage_dir.as_ref()],
-            )
-        };
-        if !Command::new(bin).args(args).status()?.success() {
-            bail!("failed to extract downloaded update archive");
+        let actual_kind = UpdateArchiveKind::detect_file(&arc, kind);
+        match actual_kind {
+            UpdateArchiveKind::Dmg => {
+                extract_dmg_to_stage_dir(&arc, &stage_dir)?;
+            }
+            UpdateArchiveKind::TarGz => {
+                let ok = Command::new("/usr/bin/tar")
+                    .args([
+                        std::ffi::OsStr::new("-xzf"),
+                        arc.as_os_str(),
+                        std::ffi::OsStr::new("-C"),
+                        stage_dir.as_os_str(),
+                    ])
+                    .status()?
+                    .success();
+                if !ok {
+                    bail!("failed to extract downloaded update tar.gz archive");
+                }
+            }
+            UpdateArchiveKind::Zip => {
+                let ok = Command::new("/usr/bin/ditto")
+                    .args([
+                        std::ffi::OsStr::new("-xk"),
+                        arc.as_os_str(),
+                        stage_dir.as_os_str(),
+                    ])
+                    .status()?
+                    .success();
+                if !ok {
+                    bail!("failed to extract downloaded update zip archive");
+                }
+            }
         }
 
         let direct = stage_dir.join("SnailDock.app");
@@ -1464,6 +1675,93 @@ mod tests {
             false,
         )
         .is_err());
+
+        // 6. Single-DMG release notes with embedded Ed25519-signed manifest comment parse cleanly,
+        //    strip the invisible comment from user-facing notes, resolve the `.dmg` asset URL,
+        //    and reject tampered signatures without downgrading.
+        let mbytes_v2 = serde_json::to_vec_pretty(&manifest).unwrap();
+        let sig_v2 = sign_bytes_ed25519_dev(&mbytes_v2);
+        let b64_v2 = base64::engine::general_purpose::STANDARD.encode(&mbytes_v2);
+        let body_with_embed = format!(
+            "Release notes for v0.9.9\n\n<!-- snaildock-manifest-v2:base64={b64_v2}:sig={sig_v2} -->\n"
+        );
+        let (extracted, cleaned_notes) =
+            extract_embedded_manifest_v2_from_release_body(Some(&body_with_embed)).unwrap();
+        let (ext_bytes, ext_sig) = extracted.unwrap();
+        assert_eq!(ext_bytes, mbytes_v2);
+        assert_eq!(ext_sig, sig_v2);
+        assert_eq!(cleaned_notes.as_deref(), Some("Release notes for v0.9.9"));
+
+        let dmg_rel = GitHubReleasePayload {
+            tag_name: "v0.9.9".into(),
+            body: cleaned_notes,
+            published_at: Some("2026-12-25T00:00:00Z".into()),
+            assets: vec![GitHubReleaseAsset {
+                name: "SnailDock-macos-arm64.dmg".into(),
+                url: "https://api.github.com/assets/999".into(),
+                browser_download_url: "https://github.com/r/SnailDock-macos-arm64.dmg".into(),
+            }],
+        };
+        let mut dmg_manifest = manifest.clone();
+        dmg_manifest.notes = None;
+        dmg_manifest.artifacts.shell_app = Some(snaildock_domain::ReleaseArtifactRef {
+            url: "https://github.com/r/SnailDock-macos-arm64.dmg".into(),
+            sha256: "b".repeat(64),
+            size_bytes: 5678,
+        });
+        let dmg_mbytes = serde_json::to_vec_pretty(&dmg_manifest).unwrap();
+        let dmg_sig = sign_bytes_ed25519_dev(&dmg_mbytes);
+        let dmg_upd =
+            build_update_from_github_release_v2("o/r", &dmg_rel, &dmg_mbytes, &dmg_sig, "0.1.0", false)
+                .unwrap();
+        assert_eq!(
+            dmg_upd.download_url.as_deref(),
+            Some("https://github.com/r/SnailDock-macos-arm64.dmg")
+        );
+        assert_eq!(dmg_upd.notes.as_deref(), Some("Release notes for v0.9.9"));
+        assert!(extract_embedded_manifest_v2_from_release_body(Some(
+            "notes\n<!-- snaildock-manifest-v2:base64=bad!"
+        ))
+        .is_err());
+
+        #[cfg(target_os = "macos")]
+        {
+            let dmg_src = dir.join("dmg_src");
+            std::fs::create_dir_all(&dmg_src).unwrap();
+            let _ = Command::new("/usr/bin/ditto")
+                .args([app.as_os_str(), dmg_src.join("SnailDock.app").as_os_str()])
+                .status()
+                .unwrap();
+            std::os::unix::fs::symlink("/Applications", dmg_src.join("Applications")).unwrap();
+            let dmg_file = dir.join("SnailDock-test.dmg");
+            let hdi_ok = Command::new("/usr/bin/hdiutil")
+                .args([
+                    std::ffi::OsStr::new("create"),
+                    std::ffi::OsStr::new("-volname"),
+                    std::ffi::OsStr::new("SnailDock"),
+                    std::ffi::OsStr::new("-srcfolder"),
+                    dmg_src.as_os_str(),
+                    std::ffi::OsStr::new("-ov"),
+                    std::ffi::OsStr::new("-format"),
+                    std::ffi::OsStr::new("UDZO"),
+                    dmg_file.as_os_str(),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if hdi_ok {
+                assert_eq!(
+                    UpdateArchiveKind::detect_file(&dmg_file, UpdateArchiveKind::Zip),
+                    UpdateArchiveKind::Dmg
+                );
+                let extract_dir = dir.join("dmg_extracted");
+                std::fs::create_dir_all(&extract_dir).unwrap();
+                extract_dmg_to_stage_dir(&dmg_file, &extract_dir).unwrap();
+                assert!(extract_dir
+                    .join("SnailDock.app/Contents/MacOS/snaildock")
+                    .is_file());
+                assert!(!extract_dir.join(".dmg-mount").exists());
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

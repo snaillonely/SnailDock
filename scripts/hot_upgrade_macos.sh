@@ -68,7 +68,11 @@ mkdir -p "${RELEASES_DIR}"
 
 MANIFEST_JSON="${ROOT_DIR}/dist/latest-v2.json"
 MANIFEST_SIG="${ROOT_DIR}/dist/latest-v2.json.sig"
-"${STAGING_APP}/Contents/MacOS/snaildock" --verify-manifest "${MANIFEST_JSON}" "${MANIFEST_SIG}"
+if [[ -z "${SNAILDOCK_ED25519_PRIVATE_KEY_B64:-}" ]]; then
+  SNAILDOCK_ALLOW_DEV_LOCAL_UPDATE=1 "${STAGING_APP}/Contents/MacOS/snaildock" --verify-manifest "${MANIFEST_JSON}" "${MANIFEST_SIG}"
+else
+  "${STAGING_APP}/Contents/MacOS/snaildock" --verify-manifest "${MANIFEST_JSON}" "${MANIFEST_SIG}"
+fi
 
 APP_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${MANIFEST_JSON}")"
 HASH12="$(shasum -a 256 "${MANIFEST_JSON}" | awk '{print substr($1,1,12)}')"

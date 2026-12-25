@@ -13,10 +13,15 @@ use sha2::{Digest, Sha256};
 
 use crate::{write_atomic_durable, write_json_durable};
 
-/// Deterministic dev Ed25519 seed used ONLY when no production release public key is compiled in
-/// or configured via `SNAILDOCK_TRUSTED_ED25519_PUBKEY_HEX`. Production CI injects a secret key
-/// via `SNAILDOCK_ED25519_PRIVATE_KEY_B64` and compiles the matching public key into Tier 1 via
-/// `SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX`.
+/// Official SnailDock GitHub Release Ed25519 public key (`snaillonely/SnailDock`).
+/// Public verification key ONLY — private signing key resides exclusively in GitHub Actions Secrets.
+pub const DEFAULT_RELEASE_ED25519_PUBKEY_HEX: &str =
+    "37b0e0d3ba95979f66883d2881ec0af1aa544cb4942faf744ae52b8f5e5fe197";
+
+/// Deterministic dev Ed25519 seed used ONLY in debug builds or when
+/// `SNAILDOCK_ALLOW_DEV_LOCAL_UPDATE=1` is explicitly enabled. Production CI injects a secret key
+/// via `SNAILDOCK_ED25519_PRIVATE_KEY_B64` matching `DEFAULT_RELEASE_ED25519_PUBKEY_HEX` (or
+/// compile-time override `SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX`).
 const DEV_FALLBACK_SEED: [u8; 32] = [
     0x3e, 0x0a, 0x8a, 0x45, 0x19, 0xc2, 0x6b, 0xf2, 0x88, 0xd7, 0xa7, 0xcb, 0xc8, 0xe4, 0x4c, 0xb9,
     0x2a, 0x21, 0xf0, 0xf1, 0x8b, 0x91, 0xf8, 0x0d, 0xb4, 0x92, 0xfc, 0x8d, 0x64, 0x30, 0xce, 0xb6,
@@ -127,36 +132,58 @@ pub fn is_dev_update_override_enabled() -> bool {
 /// 1. Runtime override `SNAILDOCK_TRUSTED_ED25519_PUBKEY_HEX` (single or comma-separated 64-char
 ///    hex keys; invalid hex fails immediately).
 /// 2. Compile-time release key(s) `SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX` (injected by CI; supports
-///    comma-separated keys for seamless publisher key rotation).
-/// 3. Built-in dev public key ONLY when `allow_dev_fallback` is true (debug builds or explicit
-///    `SNAILDOCK_ALLOW_DEV_LOCAL_UPDATE=1`). Release builds without a configured publisher key
-///    refuse to silently trust the public dev seed.
-pub fn resolve_trusted_ed25519_pubkeys_with_policy(
+///    comma-separated keys for seamless publisher key rotation), falling back to the built-in
+///    official repository public key [`DEFAULT_RELEASE_ED25519_PUBKEY_HEX`].
+/// 3. Built-in dev public key is appended ONLY when `allow_dev_fallback` is true (debug builds or
+///    explicit `SNAILDOCK_ALLOW_DEV_LOCAL_UPDATE=1`). Release builds never trust the dev seed.
+pub fn resolve_trusted_ed25519_pubkeys_from_sources(
+    runtime_env: Option<&str>,
+    compiled_or_default: Option<&str>,
     allow_dev_fallback: bool,
 ) -> Result<Vec<[u8; 32]>> {
-    if let Ok(env_hex) = std::env::var("SNAILDOCK_TRUSTED_ED25519_PUBKEY_HEX") {
+    if let Some(env_hex) = runtime_env {
         let trimmed = env_hex.trim();
         if !trimmed.is_empty() {
             return decode_hex_32_list(trimmed)
                 .context("invalid SNAILDOCK_TRUSTED_ED25519_PUBKEY_HEX");
         }
     }
-    if let Some(compiled) = option_env!("SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX") {
+    let mut keys = Vec::new();
+    if let Some(compiled) = compiled_or_default {
         let trimmed = compiled.trim();
         if !trimmed.is_empty() {
-            return decode_hex_32_list(trimmed)
-                .context("invalid compiled SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX");
+            keys = decode_hex_32_list(trimmed)
+                .context("invalid compiled SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX")?;
         }
     }
-    if !allow_dev_fallback {
+    if allow_dev_fallback {
+        let kp = dev_ed25519_keypair();
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(kp.public_key().as_ref());
+        if !keys.contains(&pk) {
+            keys.push(pk);
+        }
+    }
+    if keys.is_empty() {
         bail!(
             "no trusted release Ed25519 public key configured (set SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX at build time or SNAILDOCK_TRUSTED_ED25519_PUBKEY_HEX; refusing dev fallback key)"
         );
     }
-    let kp = dev_ed25519_keypair();
-    let mut pk = [0u8; 32];
-    pk.copy_from_slice(kp.public_key().as_ref());
-    Ok(vec![pk])
+    Ok(keys)
+}
+
+pub fn resolve_trusted_ed25519_pubkeys_with_policy(
+    allow_dev_fallback: bool,
+) -> Result<Vec<[u8; 32]>> {
+    let runtime_env = std::env::var("SNAILDOCK_TRUSTED_ED25519_PUBKEY_HEX").ok();
+    let compiled = option_env!("SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX")
+        .filter(|s| !s.trim().is_empty())
+        .or(Some(DEFAULT_RELEASE_ED25519_PUBKEY_HEX));
+    resolve_trusted_ed25519_pubkeys_from_sources(
+        runtime_env.as_deref(),
+        compiled,
+        allow_dev_fallback,
+    )
 }
 
 pub fn resolve_trusted_ed25519_pubkeys_checked() -> Result<Vec<[u8; 32]>> {
@@ -1058,9 +1085,14 @@ mod tests {
             std::env::remove_var("SNAILDOCK_ALLOW_DEV_LOCAL_UPDATE");
         }
 
-        // Strict release policy (`allow_dev_fallback = false`) MUST reject dev-signed manifests
-        // when no release key is configured.
-        assert!(resolve_trusted_ed25519_pubkeys_with_policy(false).is_err());
+        // Strict release policy (`allow_dev_fallback = false`) MUST reject when no release key is
+        // configured, and MUST trust the built-in official release public key while still rejecting
+        // dev-signed manifests.
+        assert!(resolve_trusted_ed25519_pubkeys_from_sources(None, None, false).is_err());
+        assert_eq!(
+            resolve_trusted_ed25519_pubkeys_with_policy(false).unwrap().len(),
+            1
+        );
         assert!(verify_manifest_with_policy(&mbytes, &dev_sig, false).is_err());
 
         // Malformed configured pubkey hex MUST be rejected (never silently fallback to dev key).
