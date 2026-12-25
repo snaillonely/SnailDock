@@ -1,0 +1,21 @@
+[package]
+name = "snaildock-ui-worker"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "snaildock-ui-worker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+snaildock-domain.workspace = true
+snaildock-platform.workspace = true
+snaildock-runtime.workspace = true
+snaildock-sys.workspace = true
+snaildock-ui.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

@@ -1,0 +1,112 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/snaildock-domain",
+    "crates/snaildock-sys",
+    "crates/snaildock-platform",
+    "crates/snaildock-storage",
+    "crates/snaildock-adapters",
+    "crates/snaildock-terminal",
+    "crates/snaildock-runtime",
+    "crates/snaildock-shell",
+    "crates/snaildock-document",
+    "crates/snaildock-code",
+    "crates/snaildock-code-gpui",
+    "crates/snaildock-markdown",
+    "crates/snaildock-markdown-gpui",
+    "crates/snaildock-ui",
+    "apps/snaildock-hook",
+    "apps/snaildock-muxd",
+    "apps/snaildock-cored",
+    "apps/snaildock-ui-worker",
+    "apps/snaildock",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-channel = "2.5"
+base64 = "0.22"
+chrono = "0.4"
+dirs = "6.0"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+image = "0.25.1"
+imagesize = "0.13"
+libc = "0.2"
+lsp-types = "0.97.0"
+lz4_flex = "0.11"
+merman = { version = "0.13.1", default-features = false, features = ["core-diagrams", "svg", "parity-svg", "layout-shoal", "native-compact"] }
+mime_guess = "2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+objc2-web-kit = "0.3"
+parking_lot = "0.12"
+percent-encoding = "2"
+postcard = { version = "1", features = ["alloc"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+ratex-layout = "0.1.16"
+ratex-parser = "0.1.16"
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-types = "0.1.16"
+regex = "1.12"
+resvg = { version = "0.45.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+ring = "0.17"
+ropey = "1.6"
+rusqlite = "0.37.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.9"
+similar = "2"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+sysinfo = "0.31"
+thiserror = "2.0"
+tiny-skia = "0.11.4"
+toml = "0.8"
+toml_edit = "0.22"
+tree-sitter = "0.25.10"
+tree-sitter-bash = "0.25.1"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-css = "0.25.0"
+tree-sitter-go = "0.25.0"
+tree-sitter-html = "0.23.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-md = "0.5.4"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-yaml = "0.7.2"
+ttf-parser = "0.25"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+url = "2.5.9"
+usvg = { version = "0.45.0", default-features = false }
+uuid = { version = "1.27", features = ["v4"] }
+walkdir = "2"
+zed-reqwest = { version = "0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots", "http2", "macos-system-configuration"] }
+zstd = "0.13"
+
+snaildock-domain = { path = "crates/snaildock-domain" }
+snaildock-sys = { path = "crates/snaildock-sys" }
+snaildock-platform = { path = "crates/snaildock-platform" }
+snaildock-storage = { path = "crates/snaildock-storage" }
+snaildock-adapters = { path = "crates/snaildock-adapters" }
+snaildock-terminal = { path = "crates/snaildock-terminal" }
+snaildock-runtime = { path = "crates/snaildock-runtime" }
+snaildock-shell = { path = "crates/snaildock-shell" }
+snaildock-document = { path = "crates/snaildock-document" }
+snaildock-code = { path = "crates/snaildock-code" }
+snaildock-code-gpui = { path = "crates/snaildock-code-gpui" }
+snaildock-markdown = { path = "crates/snaildock-markdown" }
+snaildock-markdown-gpui = { path = "crates/snaildock-markdown-gpui" }
+snaildock-ui = { path = "crates/snaildock-ui" }
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }

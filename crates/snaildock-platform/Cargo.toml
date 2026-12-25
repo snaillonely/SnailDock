@@ -1,0 +1,23 @@
+[package]
+name = "snaildock-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+snaildock-domain.workspace = true
+snaildock-sys.workspace = true
+libc.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+resvg.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+objc2-web-kit.workspace = true

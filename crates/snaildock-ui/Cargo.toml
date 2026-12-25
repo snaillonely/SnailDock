@@ -1,0 +1,28 @@
+[package]
+name = "snaildock-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+gpui.workspace = true
+imagesize.workspace = true
+snaildock-adapters.workspace = true
+snaildock-code.workspace = true
+snaildock-code-gpui.workspace = true
+snaildock-document.workspace = true
+snaildock-domain.workspace = true
+snaildock-markdown.workspace = true
+snaildock-markdown-gpui.workspace = true
+snaildock-platform.workspace = true
+snaildock-runtime.workspace = true
+snaildock-storage.workspace = true
+parking_lot.workspace = true
+ropey.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+snaildock-terminal.workspace = true
+zed-reqwest.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "snaildock-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+snaildock-adapters.workspace = true
+snaildock-domain.workspace = true
+snaildock-platform.workspace = true
+snaildock-storage.workspace = true
+snaildock-sys.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snaildock-terminal.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+zed-reqwest.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

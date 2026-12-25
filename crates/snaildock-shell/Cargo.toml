@@ -1,0 +1,23 @@
+[package]
+name = "snaildock-shell"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+snaildock-domain.workspace = true
+snaildock-platform.workspace = true
+snaildock-runtime.workspace = true
+snaildock-sys.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snaildock-terminal.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-foundation.workspace = true

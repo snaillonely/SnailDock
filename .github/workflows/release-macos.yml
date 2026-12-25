@@ -1,0 +1,346 @@
+name: Build & Publish macOS Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      bump_version:
+        description: '编译前自动将补丁版本号 +1 并提交回 main'
+        required: false
+        default: true
+        type: boolean
+      update_tier:
+        description: '发布分级：worker_and_daemon（默认 0ms 无感）或 shell_required（需升级 Tier 1 Shell）'
+        required: false
+        default: 'worker_and_daemon'
+        type: choice
+        options:
+          - worker_and_daemon
+          - shell_required
+
+permissions:
+  contents: write
+
+jobs:
+  bump-version:
+    name: Auto-Bump Patch Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.actor != 'github-actions[bot]' &&
+       !contains(github.event.head_commit.message, '[skip ci]') &&
+       !contains(github.event.head_commit.message, '[ci skip]'))
+    concurrency:
+      group: version-bump-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      should_build: ${{ steps.bump.outputs.should_build }}
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+      release_sha: ${{ steps.bump.outputs.release_sha }}
+      short_sha: ${{ steps.bump.outputs.short_sha }}
+      built_at: ${{ steps.bump.outputs.built_at }}
+      commit_msg: ${{ steps.bump.outputs.commit_msg }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bump patch version and push back to main
+        id: bump
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_BUMP_VERSION: ${{ inputs.bump_version }}
+        run: |
+          set -euo pipefail
+
+          extract_ws_version() {
+            awk -F'"' '
+              /^\[workspace\.package\]/ { in_ws=1; next }
+              /^\[/ { in_ws=0 }
+              in_ws && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
+            '
+          }
+
+          TARGET_BRANCH="${GITHUB_REF_NAME}"
+          ORIG_SHA="$(git rev-parse HEAD)"
+          ORIG_COMMIT_MSG="$(git log -1 --pretty=%s)"
+
+          git fetch origin "${TARGET_BRANCH}"
+          REMOTE_SHA="$(git rev-parse "origin/${TARGET_BRANCH}")"
+          if [[ "${REMOTE_SHA}" != "${ORIG_SHA}" ]]; then
+            echo "origin/${TARGET_BRANCH} moved ahead (${ORIG_SHA} -> ${REMOTE_SHA}); skipping stale run."
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          SHOULD_BUMP="true"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_BUMP_VERSION}" == "false" ]]; then
+            SHOULD_BUMP="false"
+            echo "Manual dispatch requested bump_version=false; keeping existing version."
+          elif [[ "${EVENT_NAME}" == "push" ]] && [[ -n "${BEFORE_SHA}" ]] && [[ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            PREV_VER="$(git show "${BEFORE_SHA}:Cargo.toml" 2>/dev/null | extract_ws_version || true)"
+            CURR_VER="$(extract_ws_version < Cargo.toml || true)"
+            if [[ -n "${PREV_VER}" && -n "${CURR_VER}" && "${PREV_VER}" != "${CURR_VER}" ]]; then
+              SHOULD_BUMP="false"
+              echo "Detected manual version change in push (${PREV_VER} -> ${CURR_VER}); skipping auto patch bump."
+            fi
+          fi
+
+          if [[ "${SHOULD_BUMP}" == "true" ]]; then
+            BUMP_MSG="$(bash scripts/bump_patch_version.sh)"
+            echo "Auto-bumped version: ${BUMP_MSG}"
+
+            APP_VERSION="$(extract_ws_version < Cargo.toml)"
+            if [[ ! "${APP_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "Failed to parse bumped version from Cargo.toml: '${APP_VERSION}'" >&2
+              exit 1
+            fi
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git add Cargo.toml
+            if [[ -f Cargo.lock ]] && git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+              git add Cargo.lock
+            fi
+
+            git commit -m "chore(release): bump version to v${APP_VERSION} [skip ci]"
+
+            if ! git push origin "HEAD:${TARGET_BRANCH}"; then
+              git fetch origin "${TARGET_BRANCH}"
+              NEW_REMOTE_SHA="$(git rev-parse "origin/${TARGET_BRANCH}")"
+              if [[ "${NEW_REMOTE_SHA}" != "${ORIG_SHA}" ]]; then
+                echo "A newer push landed on origin/${TARGET_BRANCH} (${NEW_REMOTE_SHA}); skipping superseded run."
+                echo "should_build=false" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+              echo "Failed to push bumped version commit to origin/${TARGET_BRANCH}." >&2
+              exit 1
+            fi
+          else
+            APP_VERSION="$(extract_ws_version < Cargo.toml)"
+            if [[ ! "${APP_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "Failed to parse version from Cargo.toml: '${APP_VERSION}'" >&2
+              exit 1
+            fi
+          fi
+
+          RELEASE_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          echo "version=${APP_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${APP_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "release_sha=${RELEASE_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "built_at=${BUILT_AT}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "commit_msg<<EOF"
+            echo "${ORIG_COMMIT_MSG}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-macos-arm64:
+    name: macOS Apple Silicon (3-Tier .app + Ed25519 Release)
+    needs: bump-version
+    if: needs.bump-version.outputs.should_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    concurrency:
+      group: macos-release-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX: ${{ vars.SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX }}
+
+    steps:
+      - name: Checkout bumped commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.bump-version.outputs.release_sha }}
+          fetch-depth: 2
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-arm64-release
+
+      - name: Build and bundle 3-tier release SnailDock.app
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.bump-version.outputs.version }}
+          SNAILDOCK_ED25519_PRIVATE_KEY_B64: ${{ secrets.SNAILDOCK_ED25519_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/bundle_macos_app.sh
+          ./scripts/bundle_macos_app.sh release
+          codesign --verify --deep --strict dist/SnailDock.app
+          BIN_VER="$(dist/SnailDock.app/Contents/MacOS/snaildock --version)"
+          echo "Built binary version: ${BIN_VER}"
+          if [[ "${BIN_VER}" != "SnailDock ${APP_VERSION}" ]]; then
+            echo "Version mismatch: expected 'SnailDock ${APP_VERSION}', got '${BIN_VER}'" >&2
+            exit 1
+          fi
+          dist/SnailDock.app/Contents/MacOS/snaildock --shell-self-check
+          dist/SnailDock.app/Contents/Helpers/snaildock-ui-worker --self-check
+          dist/SnailDock.app/Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored --self-check
+          dist/SnailDock.app/Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd --self-check
+
+      - name: Archive 3-tier artifacts and generate Ed25519-signed manifests
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.bump-version.outputs.version }}
+          RELEASE_TAG: ${{ needs.bump-version.outputs.tag }}
+          SHORT_SHA: ${{ needs.bump-version.outputs.short_sha }}
+          BUILT_AT: ${{ needs.bump-version.outputs.built_at }}
+          COMMIT_MSG: ${{ needs.bump-version.outputs.commit_msg }}
+          UPDATE_TIER: ${{ inputs.update_tier || 'worker_and_daemon' }}
+          SNAILDOCK_ED25519_PRIVATE_KEY_B64: ${{ secrets.SNAILDOCK_ED25519_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          ASSET_NAME="SnailDock-macos-arm64.zip"
+          ARCHIVE_PATH="dist/${ASSET_NAME}"
+          WORKER_ASSET="snaildock-ui-worker-macos-arm64"
+          CORED_ASSET="snaildock-cored-macos-arm64"
+          MUXD_ASSET="snaildock-muxd-macos-arm64"
+
+          rm -f "${ARCHIVE_PATH}" dist/latest.json dist/latest-v2.json dist/latest-v2.json.sig
+          ditto -c -k --sequesterRsrc --keepParent dist/SnailDock.app "${ARCHIVE_PATH}"
+          cp dist/SnailDock.app/Contents/Helpers/snaildock-ui-worker "dist/${WORKER_ASSET}"
+          cp dist/SnailDock.app/Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored "dist/${CORED_ASSET}"
+          cp dist/SnailDock.app/Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd "dist/${MUXD_ASSET}"
+
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          ZIP_SHA="$(shasum -a 256 "${ARCHIVE_PATH}" | awk '{print $1}')"
+          ZIP_SZ="$(stat -f%z "${ARCHIVE_PATH}")"
+          WORKER_SHA="$(shasum -a 256 "dist/${WORKER_ASSET}" | awk '{print $1}')"
+          WORKER_SZ="$(stat -f%z "dist/${WORKER_ASSET}")"
+          CORED_SHA="$(shasum -a 256 "dist/${CORED_ASSET}" | awk '{print $1}')"
+          CORED_SZ="$(stat -f%z "dist/${CORED_ASSET}")"
+          MUXD_SHA="$(shasum -a 256 "dist/${MUXD_ASSET}" | awk '{print $1}')"
+          MUXD_SZ="$(stat -f%z "dist/${MUXD_ASSET}")"
+
+          python3 - <<'PY' \
+            "${APP_VERSION}" "${BASE_URL}" "${ASSET_NAME}" "${ZIP_SHA}" "${ZIP_SZ}" \
+            "${WORKER_ASSET}" "${WORKER_SHA}" "${WORKER_SZ}" \
+            "${CORED_ASSET}" "${CORED_SHA}" "${CORED_SZ}" \
+            "${MUXD_ASSET}" "${MUXD_SHA}" "${MUXD_SZ}" \
+            "${SHORT_SHA}" "${BUILT_AT}" "${COMMIT_MSG}" "${UPDATE_TIER}"
+          import json, sys
+          (
+            version, base_url, asset_name, zip_sha, zip_sz,
+            worker_asset, worker_sha, worker_sz,
+            cored_asset, cored_sha, cored_sz,
+            muxd_asset, muxd_sha, muxd_sz,
+            commit_sha, built_at, notes, update_tier
+          ) = sys.argv[1:]
+
+          legacy = {
+            "version": version,
+            "url": f"{base_url}/{asset_name}",
+            "asset_name": asset_name,
+            "sha256": zip_sha,
+            "notes": notes,
+            "min_muxd_protocol": 1,
+            "commit_sha": commit_sha,
+            "arch": "arm64",
+            "published_at": built_at,
+          }
+          with open("dist/latest.json", "w", encoding="utf-8") as f:
+            json.dump(legacy, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+
+          v2 = {
+            "schema_version": 2,
+            "version": version,
+            "shell_abi_version": 1,
+            "min_shell_version": "0.1.0",
+            "min_muxd_protocol": 1,
+            "update_tier": update_tier,
+            "arch": "arm64",
+            "commit_sha": commit_sha,
+            "published_at": built_at,
+            "notes": notes,
+            "artifacts": {
+              "ui_worker": {
+                "url": f"{base_url}/{worker_asset}",
+                "sha256": worker_sha,
+                "size_bytes": int(worker_sz),
+              },
+              "cored": {
+                "url": f"{base_url}/{cored_asset}",
+                "sha256": cored_sha,
+                "size_bytes": int(cored_sz),
+              },
+              "muxd": {
+                "url": f"{base_url}/{muxd_asset}",
+                "sha256": muxd_sha,
+                "size_bytes": int(muxd_sz),
+              },
+              "shell_app": {
+                "url": f"{base_url}/{asset_name}",
+                "sha256": zip_sha,
+                "size_bytes": int(zip_sz),
+              },
+            },
+          }
+          with open("dist/latest-v2.json", "w", encoding="utf-8") as f:
+            json.dump(v2, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+          PY
+
+          dist/SnailDock.app/Contents/MacOS/snaildock --sign-manifest dist/latest-v2.json dist/latest-v2.json.sig
+          dist/SnailDock.app/Contents/MacOS/snaildock --verify-manifest dist/latest-v2.json dist/latest-v2.json.sig
+          cat dist/latest-v2.json
+
+      - name: Publish rolling GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ needs.bump-version.outputs.version }}
+          RELEASE_TAG: ${{ needs.bump-version.outputs.tag }}
+          RELEASE_SHA: ${{ needs.bump-version.outputs.release_sha }}
+          SHORT_SHA: ${{ needs.bump-version.outputs.short_sha }}
+          COMMIT_MSG: ${{ needs.bump-version.outputs.commit_msg }}
+        run: |
+          set -euo pipefail
+          NOTES="$(printf 'Automated macOS (Apple Silicon) 3-tier release for **v%s** (`%s`).\n\n- Commit: %s\n- Seamless 3-tier hot-upgrade (`Tier 1 Shell ABI v1`, `Tier 2 UI Worker`, `Tier 3a muxd execv`, `Tier 3b cored SCM_RIGHTS`, Ed25519-signed `latest-v2.json.sig`)\n' "${APP_VERSION}" "${SHORT_SHA}" "${COMMIT_MSG}")"
+          ASSETS=(
+            dist/SnailDock-macos-arm64.zip
+            dist/snaildock-ui-worker-macos-arm64
+            dist/snaildock-cored-macos-arm64
+            dist/snaildock-muxd-macos-arm64
+            dist/latest.json
+            dist/latest-v2.json
+            dist/latest-v2.json.sig
+          )
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${RELEASE_TAG}" --title "SnailDock v${APP_VERSION}" --notes "${NOTES}" --latest
+          else
+            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+              --target "${RELEASE_SHA}" \
+              --title "SnailDock v${APP_VERSION}" \
+              --notes "${NOTES}" \
+              --latest
+          fi

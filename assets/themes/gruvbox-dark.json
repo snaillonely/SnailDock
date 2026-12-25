@@ -1,0 +1,188 @@
+{
+  "id": "gruvbox-dark",
+  "name": "Gruvbox Dark",
+  "appearance": "dark",
+  "ui": {
+    "window_bg": "#1D2021",
+    "topbar_bg": "#1D2021",
+    "capsule_bg": "#282828",
+    "sidebar_bg": "#232323",
+    "sidebar_dock_bg": "#1D2021",
+    "card_bg": "#2C2A29",
+    "row_active_bg": "#45403D",
+    "row_hover_bg": "#3A3634",
+    "drawer_bg": "#242424",
+    "modal_bg": "#282828",
+    "border_subtle": "#3C3836",
+    "border_active": "#83A598",
+    "text_primary": "#EBDBB2",
+    "text_secondary": "#D5C4A1",
+    "text_muted": "#928374",
+    "scrim": "#06070B"
+  },
+  "semantic": {
+    "accent": "#83A598",
+    "accent_hover": "#A3C2B6",
+    "on_accent": "#1D2021",
+    "on_solid_dark": "#FFFFFF",
+    "on_solid_light": "#1D2021",
+    "switch_knob": "#FFFFFF",
+    "running": "#83A598",
+    "ready": "#B8BB26",
+    "warning": "#FE8019",
+    "danger": "#FB4934",
+    "purple": "#D3869B",
+    "cyan": "#8EC07C",
+    "info": "#83A598"
+  },
+  "telemetry": {
+    "model": "#83A598",
+    "effort_fg": "#8EC07C",
+    "effort_bg": "#83A598",
+    "popover_effort": "#8EC07C",
+    "cost": "#FB4934",
+    "tokens": "#FE8019",
+    "speed": "#8EC07C",
+    "speed_kpi": "#83A598",
+    "cache": "#B8BB26",
+    "prompts": "#D3869B",
+    "window": "#83A598",
+    "context_bar": "#D3869B",
+    "context_pct": "#A3C2B6",
+    "quota_ok": "#B8BB26",
+    "progress_track": "#3C3836",
+    "progress_marker": "#EBDBB2",
+    "ring_track": "#928374",
+    "capsule_border": "#504945",
+    "popover_border": "#665C54",
+    "net_down": "#B8BB26",
+    "net_up": "#83A598",
+    "mem_value": "#EBDBB2",
+    "project_badge": "#B8BB26"
+  },
+  "dashboard": {
+    "teal": "#8EC07C",
+    "coral": "#FE8019",
+    "mint": "#B8BB26",
+    "sessions": "#8EC07C",
+    "heatmap_empty": "#3C3836",
+    "heatmap_highlight": "#EBDBB2",
+    "comp_input": "#83A598",
+    "comp_cache_read": "#458588",
+    "series": [
+      "#FABD2F",
+      "#B8BB26",
+      "#8EC07C",
+      "#D3869B",
+      "#83A598",
+      "#FE8019"
+    ]
+  },
+  "icons": {
+    "agent_claude": "#FE8019",
+    "agent_codex": "#EBDBB2",
+    "agent_codebuddy": "#B8BB26",
+    "agent_grok": "#EBDBB2",
+    "agent_agy": "#83A598",
+    "agent_shell": "#B8BB26",
+    "shell_chevron": "#D5C4A1",
+    "shell_cursor": "#83A598",
+    "action_btn_bg": {
+      "color": "#3A3634",
+      "alpha": 0.78
+    },
+    "action_btn_border": {
+      "color": "#504945",
+      "alpha": 0.88
+    },
+    "action_btn_fg": "#D5C4A1",
+    "action_btn_hover_bg": {
+      "color": "#83A598",
+      "alpha": 0.22
+    },
+    "action_btn_active_bg": {
+      "color": "#83A598",
+      "alpha": 0.28
+    },
+    "action_btn_active_border": {
+      "color": "#83A598",
+      "alpha": 1.0
+    },
+    "action_btn_active_fg": "#EBDBB2",
+    "pin_idle_bg": {
+      "color": "#3A3634",
+      "alpha": 0.58
+    },
+    "pin_idle_border": {
+      "color": "#504945",
+      "alpha": 0.78
+    },
+    "pin_idle_fg": "#928374",
+    "pin_active_bg": {
+      "color": "#83A598",
+      "alpha": 0.24
+    },
+    "pin_active_border": {
+      "color": "#83A598",
+      "alpha": 0.68
+    },
+    "pin_active_fg": "#83A598",
+    "git_branch_fg": "#D3869B",
+    "git_branch_bg": {
+      "color": "#D3869B",
+      "alpha": 0.16
+    },
+    "new_project_fg": "#83A598",
+    "dock_icon_fg": "#928374",
+    "project_accents": [
+      "#8EC07C",
+      "#D3869B",
+      "#B8BB26",
+      "#83A598",
+      "#FE8019",
+      "#FABD2F"
+    ]
+  },
+  "file_icons": {
+    "folder": "#83A598",
+    "root_folder": "#B8BB26",
+    "markdown": "#83A598",
+    "json": "#FABD2F",
+    "config": "#B8BB26",
+    "database": "#D3869B",
+    "style": "#83A598",
+    "table": "#8EC07C",
+    "code_warm": "#FE8019",
+    "media_danger": "#FB4934",
+    "font": "#EBDBB2",
+    "archive": "#D5C4A1"
+  },
+  "lightbox": {
+    "canvas_dark": "#0E1017",
+    "canvas_light": "#F4F6FA",
+    "canvas_checker": "#8A919E"
+  },
+  "terminal": {
+    "bg": "#282828",
+    "fg": "#EBDBB2",
+    "cursor": "#EBDBB2",
+    "ansi": [
+      "#282828",
+      "#CC241D",
+      "#98971A",
+      "#D79921",
+      "#458588",
+      "#B16286",
+      "#689D6A",
+      "#A89984",
+      "#928374",
+      "#FB4934",
+      "#B8BB26",
+      "#FABD2F",
+      "#83A598",
+      "#D3869B",
+      "#8EC07C",
+      "#EBDBB2"
+    ]
+  }
+}

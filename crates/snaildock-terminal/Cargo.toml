@@ -1,0 +1,17 @@
+[package]
+name = "snaildock-terminal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+base64.workspace = true
+libc.workspace = true
+lz4_flex.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec = "1"
+unicode-width.workspace = true

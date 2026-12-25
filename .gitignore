@@ -1,0 +1,156 @@
+# ==============================================================================
+# Operating Systems
+# ==============================================================================
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.VolumeIcon.icns
+.TemporaryItems
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+
+# ==============================================================================
+# IDEs & Editors
+# ==============================================================================
+# JetBrains (RustRover, IntelliJ, CLion, WebStorm, etc.)
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# VS Code / Cursor / Zed / Antigravity
+.vscode/
+.cursor/
+.zed/
+.agents/
+*.code-workspace
+
+# Xcode
+DerivedData/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Vim / Neovim / Emacs / Sublime
+*.swp
+*.swo
+*.swn
+*.bak
+*.orig
+.netrwhist
+#*#
+.#*
+*.sublime-workspace
+*.sublime-project
+
+# ==============================================================================
+# Rust
+# ==============================================================================
+# Build artifacts (Cargo.lock is intentionally tracked for binary/app crates)
+target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+flamegraph.svg
+perf.data
+perf.data.old
+
+# ==============================================================================
+# Frontend / Node.js / Web
+# ==============================================================================
+# Dependencies & package manager caches
+node_modules/
+.npm/
+.pnpm-store/
+.pnp
+.pnp.*
+.yarn/cache
+.yarn/unplugged
+.yarn/install-state.gz
+
+# Build, bundle & framework outputs
+dist/
+build/
+out/
+.next/
+.nuxt/
+.output/
+.svelte-kit/
+.astro/
+.vite/
+.turbo/
+.parcel-cache/
+.cache/
+.vercel/
+storybook-static/
+
+# Caches, TypeScript & test coverage
+.eslintcache
+.stylelintcache
+.prettiercache
+*.tsbuildinfo
+vite.config.*.timestamp-*
+coverage/
+.nyc_output/
+
+# ==============================================================================
+# Logs, Environment & Local Runtime
+# ==============================================================================
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.local
+
+*.pid
+*.seed
+*.pid.lock
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+tmp/
+temp/
+
+# ==============================================================================
+# Project-Specific / Packaging & Scratch
+# ==============================================================================
+# macOS distribution artifacts
+*.dmg
+*.pkg
+
+# Local architecture explainer build cache
+.archify/

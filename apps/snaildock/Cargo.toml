@@ -1,0 +1,14 @@
+[package]
+name = "snaildock"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "snaildock"
+path = "src/main.rs"
+
+[dependencies]
+snaildock-domain.workspace = true
+snaildock-shell.workspace = true
+snaildock-sys.workspace = true
+snaildock-ui.workspace = true

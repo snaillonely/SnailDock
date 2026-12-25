@@ -1,0 +1,95 @@
+name: Sync Model Pricing Catalog
+
+on:
+  schedule:
+    # Every Monday at 02:00 UTC (10:00 CST)
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      prune_removed:
+        description: '移除上游已下线的历史模型键（默认 false 以保护旧账单记录）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-pricing
+  cancel-in-progress: true
+
+jobs:
+  sync-pricing:
+    name: Sync assets/pricing.json from LiteLLM + models.dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run pricing sync script
+        env:
+          PRUNE_REMOVED: ${{ inputs.prune_removed || 'false' }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${PRUNE_REMOVED}" == "true" ]]; then
+            EXTRA_ARGS+=(--prune-removed)
+          fi
+          python3 scripts/sync_pricing.py --summary-file /tmp/pricing-sync-summary.md "${EXTRA_ARGS[@]}"
+
+      - name: Detect changes
+        id: diff
+        run: |
+          if git diff --quiet assets/pricing.json; then
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            echo "No pricing changes detected."
+          else
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+            git diff --stat assets/pricing.json
+          fi
+
+      - name: Install Rust toolchain & validate PricingCatalog tests
+        if: steps.diff.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run snaildock-domain pricing tests
+        if: steps.diff.outputs.changed == 'true'
+        run: cargo test --locked -p snaildock-domain pricing
+
+      - name: Create or update Pull Request
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/sync-pricing"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "${BRANCH}"
+          git add assets/pricing.json
+          git commit -m "chore(pricing): sync model pricing catalog from LiteLLM & models.dev"
+          git push --force-with-lease origin "${BRANCH}"
+
+          BODY_FILE="/tmp/pricing-pr-body.md"
+          {
+            echo "Automated weekly model pricing catalog update via \`scripts/sync_pricing.py\`."
+            echo ""
+            cat /tmp/pricing-sync-summary.md
+            echo ""
+            echo "Verified with \`cargo test --locked -p snaildock-domain pricing\`."
+          } > "${BODY_FILE}"
+
+          EXISTING_PR="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // ""')"
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr edit "${EXISTING_PR}" --title "chore(pricing): sync model pricing catalog" --body-file "${BODY_FILE}"
+          else
+            gh pr create --base main --head "${BRANCH}" --title "chore(pricing): sync model pricing catalog" --body-file "${BODY_FILE}"
+          fi
