@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::session::{DocumentId, DocumentScope, RequestId, Revision, ViewId, WorkerGeneration};
+use crate::session::{DocumentId, RequestId, Revision, ViewId, WorkerGeneration};
 
 /// Cooperative cancellation token passed across background parsing, highlighting, formatting, and rendering.
 #[derive(Debug, Clone, Default)]
@@ -38,7 +38,8 @@ pub struct JobKey {
 
 impl JobKey {
     /// Validate that a job result still matches the live document, revision, generation, and config epoch.
-    pub fn matches_live(
+    #[cfg(test)]
+    pub(crate) fn matches_live(
         &self,
         live_doc: DocumentId,
         live_revision: Revision,
@@ -50,28 +51,6 @@ impl JobKey {
             && self.generation == live_generation
             && self.config_epoch == live_config_epoch
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestOrigin {
-    UserAction,
-    ViewportVisible,
-    Prefetch,
-    BackgroundAnalysis,
-    HandoffWarmup,
-}
-
-/// Unified host request context (Doc 06 §5.1). Host always re-verifies authorization independently.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RequestContext {
-    pub doc: DocumentId,
-    pub view: Option<ViewId>,
-    pub scope: DocumentScope,
-    pub revision: Revision,
-    pub request_id: RequestId,
-    pub generation: WorkerGeneration,
-    pub origin: RequestOrigin,
 }
 
 /// Unified resource and protection budgets shared by Code, JSON, and Markdown (Doc 05 §9.3 & Doc 06 §5.3).
@@ -90,8 +69,6 @@ pub struct ResourceBudget {
     pub max_edit_buffer_bytes: usize,
     /// Maximum Save-As output size (32 MiB, matching JSON Pretty output ceiling).
     pub max_save_as_bytes: usize,
-    /// Segmented layout threshold for ultra-long lines (16 KiB).
-    pub long_line_segment_bytes: usize,
     /// JSON preview budgets vs apply/recovery budget (Doc 06 §5.3).
     pub json_max_input_bytes: usize,
     pub json_max_depth: usize,
@@ -106,9 +83,6 @@ pub struct ResourceBudget {
     pub diagram_max_edges: usize,
     pub max_raster_edge_px: u32,
     pub max_raster_total_pixels: u64,
-    /// Background concurrency limits.
-    pub max_cpu_workers: usize,
-    pub max_heavy_jobs: usize,
 }
 
 impl Default for ResourceBudget {
@@ -121,7 +95,6 @@ impl Default for ResourceBudget {
             max_edit_open_bytes: 2 * 1024 * 1024,
             max_edit_buffer_bytes: 16 * 1024 * 1024,
             max_save_as_bytes: 32 * 1024 * 1024,
-            long_line_segment_bytes: 16 * 1024,
             json_max_input_bytes: 5 * 1024 * 1024,
             json_max_depth: 256,
             json_max_nodes: 250_000,
@@ -134,8 +107,6 @@ impl Default for ResourceBudget {
             diagram_max_edges: 4_000,
             max_raster_edge_px: 4096,
             max_raster_total_pixels: 16_777_216,
-            max_cpu_workers: 4,
-            max_heavy_jobs: 2,
         }
     }
 }

@@ -579,7 +579,8 @@ pub fn fit_image_size(nat_w: u32, nat_h: u32, max_w: f32, max_h: f32) -> (f32, f
     ((w * s).max(48.0).round(), (h * s).max(32.0).round())
 }
 
-pub fn fit_markdown_image_size(nat_w: u32, nat_h: u32, avail_w: f32) -> (f32, f32) {
+#[cfg(test)]
+pub(crate) fn fit_markdown_image_size(nat_w: u32, nat_h: u32, avail_w: f32) -> (f32, f32) {
     let mw = avail_w.max(48.0);
     fit_image_size(nat_w, nat_h, mw, (mw * 2.5).max(1400.0))
 }

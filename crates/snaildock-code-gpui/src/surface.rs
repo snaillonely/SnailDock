@@ -69,8 +69,6 @@ pub struct CodeSurfaceState {
     pub search_options: SearchOptions,
     pub search_result: Option<Arc<SearchResult>>,
     pub active_match_idx: usize,
-    pub search_open: bool,
-    pub goto_line_open: bool,
     pub git_line_marks: Arc<HashMap<usize, char>>,
     pub semantic_status: SemanticStatus,
     /// JSON structured state (populated only when `language == LanguageId::Json`).
@@ -132,8 +130,6 @@ impl CodeSurfaceState {
             search_options: SearchOptions::default(),
             search_result: None,
             active_match_idx: 0,
-            search_open: false,
-            goto_line_open: false,
             git_line_marks: Arc::new(HashMap::new()),
             semantic_status: SemanticStatus::NotConfigured,
             json_tab: JsonViewTab::Raw,
@@ -415,16 +411,6 @@ impl CodeSurfaceState {
         }
     }
 
-    pub fn active_analysis(&self) -> &AnalysisSnapshot {
-        if self.is_showing_json_pretty() {
-            self.json_pretty_analysis
-                .as_deref()
-                .unwrap_or(&self.analysis)
-        } else {
-            &self.analysis
-        }
-    }
-
     pub fn active_analysis_arc(&self) -> Arc<AnalysisSnapshot> {
         if self.is_showing_json_pretty() {
             self.json_pretty_analysis
@@ -592,7 +578,8 @@ impl CodeSurfaceState {
     }
 
     /// Copy selected text directly from original `SourceSnapshot` bytes (including folded lines!).
-    pub fn selected_source_text(&self) -> Option<String> {
+    #[cfg(test)]
+    pub(crate) fn selected_source_text(&self) -> Option<String> {
         let range = self.selection.range();
         if range.is_empty() {
             return None;
@@ -812,7 +799,8 @@ impl CodeSurfaceState {
     }
 
     /// Build overlay descriptors (selection, search hits, bracket pair, caret) for a single `DisplayRow`.
-    pub fn build_row_overlay(&self, row: &DisplayRow) -> RowHighlightOverlay {
+    #[cfg(test)]
+    pub(crate) fn build_row_overlay(&self, row: &DisplayRow) -> RowHighlightOverlay {
         let is_pretty = self.is_showing_json_pretty();
         let active_sel = self.active_selection_span();
         let bracket_pair = self.compute_frame_bracket_pair();
@@ -1049,29 +1037,6 @@ impl Default for EmbeddedCodeRenderOptions<'_> {
     }
 }
 
-/// Render a slice of an embedded Markdown code snippet using the exact same `ShapedCodeLineElement`
-/// and `CodeTheme` as standalone files (Doc 05 §8.12 / §8.13).
-pub fn render_embedded_code_rows(
-    id_prefix: &str,
-    snapshot: &SourceSnapshot,
-    analysis: &AnalysisSnapshot,
-    row_range: Range<usize>,
-    parent_line_offset: Option<&[usize]>,
-    wrap_columns: Option<usize>,
-    theme: &CodeTheme,
-) -> Div {
-    render_embedded_code_rows_with_options(
-        id_prefix,
-        snapshot,
-        analysis,
-        row_range,
-        parent_line_offset,
-        wrap_columns,
-        theme,
-        &EmbeddedCodeRenderOptions::default(),
-    )
-}
-
 /// Render embedded Markdown code rows with optional line numbers, search highlighting, and
 /// horizontal scrolling when `wrap_columns.is_none()`.
 #[allow(clippy::too_many_arguments)]
@@ -1220,31 +1185,6 @@ pub fn render_embedded_code_rows_with_options(
     } else {
         rows_col
     }
-}
-
-/// Render a virtualized standalone code rows list via `gpui::uniform_list`.
-/// Callbacks wire row mouse/fold events back to the owning host view without coupling to `snaildock-ui`.
-pub fn render_virtualized_code_list<V: 'static>(
-    list_id: impl Into<SharedString>,
-    state: &CodeSurfaceState,
-    theme: &CodeTheme,
-    cx: &gpui::Context<V>,
-    on_mouse_down: impl Fn(&mut V, usize, &MouseDownEvent, &mut Window, &mut gpui::Context<V>)
-        + Clone
-        + 'static,
-    on_mouse_move: impl Fn(&mut V, usize, &MouseMoveEvent, &mut gpui::Context<V>) + Clone + 'static,
-    on_toggle_fold: impl Fn(&mut V, usize, &mut gpui::Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_virtualized_code_list_with_hscroll(
-        list_id,
-        state,
-        theme,
-        cx,
-        on_mouse_down,
-        on_mouse_move,
-        on_toggle_fold,
-        |_, _, _| {},
-    )
 }
 
 /// Render a virtualized standalone code list with `O(visible_rows)` per-frame lazy overlay

@@ -285,15 +285,6 @@ impl MarkdownViewState {
         }
     }
 
-    /// Refresh `scroll_anchor` and `active_toc_idx` from the live `ListState` scroll position.
-    pub fn update_scroll_anchor_from_list(&mut self) -> Option<usize> {
-        let top = self.list_state.logical_scroll_top();
-        let item = self.projection.get(top.item_ix)?;
-        self.scroll_anchor = ScrollAnchor::at_byte(item.source_span.start);
-        self.active_toc_idx = self.doc.outline.active_index_for_block(item.block_index);
-        Some(item.source_span.start)
-    }
-
     /// Compute `(word_or_cjk_count, estimated_reading_minutes, diagnostic_count)` for status bar.
     pub fn document_stats(&self) -> (usize, usize, usize) {
         let txt = self.doc.text_projection.text.as_str();

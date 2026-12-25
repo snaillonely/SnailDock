@@ -176,10 +176,6 @@ struct WorkerProcess {
     version: String,
     supports_menus: bool,
     supports_hot_update_v2: bool,
-    #[allow(dead_code)]
-    role: WorkerRole,
-    #[allow(dead_code)]
-    generation_id: u64,
     child: Mutex<Child>,
     tx: Mutex<UnixStream>,
     #[cfg(target_os = "macos")]
@@ -191,7 +187,6 @@ struct WorkerProcess {
     last_main_pong_at: Mutex<Instant>,
     last_main_pong_id: AtomicU64,
     last_applied_input_seq: AtomicU64,
-    acked_op_ids: Mutex<HashSet<String>>,
     frame_count: AtomicU64,
     exited: AtomicBool,
     handoff_export: Mutex<Option<(u64, HandoffEnvelope)>>,
@@ -483,16 +478,6 @@ impl ShellOrchestrator {
                     .map(|d| d.version),
                 latest_tx: self.inner.slots.load_latest_transaction(),
             },
-            ShellControlRequest::QueryTransaction { tx_id } => {
-                if let Some(tx) = self.inner.slots.load_transaction(&tx_id) {
-                    ShellControlResponse::TransactionResult { tx }
-                } else {
-                    ShellControlResponse::Error {
-                        code: "not_found".into(),
-                        message: format!("transaction {tx_id} not found"),
-                    }
-                }
-            }
             ShellControlRequest::SubmitUpgrade {
                 tx_id,
                 slot_dir,
@@ -2350,8 +2335,6 @@ impl ShellOrchestrator {
             let mut cmd = Command::new(worker_binary);
             cmd.arg("--surface-socket")
                 .arg(&sock_path)
-                .arg("--worker-id")
-                .arg(worker_id.to_string())
                 .env("SNAILDOCK_SURFACE_SOCK", &sock_path)
                 .env("SNAILDOCK_DATA_DIR", &self.inner.cfg.data_dir)
                 .env("SNAILDOCK_SHELL_CAPS", SHELL_DEFAULT_CAPS)
@@ -2472,8 +2455,6 @@ impl ShellOrchestrator {
             version: version.to_string(),
             supports_menus,
             supports_hot_update_v2,
-            role,
-            generation_id,
             child: Mutex::new(child),
             tx: Mutex::new(stream),
             #[cfg(target_os = "macos")]
@@ -2485,7 +2466,6 @@ impl ShellOrchestrator {
             last_main_pong_at: Mutex::new(now_inst),
             last_main_pong_id: AtomicU64::new(0),
             last_applied_input_seq: AtomicU64::new(0),
-            acked_op_ids: Mutex::new(HashSet::new()),
             frame_count: AtomicU64::new(0),
             exited: AtomicBool::new(false),
             handoff_export: Mutex::new(None),
@@ -2633,20 +2613,11 @@ impl ShellOrchestrator {
                     *worker.last_heartbeat_at.lock() = Instant::now();
                 }
                 WorkerToShell::InputApplied {
-                    last_applied_seq,
-                    op_acks,
+                    last_applied_seq, ..
                 } => {
                     worker
                         .last_applied_input_seq
                         .fetch_max(last_applied_seq, Ordering::AcqRel);
-                    if !op_acks.is_empty() {
-                        let mut acks = worker.acked_op_ids.lock();
-                        for op in op_acks {
-                            if acks.len() < 4096 {
-                                acks.insert(op);
-                            }
-                        }
-                    }
                 }
                 WorkerToShell::MainThreadPong {
                     probe_id,
@@ -2765,30 +2736,6 @@ impl ShellOrchestrator {
                 }
                 WorkerToShell::RevealInFinder { path } if is_active => {
                     self.inner.presenter.reveal_in_finder(&path);
-                }
-                WorkerToShell::RequestHotUpgrade {
-                    release_dir,
-                    manifest,
-                } if is_active => {
-                    let orch = self.clone();
-                    let tx_id = format!("w-upd-{}-{}", std::process::id(), monotonic_ms());
-                    let dir = PathBuf::from(release_dir);
-                    let slot_name = dir
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| manifest.version.clone());
-                    let _ = thread::Builder::new()
-                        .name("shell-hot-upgrade".into())
-                        .spawn(move || {
-                            if let Err(err) = orch.execute_hot_upgrade_with_tx(
-                                &tx_id, &manifest, &slot_name, &dir, false,
-                            ) {
-                                eprintln!(
-                                    "[snaildock-shell] hot-upgrade v{} failed: {err}",
-                                    manifest.version
-                                );
-                            }
-                        });
                 }
                 WorkerToShell::RequestHotUpgradeWithTx {
                     tx_id,

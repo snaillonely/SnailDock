@@ -27,11 +27,7 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 SIGN_ID="${APPLE_SIGN_IDENTITY:--}"
 
 # Single-source version from root Cargo.toml ([workspace.package].version)
-APP_VERSION="$(awk -F'"' '
-  /^\[workspace\.package\]/ { in_ws=1; next }
-  /^\[/ { in_ws=0 }
-  in_ws && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
-' "${ROOT_DIR}/Cargo.toml")"
+APP_VERSION="$("${ROOT_DIR}/scripts/bump_patch_version.sh" --print)"
 if [[ ! "${APP_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
   echo "Error: failed to parse semantic version x.y.z from ${ROOT_DIR}/Cargo.toml (got '${APP_VERSION}')" >&2
   exit 1
@@ -58,16 +54,12 @@ fi
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${HELPERS_DIR}" "${RESOURCES_DIR}"
 
-# Tier 1 Immortal Window Shell + Hook CLI + compat daemon copies
+# Tier 1 Immortal Window Shell + Hook CLI (Tier 3 daemons live exclusively in Helpers/*.app)
 cp "${TARGET_DIR}/snaildock" "${MACOS_DIR}/snaildock"
 cp "${TARGET_DIR}/snaildock-hook" "${MACOS_DIR}/snaildock-hook"
-cp "${TARGET_DIR}/snaildock-muxd" "${MACOS_DIR}/snaildock-muxd"
-cp "${TARGET_DIR}/snaildock-cored" "${MACOS_DIR}/snaildock-cored"
 chmod +x \
   "${MACOS_DIR}/snaildock" \
-  "${MACOS_DIR}/snaildock-hook" \
-  "${MACOS_DIR}/snaildock-muxd" \
-  "${MACOS_DIR}/snaildock-cored"
+  "${MACOS_DIR}/snaildock-hook"
 
 # Tier 2 Baseline Stateless UI Worker (Dock-free, WindowServer-free Metal/IOSurface renderer)
 cp "${TARGET_DIR}/snaildock-ui-worker" "${HELPERS_DIR}/snaildock-ui-worker"
@@ -172,10 +164,19 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Guard against accidental duplicate daemon binaries in Contents/MacOS/.
+for dup_daemon in snaildock-muxd snaildock-cored; do
+  if [[ -e "${MACOS_DIR}/${dup_daemon}" ]]; then
+    echo "Error: duplicate daemon binary found at ${MACOS_DIR}/${dup_daemon}" >&2
+    exit 1
+  fi
+done
+
 # Sign strictly inside-out so `codesign --verify --deep --strict` passes for all 3 tiers.
 codesign --force --sign "${SIGN_ID}" "${MUXD_HELPER_BUNDLE}" >/dev/null 2>&1 || true
 codesign --force --sign "${SIGN_ID}" "${CORED_HELPER_BUNDLE}" >/dev/null 2>&1 || true
 codesign --force --sign "${SIGN_ID}" "${HELPERS_DIR}/snaildock-ui-worker" >/dev/null 2>&1 || true
+codesign --force --sign "${SIGN_ID}" "${MACOS_DIR}/snaildock-hook" >/dev/null 2>&1 || true
 codesign --force --deep --sign "${SIGN_ID}" "${APP_BUNDLE}" >/dev/null 2>&1 || true
 
 # Emit & Ed25519-sign a local ReleaseManifestV2 alongside dist/SnailDock.app for 3-tier hot-upgrade.
@@ -191,8 +192,13 @@ CORED_SHA="$(shasum -a 256 "${CORED_HELPER_BUNDLE}/Contents/MacOS/snaildock-core
 CORED_SZ="$(stat -f%z "${CORED_HELPER_BUNDLE}/Contents/MacOS/snaildock-cored")"
 MUXD_SHA="$(shasum -a 256 "${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd" | awk '{print $1}')"
 MUXD_SZ="$(stat -f%z "${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd")"
-BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-SHELL_APP_JSON=""
+BUILT_AT="${SNAILDOCK_BUILT_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+UPDATE_TIER="${SNAILDOCK_UPDATE_TIER:-worker_and_daemon}"
+ARTIFACT_URL_OVERRIDE="${SNAILDOCK_ARTIFACT_URL:-}"
+COMMIT_SHA_META="${SNAILDOCK_COMMIT_SHA:-}"
+RELEASE_NOTES_META="${SNAILDOCK_RELEASE_NOTES:-}"
+DMG_SHA=""
+DMG_SZ="0"
 DMG_PATH="${ROOT_DIR}/dist/${APP_NAME}-macos-${NORM_ARCH}.dmg"
 
 if [[ "${BUILD_DMG}" == "1" ]]; then
@@ -211,43 +217,60 @@ if [[ "${BUILD_DMG}" == "1" ]]; then
   codesign --force --sign "${SIGN_ID}" "${DMG_PATH}" >/dev/null 2>&1 || true
   DMG_SHA="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
   DMG_SZ="$(stat -f%z "${DMG_PATH}")"
-  SHELL_APP_JSON=",
-    \"shell_app\": {
-      \"url\": \"file://${DMG_PATH}\",
-      \"sha256\": \"${DMG_SHA}\",
-      \"size_bytes\": ${DMG_SZ}
-    }"
 fi
 
-cat > "${ROOT_DIR}/dist/latest-v2.json" <<MANIFEST
-{
-  "schema_version": 2,
-  "version": "${APP_VERSION}",
-  "shell_abi_version": 1,
-  "min_shell_version": "0.1.0",
-  "min_muxd_protocol": 1,
-  "update_tier": "worker_and_daemon",
-  "arch": "${NORM_ARCH}",
-  "published_at": "${BUILT_AT}",
-  "artifacts": {
-    "ui_worker": {
-      "url": "file://${HELPERS_DIR}/snaildock-ui-worker",
-      "sha256": "${WORKER_SHA}",
-      "size_bytes": ${WORKER_SZ}
-    },
-    "cored": {
-      "url": "file://${CORED_HELPER_BUNDLE}/Contents/MacOS/snaildock-cored",
-      "sha256": "${CORED_SHA}",
-      "size_bytes": ${CORED_SZ}
-    },
-    "muxd": {
-      "url": "file://${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd",
-      "sha256": "${MUXD_SHA}",
-      "size_bytes": ${MUXD_SZ}
-    }${SHELL_APP_JSON}
-  }
+WORKER_URL="${ARTIFACT_URL_OVERRIDE:-file://${HELPERS_DIR}/snaildock-ui-worker}"
+CORED_URL="${ARTIFACT_URL_OVERRIDE:-file://${CORED_HELPER_BUNDLE}/Contents/MacOS/snaildock-cored}"
+MUXD_URL="${ARTIFACT_URL_OVERRIDE:-file://${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd}"
+DMG_URL="${ARTIFACT_URL_OVERRIDE:-file://${DMG_PATH}}"
+
+python3 - "${ROOT_DIR}/dist/latest-v2.json" \
+  "${APP_VERSION}" "${UPDATE_TIER}" "${NORM_ARCH}" "${BUILT_AT}" \
+  "${COMMIT_SHA_META}" "${RELEASE_NOTES_META}" \
+  "${WORKER_URL}" "${WORKER_SHA}" "${WORKER_SZ}" \
+  "${CORED_URL}" "${CORED_SHA}" "${CORED_SZ}" \
+  "${MUXD_URL}" "${MUXD_SHA}" "${MUXD_SZ}" \
+  "${BUILD_DMG}" "${DMG_URL}" "${DMG_SHA}" "${DMG_SZ}" <<'PY'
+import json, sys
+
+(
+    out_path,
+    version, update_tier, arch, built_at,
+    commit_sha, notes,
+    worker_url, worker_sha, worker_sz,
+    cored_url, cored_sha, cored_sz,
+    muxd_url, muxd_sha, muxd_sz,
+    build_dmg, dmg_url, dmg_sha, dmg_sz,
+) = sys.argv[1:]
+
+manifest = {
+    "schema_version": 2,
+    "version": version,
+    "shell_abi_version": 1,
+    "min_shell_version": "0.1.0",
+    "min_muxd_protocol": 1,
+    "update_tier": update_tier,
+    "arch": arch,
 }
-MANIFEST
+if commit_sha:
+    manifest["commit_sha"] = commit_sha
+manifest["published_at"] = built_at
+if notes:
+    manifest["notes"] = notes
+
+artifacts = {
+    "ui_worker": {"url": worker_url, "sha256": worker_sha, "size_bytes": int(worker_sz)},
+    "cored": {"url": cored_url, "sha256": cored_sha, "size_bytes": int(cored_sz)},
+    "muxd": {"url": muxd_url, "sha256": muxd_sha, "size_bytes": int(muxd_sz)},
+}
+if build_dmg == "1" and dmg_sha:
+    artifacts["shell_app"] = {"url": dmg_url, "sha256": dmg_sha, "size_bytes": int(dmg_sz)}
+manifest["artifacts"] = artifacts
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
 
 if [[ -z "${SNAILDOCK_ED25519_PRIVATE_KEY_B64:-}" && "${GITHUB_ACTIONS:-false}" != "true" ]]; then
   "${MACOS_DIR}/snaildock" --sign-manifest "${ROOT_DIR}/dist/latest-v2.json" "${ROOT_DIR}/dist/latest-v2.json.sig" --dev-key >/dev/null

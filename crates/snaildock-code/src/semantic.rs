@@ -365,12 +365,6 @@ impl<R: Read, W: Write> LspClient<R, W> {
         Ok(())
     }
 
-    pub fn retain_view(&mut self, doc_id: DocumentId) {
-        if let Some(st) = self.open_docs.get_mut(&doc_id) {
-            st.ref_count += 1;
-        }
-    }
-
     pub fn release_view(&mut self, doc_id: DocumentId) -> Result<(), LspError> {
         let should_close = if let Some(st) = self.open_docs.get_mut(&doc_id) {
             st.ref_count = st.ref_count.saturating_sub(1);
@@ -464,10 +458,6 @@ impl<R: Read, W: Write> LspClient<R, W> {
             }
         }
         Ok(targets)
-    }
-
-    pub fn cancel_request(&mut self, request_id: i64) -> Result<(), LspError> {
-        self.send_notification("$/cancelRequest", json!({ "id": request_id }))
     }
 
     pub fn shutdown(&mut self) -> Result<(), LspError> {

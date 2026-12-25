@@ -36,7 +36,7 @@
 
 [打包脚本](../../scripts/bundle_macos_app.sh)将 Shell、Worker 和两个后台服务打入 `SnailDock.app`，由内向外签名。[发布流程](../../.github/workflows/release-macos.yml)生成并校验 `latest-v2.json` 和 `latest-v2.json.sig`。
 
-1. **验证来源。** [更新器](../../crates/snaildock-runtime/src/updater.rs)优先读取 GitHub Release 的 `latest-v2.json`，用受信公钥验证配套的 Ed25519 签名。存在 V2 清单时，缺签或验签失败都会终止更新。仅在没有 V2 清单时才走历史发布发现逻辑。正式远程更新不能靠本地开发密钥补签。
+1. **验证来源。** [更新器](../../crates/snaildock-runtime/src/updater.rs)读取 GitHub Release 的 V2 清单（`latest-v2.json` 资产或 Release 说明中的内嵌清单），并用受信公钥验证配套的 Ed25519 签名；缺签或验签失败都会直接终止更新。正式远程更新不能靠本地开发密钥补签。
 2. **暂存版本。** 下载时核对 SHA-256，解包后检查应用版本、架构和签名。[ReleaseSlotStore](../../crates/snaildock-sys/src/trust.rs) 将原始清单、签名、Worker、随包提供的后台程序和应用包副本暂存到版本目录。此时活动版本尚未改变。
 3. **由 Shell 复核。** Shell 拒绝黑名单版本，调用 `verify_slot_integrity` 复核清单签名和槽内组件摘要，核对请求版本，再按[已验签清单](../../crates/snaildock-domain/src/surface_protocol.rs)的 `effective_tier_for_shell` 分级。
 

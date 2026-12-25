@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::ctl_runtime::{PrApproveBgJob, PrApproveBgOutcome, PrApproveCleanupTask};
 use crate::handoff::HandoffBgContext;
 use crate::orchestration::{collect_local_pr_git_evidence, spawn_unix_ipc_server, IpcServerHandle};
-use crate::session::{BgProbeInput, BgProbeOutput};
+use crate::session::{last_session_user_submit_epoch, BgProbeInput, BgProbeOutput};
 use crate::worktree::{
     create_managed_worktree, execute_local_worktree_merge_with_options, git_current_branch,
     git_dirty_file_count, git_head_oid, git_repo_root, git_tree_oid, prepare_worktree_merge_plan,
@@ -214,7 +214,7 @@ fn poll_git_projects(
     by_proj
 }
 
-fn sample_bg_telemetry(req: &BgProbeInput) -> BgProbeOutput {
+pub(crate) fn sample_bg_telemetry(req: &BgProbeInput) -> BgProbeOutput {
     let pids: Vec<i32> = req
         .sessions
         .iter()
@@ -223,11 +223,11 @@ fn sample_bg_telemetry(req: &BgProbeInput) -> BgProbeOutput {
         .collect();
     let proc_trees = sample_pty_process_trees(&pids);
     let mut telemetry_by_session = HashMap::new();
-    let mut claimed: HashSet<String> = req
-        .sessions
-        .iter()
-        .filter_map(|s| s.bound_native_id.clone())
-        .collect();
+    let mut invalidated_session_ids = HashSet::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut subagent_ids: HashSet<String> = HashSet::new();
+    let mut bound_specs = Vec::new();
+    let mut unbound_specs = Vec::new();
     for s in req.sessions.iter().filter(|s| !s.pty_exited) {
         let pt = proc_trees.get(&s.pty_pid);
         let Some(kind) = s.eff_kind.or_else(|| pt.and_then(|p| p.detected_agent)) else {
@@ -236,10 +236,40 @@ fn sample_bg_telemetry(req: &BgProbeInput) -> BgProbeOutput {
         let proj = pt
             .and_then(|p| p.agent_cwd.as_deref())
             .unwrap_or(&s.project_path);
-        let bound = s
-            .bound_native_id
-            .as_deref()
-            .or_else(|| pt.and_then(|p| p.agent_resume_id.as_deref()));
+        let resume_id = pt.and_then(|p| p.agent_resume_id.as_deref());
+        let bound = s.bound_native_id.as_deref().or(resume_id);
+        let sub_ep = s
+            .last_user_submit_epoch
+            .max(last_session_user_submit_epoch(&s.session_id));
+        if let Some(tgt) = bound.filter(|x| !x.is_empty()) {
+            bound_specs.push((s, pt, kind, proj, tgt, resume_id.is_some(), sub_ep));
+        } else {
+            unbound_specs.push((s, pt, kind, proj, sub_ep));
+        }
+    }
+    // Sort bound sessions so explicit `--resume` or sessions with prior prompts/submits claim
+    // ownership before any promptless duplicate binding.
+    bound_specs.sort_by_key(|(s, _, _, _, _, has_res, sub_ep)| {
+        std::cmp::Reverse((
+            *has_res || s.explicit_resume,
+            s.has_prior_prompts,
+            *sub_ep > 0,
+            -s.created_at,
+        ))
+    });
+    let mut owner_by_nid: HashMap<String, String> = HashMap::new();
+    let mut bound_results = Vec::with_capacity(bound_specs.len());
+    let mut extra_excluded: HashMap<String, String> = HashMap::new();
+    for (s, pt, kind, proj, tgt, has_res, sub_ep) in bound_specs {
+        let explicit = s.explicit_resume || (s.is_shell_origin && has_res);
+        if owner_by_nid.contains_key(tgt) && !explicit && !s.has_prior_prompts && sub_ep <= 0 {
+            invalidated_session_ids.insert(s.session_id.clone());
+            continue;
+        }
+        claimed.insert(tgt.to_string());
+        owner_by_nid
+            .entry(tgt.to_string())
+            .or_insert_with(|| s.session_id.clone());
         let min_mod = if s.is_shell_origin {
             pt.and_then(|p| p.agent_started_epoch)
                 .unwrap_or(s.created_at)
@@ -247,12 +277,11 @@ fn sample_bg_telemetry(req: &BgProbeInput) -> BgProbeOutput {
         } else {
             s.created_at - 3
         };
-        let unbound_sib = req.sessions.iter().any(|o| {
-            !o.pty_exited
-                && o.session_id != s.session_id
-                && o.bound_native_id.is_none()
-                && o.eff_kind == Some(kind)
-                && o.project_path == proj
+        let unbound_sib = unbound_specs.iter().any(|(o, _, ok, op, o_sub)| {
+            o.session_id != s.session_id
+                && *ok == kind
+                && *op == proj
+                && (o.can_auto_bind_transcript || o.is_shell_origin || *o_sub > 0)
         });
         let (excl, bases) = match s.pending_baseline {
             Some(ref pend) => {
@@ -274,23 +303,96 @@ fn sample_bg_telemetry(req: &BgProbeInput) -> BgProbeOutput {
             kind,
             proj,
             s.account_config_dir.as_deref(),
-            bound,
+            Some(tgt),
             &excl,
             &claimed,
             bases.as_deref(),
             min_mod,
             active_hint,
-            s.last_user_submit_epoch,
+            sub_ep,
         ) {
             if !t.native_session_id.is_empty() {
                 claimed.insert(t.native_session_id.clone());
             }
+            for sub in &t.subagent_session_ids {
+                claimed.insert(sub.clone());
+                subagent_ids.insert(sub.clone());
+            }
+            bound_results.push((s, pt, kind, proj, explicit, sub_ep, t));
+        }
+    }
+    for (s, pt, kind, proj, explicit, sub_ep, t) in bound_results {
+        let poisoned_sub =
+            !explicit && (t.is_subagent_transcript || subagent_ids.contains(&t.native_session_id));
+        if poisoned_sub {
+            extra_excluded.insert(s.session_id.clone(), t.native_session_id);
+            invalidated_session_ids.insert(s.session_id.clone());
+            unbound_specs.push((s, pt, kind, proj, sub_ep));
+        } else {
+            telemetry_by_session.insert(s.session_id.clone(), t);
+        }
+    }
+    // Sort unbound sessions by most recent submit first so the session where the user actually
+    // pressed Enter claims its new transcript before any older unbound sibling.
+    unbound_specs.sort_by_key(|(s, _, _, _, sub_ep)| std::cmp::Reverse((*sub_ep, s.created_at)));
+    for (s, pt, kind, proj, sub_ep) in unbound_specs {
+        let (mut excl, bases) = match s.pending_baseline {
+            Some(ref pend) => {
+                let (mut e, b) = pend.resolve();
+                if !s.excluded_native_ids.is_empty() {
+                    let mut m = (*e).clone();
+                    m.extend(s.excluded_native_ids.iter().cloned());
+                    e = Arc::new(m);
+                }
+                (e, s.shell_baseline_mtimes.clone().or(b))
+            }
+            None => (
+                Arc::clone(&s.excluded_native_ids),
+                s.shell_baseline_mtimes.clone(),
+            ),
+        };
+        if let Some(bad) = extra_excluded.get(&s.session_id) {
+            let mut m = (*excl).clone();
+            m.insert(bad.clone());
+            excl = Arc::new(m);
+        }
+        let can_bind = s.can_auto_bind_transcript || s.is_shell_origin || sub_ep > 0;
+        if !can_bind {
+            continue;
+        }
+        let min_mod = if s.is_shell_origin {
+            pt.and_then(|p| p.agent_started_epoch)
+                .unwrap_or(s.created_at)
+                .saturating_sub(5)
+        } else {
+            s.created_at.max(sub_ep).saturating_sub(3)
+        };
+        if let Some(t) = probe_session_telemetry_for_live_session_with_submit(
+            kind,
+            proj,
+            s.account_config_dir.as_deref(),
+            None,
+            &excl,
+            &claimed,
+            bases.as_deref(),
+            min_mod,
+            false,
+            sub_ep,
+        ) {
+            if !t.native_session_id.is_empty() {
+                claimed.insert(t.native_session_id.clone());
+            }
+            for sub in &t.subagent_session_ids {
+                claimed.insert(sub.clone());
+            }
+            invalidated_session_ids.remove(&s.session_id);
             telemetry_by_session.insert(s.session_id.clone(), t);
         }
     }
     BgProbeOutput {
         proc_trees,
         telemetry_by_session,
+        invalidated_session_ids,
         ..Default::default()
     }
 }
@@ -345,6 +447,7 @@ pub(crate) fn start_background_telemetry_worker(
                     let b = out.get_or_insert_with(Default::default);
                     b.proc_trees = sampled.proc_trees;
                     b.telemetry_by_session = sampled.telemetry_by_session;
+                    b.invalidated_session_ids = sampled.invalidated_session_ids;
                 }
                 let wakers = runtime_hub().lock().window_wakers.clone();
                 broadcast_hub_wake(&wakers, None);

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::{CtlRequest, CtlResponse, HookEnvelope, OrchestrationStoreFile, Settings, WorktreeStoreFile};
@@ -67,7 +65,6 @@ pub enum CoredRequest {
     ClaimActiveGeneration {
         worker_pid: u32,
     },
-    GetStateSnapshot,
     PersistWorkspace {
         generation_id: u64,
         workspace_json: String,
@@ -88,10 +85,6 @@ pub enum CoredRequest {
         generation_id: u64,
         token_hash: String,
         identity: CoredCtlIdentityRecord,
-    },
-    RevokeCtlIdentity {
-        generation_id: u64,
-        token_hash: String,
     },
     DrainHooks {
         since_seq: u64,
@@ -146,16 +139,6 @@ pub enum CoredResponse {
         generation_id: u64,
         active_worker_pid: u32,
         media_port: u16,
-    },
-    StateSnapshot {
-        active_generation: u64,
-        workspace_json: Option<String>,
-        settings: Box<Settings>,
-        orchestration_store: OrchestrationStoreFile,
-        worktree_store: WorktreeStoreFile,
-        ctl_identities: HashMap<String, CoredCtlIdentityRecord>,
-        media_port: u16,
-        hook_seq: u64,
     },
     Ack,
     HooksDrained {

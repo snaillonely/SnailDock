@@ -1,6 +1,6 @@
 # Font Licenses and Provenance
 
-All 9 bundled TrueType font files under `assets/fonts/` are sourced directly from their official open-source upstream releases without binary modification.
+All 8 bundled TrueType font files under `assets/fonts/` are sourced directly from their official open-source upstream releases without binary modification.
 
 ## Upstream Sources
 
@@ -15,12 +15,6 @@ All 9 bundled TrueType font files under `assets/fonts/` are sourced directly fro
    - Commit: `145eb9fbc2f42ee408dacd9b22d8e6e0e553f83d`
    - License: Apache License, Version 2.0 (`Copyright 2009, 2010, 2013 André Berg`)
 
-3. **Nerd Fonts Symbols Only (`v3.5.1`)** — 1 monospace symbol fallback TTF (`SymbolsNerdFontMono-Regular.ttf`)
-   - Homepage: https://www.nerdfonts.com/
-   - Repository: https://github.com/ryanoasis/nerd-fonts
-   - Release Archive: https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/NerdFontsSymbolsOnly.zip
-   - License: MIT (`Copyright (c) 2014 Ryan L McIntyre`)
-
 ## Font Mapping & Checksums
 
 | Project Path | Upstream File | License | SHA-256 |
@@ -33,7 +27,6 @@ All 9 bundled TrueType font files under `assets/fonts/` are sourced directly fro
 | `MesloLGS-NF-Bold.ttf` | `powerlevel10k-media@145eb9f` → `MesloLGS NF Bold.ttf` | Apache-2.0 | `b6c0199cf7c7483c8343ea020658925e6de0aeb318b89908152fcb4d19226003` |
 | `MesloLGS-NF-Italic.ttf` | `powerlevel10k-media@145eb9f` → `MesloLGS NF Italic.ttf` | Apache-2.0 | `6f357bcbe2597704e157a915625928bca38364a89c22a4ac36e7a116dcd392ef` |
 | `MesloLGS-NF-BoldItalic.ttf` | `powerlevel10k-media@145eb9f` → `MesloLGS NF Bold Italic.ttf` | Apache-2.0 | `56b4131adecec052c4b324efb818dd326d586dbc316fc68f98f1cae2eb8d1220` |
-| `SymbolsNerdFontMono-Regular.ttf` | `NerdFontsSymbolsOnly.zip` (`v3.5.1`) → `SymbolsNerdFontMono-Regular.ttf` | MIT | `fe471e538392f51910faab985fa8e192a39dd3426125edd15b71b3680df0e749` |
 
 ## License Texts
 
@@ -151,30 +144,4 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-```
-
-### MIT License — Nerd Fonts (Symbols Only)
-
-```text
-The MIT License (MIT)
-
-Copyright (c) 2014 Ryan L McIntyre
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 ```

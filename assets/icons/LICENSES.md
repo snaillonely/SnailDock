@@ -4,7 +4,7 @@ All SVG icons under `assets/icons/` are sourced from two MIT-licensed open-sourc
 
 ## Upstream Sources
 
-1. **Tabler Icons (`@tabler/icons@3.60.0`)** — 48 UI icons (`assets/icons/ui/*.svg`) + 2 Shell prompt layer icons (`assets/icons/shell-chevron.svg`, `assets/icons/shell-cursor.svg`)
+1. **Tabler Icons (`@tabler/icons@3.60.0`)** — 55 UI icons (`assets/icons/ui/*.svg`) + 2 Shell prompt layer icons (`assets/icons/shell-chevron.svg`, `assets/icons/shell-cursor.svg`)
    - Homepage: https://tabler.io/icons
    - Repository: https://github.com/tabler/tabler-icons
    - License: MIT (`Copyright (c) 2020-2026 Paweł Kuna`)
@@ -32,7 +32,6 @@ All SVG icons under `assets/icons/` are sourced from two MIT-licensed open-sourc
 | `ui/code.svg` | `icons/outline/code.svg` | Source code file icon |
 | `ui/coins.svg` | `icons/outline/coin.svg` | Dashboard cost / spend metric |
 | `ui/command.svg` | `icons/outline/command.svg` | Command Palette (`⌘`) |
-| `ui/copy.svg` | `icons/outline/copy.svg` | Copy to clipboard |
 | `ui/corner-down-left.svg` | `icons/outline/corner-down-left.svg` | Return / enter / jump |
 | `ui/doc-text.svg` | `icons/outline/file-text.svg` | Plain text / log file |
 | `ui/eye-off.svg` | `icons/outline/eye-off.svg` | Hide hidden files toggle (unselected) |

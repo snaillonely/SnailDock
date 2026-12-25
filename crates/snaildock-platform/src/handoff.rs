@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 pub use snaildock_sys::{
     connect_unix_with_retry, monotonic_ms, parse_codesign_identity, read_app_bundle_identifier,
-    write_atomic_durable, EXPECTED_BUNDLE_IDENTIFIER,
+    write_atomic_durable, EXPECTED_BUNDLE_IDENTIFIER, REQUIRED_MACOS_BUNDLE_BINARIES,
 };
 
 use crate::lock_cell;
@@ -156,14 +156,15 @@ mod tests {
             base.join("staging/SnailDock.app"),
             base.join("must-not-execute.flag"),
         );
-        fs::create_dir_all(st.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(st.join("Contents")).unwrap();
         let wp = |bid: &str| {
             let xml = format!("<plist><dict><key>CFBundleIdentifier</key><string>{bid}</string><key>CFBundleShortVersionString</key><string>0.1.0</string></dict></plist>");
             fs::write(st.join("Contents/Info.plist"), xml).unwrap();
         };
         wp(EXPECTED_BUNDLE_IDENTIFIER);
-        for name in ["snaildock", "snaildock-muxd", "snaildock-hook"] {
-            let p = st.join("Contents/MacOS").join(name);
+        for (_, rel) in REQUIRED_MACOS_BUNDLE_BINARIES {
+            let p = st.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, format!("#!/bin/sh\ntouch \"{}\"\n", canary.display())).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }

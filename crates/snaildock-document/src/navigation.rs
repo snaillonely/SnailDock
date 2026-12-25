@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::session::{DocumentScope, DocumentSource, Revision};
+use crate::session::{DocumentScope, DocumentSource};
 use crate::source::{EditMap, SourceSpan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -87,7 +87,6 @@ pub struct CodeLocation {
     pub scope: DocumentScope,
     pub source: DocumentSource,
     pub span: SourceSpan,
-    pub revision_hint: Option<Revision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

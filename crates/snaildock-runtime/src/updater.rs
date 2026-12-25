@@ -16,7 +16,7 @@ use snaildock_sys::{
     monotonic_ms, sha256_file_hex, sign_bytes_ed25519_dev, verify_manifest_with_trusted_keys,
     ReleaseSlotStore,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zed_reqwest::blocking::{Client, Response};
 use zed_reqwest::redirect::Policy;
@@ -49,19 +49,6 @@ impl UpdateProxy {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateManifest {
-    pub version: String,
-    pub url: String,
-    pub asset_name: Option<String>,
-    pub sha256: Option<String>,
-    pub notes: Option<String>,
-    pub min_muxd_protocol: Option<u32>,
-    pub commit_sha: Option<String>,
-    pub arch: Option<String>,
-    pub published_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -433,86 +420,6 @@ fn fetch_github_api_asset_bytes(url: &str, tok: Option<&str>) -> Result<Vec<u8>>
     fetch_github_api_asset_bytes_with_proxy(url, tok, &UpdateProxy::System)
 }
 
-fn make_remote(
-    m: UpdateManifest,
-    cur: &str,
-    src: String,
-    dl: String,
-    auth: bool,
-    err: &str,
-) -> Result<AvailableHotUpdate> {
-    let cur_p = snaildock_terminal::MUX_PROTOCOL_VERSION;
-    if let Some(min_p) = m.min_muxd_protocol.filter(|&p| p > cur_p) {
-        bail!(
-            "update v{} requires muxd protocol v{min_p}, current client is v{cur_p}",
-            m.version
-        );
-    }
-    validate_manifest_arch(m.arch.as_deref())?;
-    let sha = validate_sha256_hex(m.sha256.as_deref())?;
-    ensure_https(&dl, err)?;
-    Ok(AvailableHotUpdate {
-        is_newer: compare_semver(&m.version, cur) == Ordering::Greater,
-        version: m.version,
-        current_version: cur.into(),
-        source_label: src,
-        download_url: Some(dl),
-        download_auth_required: auth,
-        sha256: Some(sha),
-        notes: m.notes,
-        commit_sha: m.commit_sha,
-        published_at: m.published_at,
-        auto_install_eligible: true,
-        ..Default::default()
-    })
-}
-
-fn build_update_from_github_release(
-    repo: &str,
-    rel: &GitHubReleasePayload,
-    manifest: Option<UpdateManifest>,
-    cur: &str,
-    has_tok: bool,
-) -> Result<AvailableHotUpdate> {
-    let Some(mut m) = manifest else {
-        bail!(
-            "GitHub Release {} 缺少 latest.json 校验清单（已拒绝无 SHA-256 摘要的更新包）",
-            rel.tag_name
-        );
-    };
-    let arch = host_release_arch();
-    let is_arc = |a: &GitHubReleaseAsset| is_supported_release_archive_name(&a.name);
-    let asset = m
-        .asset_name
-        .as_deref()
-        .and_then(|n| rel.assets.iter().find(|a| a.name == n))
-        .or_else(|| {
-            rel.assets
-                .iter()
-                .find(|a| a.name.contains(arch) && is_arc(a))
-        })
-        .or_else(|| rel.assets.iter().find(|a| is_arc(a)));
-    let (dl, auth) = match asset {
-        Some(a) if has_tok => (a.url.clone(), true),
-        Some(a) if !a.browser_download_url.is_empty() => (a.browser_download_url.clone(), false),
-        _ => (m.url.clone(), false),
-    };
-    if m.notes.is_none() {
-        m.notes = rel.body.clone();
-    }
-    if m.published_at.is_none() {
-        m.published_at = rel.published_at.clone();
-    }
-    make_remote(
-        m,
-        cur,
-        format!("GitHub {repo}"),
-        dl,
-        auth,
-        "更新包下载地址必须使用 HTTPS：",
-    )
-}
-
 fn validate_github_repo(repo: &str) -> Result<String> {
     let clean = repo.trim().trim_matches('/');
     let mut parts = clean.split('/');
@@ -530,10 +437,6 @@ fn validate_github_repo(repo: &str) -> Result<String> {
         bail!("invalid GitHub repo '{clean}', expected owner/repo");
     }
     Ok(format!("{owner}/{name}"))
-}
-
-pub fn fetch_github_latest_release(repo: &str) -> Result<AvailableHotUpdate> {
-    fetch_github_latest_release_with_proxy(repo, &UpdateProxy::System)
 }
 
 pub fn fetch_github_latest_release_with_proxy(
@@ -564,12 +467,10 @@ pub fn fetch_github_latest_release_with_proxy(
         serde_json::from_slice(&r.bytes()?).context("invalid GitHub Release API JSON")?;
 
     // 1. Prefer Ed25519-signed `latest-v2.json` + `latest-v2.json.sig` release assets if present.
-    //    If `latest-v2.json` is present, signature verification MUST succeed (NEVER silently downgrade
-    //    to unsigned `latest.json` on missing/invalid signature!).
     if let Some(v2_asset) = rel.assets.iter().find(|a| a.name == "latest-v2.json") {
         let Some(sig_asset) = rel.assets.iter().find(|a| a.name == "latest-v2.json.sig") else {
             bail!(
-                "GitHub Release {} 包含 latest-v2.json 但缺少 latest-v2.json.sig 签名文件（已拒绝降级）",
+                "GitHub Release {} 包含 latest-v2.json 但缺少 latest-v2.json.sig 签名文件",
                 rel.tag_name
             );
         };
@@ -591,7 +492,6 @@ pub fn fetch_github_latest_release_with_proxy(
 
     // 2. Single-DMG release format: Ed25519-signed `ReleaseManifestV2` embedded invisibly in the
     //    GitHub Release notes (`<!-- snaildock-manifest-v2:base64=<B64>:sig=<SIG> -->`).
-    //    If present, Ed25519 verification MUST succeed (never silently downgraded).
     let (embedded_v2, cleaned_body) =
         extract_embedded_manifest_v2_from_release_body(rel.body.as_deref())?;
     if let Some((v2_bytes, sig_str)) = embedded_v2 {
@@ -607,15 +507,10 @@ pub fn fetch_github_latest_release_with_proxy(
         );
     }
 
-    // Legacy fallback ONLY for historical releases published before `latest-v2.json` existed.
-    let mf = match rel.assets.iter().find(|a| a.name == "latest.json") {
-        Some(a) => {
-            let b = fetch_github_api_asset_bytes_with_proxy(&a.url, tok.as_deref(), proxy)?;
-            Some(serde_json::from_slice(&b).context("invalid latest.json manifest")?)
-        }
-        None => None,
-    };
-    build_update_from_github_release(&repo, &rel, mf, env!("CARGO_PKG_VERSION"), tok.is_some())
+    bail!(
+        "GitHub Release {} 缺少 Ed25519 签名的 v2 更新清单（latest-v2.json 或内嵌清单）",
+        rel.tag_name
+    )
 }
 
 fn build_update_from_github_release_v2(
@@ -670,10 +565,6 @@ fn build_update_from_github_release_v2(
     Ok(upd)
 }
 
-pub fn check_remote_hot_update(custom_repo: Option<&str>) -> Result<AvailableHotUpdate> {
-    check_remote_hot_update_with_proxy(custom_repo, &UpdateProxy::System)
-}
-
 pub fn check_remote_hot_update_with_proxy(
     custom_repo: Option<&str>,
     proxy: &UpdateProxy,
@@ -682,10 +573,6 @@ pub fn check_remote_hot_update_with_proxy(
         return fetch_remote_update_manifest_with_proxy(&u, proxy);
     }
     fetch_github_latest_release_with_proxy(&resolved_update_repo(custom_repo), proxy)
-}
-
-pub fn fetch_remote_update_manifest(manifest_url: &str) -> Result<AvailableHotUpdate> {
-    fetch_remote_update_manifest_with_proxy(manifest_url, &UpdateProxy::System)
 }
 
 pub fn fetch_remote_update_manifest_with_proxy(
@@ -705,48 +592,17 @@ pub fn fetch_remote_update_manifest_with_proxy(
         proxy,
     )?;
     let bytes = r.bytes()?;
-    let is_v2 = url.ends_with("latest-v2.json")
-        || serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("schema_version")?.as_u64())
-            == Some(2);
-    if is_v2 {
-        let sig_url = format!("{url}.sig");
-        let sig_resp = http_get_ok(
-            10,
-            &sig_url,
-            &format!("fetch update manifest signature {sig_url}"),
-            "manifest signature fetch failed",
-            proxy,
-        )?;
-        let sig_str = String::from_utf8(sig_resp.bytes()?.to_vec())
-            .context("manifest signature is not valid UTF-8")?;
-        return parse_release_manifest_v2_verified(
-            &bytes,
-            &sig_str,
-            url,
-            env!("CARGO_PKG_VERSION"),
-        );
-    }
-    parse_remote_update_manifest_bytes(&bytes, url, env!("CARGO_PKG_VERSION"))
-}
-
-fn parse_remote_update_manifest_bytes(
-    bytes: &[u8],
-    src: &str,
-    cur: &str,
-) -> Result<AvailableHotUpdate> {
-    let m: UpdateManifest =
-        serde_json::from_slice(bytes).context("invalid update manifest JSON")?;
-    let u = m.url.clone();
-    make_remote(
-        m,
-        cur,
-        src.into(),
-        u,
-        false,
-        "自定义清单中的安装包地址必须使用 HTTPS：",
-    )
+    let sig_url = format!("{url}.sig");
+    let sig_resp = http_get_ok(
+        10,
+        &sig_url,
+        &format!("fetch update manifest signature {sig_url}"),
+        "manifest signature fetch failed",
+        proxy,
+    )?;
+    let sig_str = String::from_utf8(sig_resp.bytes()?.to_vec())
+        .context("manifest signature is not valid UTF-8")?;
+    parse_release_manifest_v2_verified(&bytes, &sig_str, url, env!("CARGO_PKG_VERSION"))
 }
 
 fn cleanup_stale_update_entries(base: &Path, dl_dir: &Path, keep_archive: &Path, keep_stage: &Path) {
@@ -911,22 +767,6 @@ fn extract_dmg_to_stage_dir(dmg_path: &Path, stage_dir: &Path) -> Result<()> {
         bail!("failed to copy SnailDock.app from mounted update DMG");
     }
     Ok(())
-}
-
-pub fn download_and_stage_remote_update_verified(
-    url: &str,
-    expected_sha256: Option<&str>,
-    expected_version: Option<&str>,
-    use_github_api_auth: bool,
-) -> Result<PathBuf> {
-    download_and_stage_remote_update_verified_with_options(
-        url,
-        expected_sha256,
-        expected_version,
-        use_github_api_auth,
-        &UpdateProxy::System,
-        |_, _| {},
-    )
 }
 
 pub fn download_and_stage_remote_update_verified_with_options(
@@ -1301,14 +1141,6 @@ pub fn stage_immutable_release_slot_with_signed_manifest(
     )
 }
 
-pub fn stage_immutable_release_slot_from_app(
-    data_dir: &Path,
-    app_path: &Path,
-    version: &str,
-) -> Result<(String, PathBuf, ReleaseManifestV2)> {
-    stage_immutable_release_slot_with_signed_manifest(data_dir, app_path, version, None, true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,75 +1239,102 @@ mod tests {
             assert_eq!(resolved_update_repo(None), DEFAULT_GITHUB_UPDATE_REPO);
         }
 
-        let (gh, dl, pm) = (
-            build_update_from_github_release,
-            download_and_stage_remote_update_verified,
-            parse_remote_update_manifest_bytes,
-        );
-        let rel: GitHubReleasePayload = serde_json::from_str(r#"{"tag_name":"v0.1.4","body":"Body","published_at":"2026-12-17T10:00:00Z","assets":[{"name":"SnailDock-macos-arm64.zip","url":"https://api.github.com/assets/102","browser_download_url":"https://github.com/r/SnailDock-macos-arm64.zip"}]}"#).unwrap();
-        let m = UpdateManifest {
-            version: "0.1.4".into(),
-            url: "https://github.com/r/fallback.zip".into(),
-            asset_name: Some("SnailDock-macos-arm64.zip".into()),
-            sha256: Some(sl.clone()),
-            notes: None,
-            min_muxd_protocol: Some(1),
-            commit_sha: Some("abc".into()),
-            arch: Some("universal2".into()),
-            published_at: None,
+        let dl = |url: &str, sha: Option<&str>, ver: Option<&str>, auth: bool| {
+            download_and_stage_remote_update_verified_with_options(
+                url,
+                sha,
+                ver,
+                auth,
+                &UpdateProxy::System,
+                |_, _| {},
+            )
         };
-        let pu = gh("o/r", &rel, Some(m.clone()), "0.1.0", true).unwrap();
+        let (gh_v2, pm_v2) = (
+            build_update_from_github_release_v2,
+            parse_release_manifest_v2_verified,
+        );
+        let rel: GitHubReleasePayload = serde_json::from_str(r#"{"tag_name":"v0.1.4","body":"Body","published_at":"2026-12-17T10:00:00Z","assets":[{"name":"SnailDock-macos-arm64.dmg","url":"https://api.github.com/assets/102","browser_download_url":"https://github.com/r/SnailDock-macos-arm64.dmg"}]}"#).unwrap();
+        let m = ReleaseManifestV2 {
+            schema_version: 2,
+            version: "0.1.4".into(),
+            shell_abi_version: SHELL_ABI_VERSION,
+            min_shell_version: "0.1.0".into(),
+            min_muxd_protocol: 1,
+            update_tier: UpdateTier::WorkerAndDaemon,
+            arch: "universal2".into(),
+            commit_sha: Some("abc".into()),
+            published_at: None,
+            notes: None,
+            artifacts: ReleaseArtifactsV2 {
+                shell_app: Some(ReleaseArtifactRef {
+                    url: "https://github.com/r/SnailDock-macos-arm64.dmg".into(),
+                    sha256: sl.clone(),
+                    size_bytes: 4096,
+                }),
+                ..Default::default()
+            },
+        };
+        let sign_v2 = |mf: &ReleaseManifestV2| {
+            let b = serde_json::to_vec(mf).unwrap();
+            let sig = sign_bytes_ed25519_dev(&b);
+            (b, sig)
+        };
+        let (mb, msig) = sign_v2(&m);
+        let pu = gh_v2("o/r", &rel, &mb, &msig, "0.1.0", true).unwrap();
         assert!(pu.is_newer && pu.download_auth_required && pu.auto_install_eligible);
         assert_eq!(
             pu.download_url.as_deref(),
             Some("https://api.github.com/assets/102")
         );
         assert_eq!(pu.notes.as_deref(), Some("Body"));
-        let pb = gh("o/r", &rel, Some(m.clone()), "0.1.0", false).unwrap();
+        let pb = gh_v2("o/r", &rel, &mb, &msig, "0.1.0", false).unwrap();
         assert!(!pb.download_auth_required && pb.download_url.unwrap().contains("github.com/r/"));
 
-        let mut unm = m.clone();
-        unm.asset_name = Some("other.pkg".into());
+        let mut fb_m = m.clone();
+        fb_m.artifacts.shell_app = Some(ReleaseArtifactRef {
+            url: "https://github.com/r/fallback.dmg".into(),
+            sha256: sl.clone(),
+            size_bytes: 4096,
+        });
         let er = GitHubReleasePayload {
             tag_name: "v0.1.4".into(),
             body: None,
             published_at: None,
             assets: vec![],
         };
-        let fb = gh("o/r", &er, Some(unm.clone()), "0.1.0", false).unwrap();
+        let (fb_b, fb_sig) = sign_v2(&fb_m);
+        let fb = gh_v2("o/r", &er, &fb_b, &fb_sig, "0.1.0", false).unwrap();
         assert_eq!(
             fb.download_url.as_deref(),
-            Some("https://github.com/r/fallback.zip")
+            Some("https://github.com/r/fallback.dmg")
         );
-        unm.url = "http://insecure/a.zip".into();
+        fb_m.artifacts.shell_app.as_mut().unwrap().url = "http://insecure/a.dmg".into();
+        let (bad_url_b, bad_url_sig) = sign_v2(&fb_m);
         let mut bp = m.clone();
-        bp.min_muxd_protocol = Some(snaildock_terminal::MUX_PROTOCOL_VERSION + 1);
-        assert!(gh("o/r", &er, Some(unm), "0.1.0", false).is_err());
-        assert!(gh("o/r", &rel, None, "0.1.0", true).is_err());
-        assert!(gh("o/r", &rel, Some(bp), "0.1.0", true).is_err());
+        bp.min_muxd_protocol = snaildock_terminal::MUX_PROTOCOL_VERSION + 1;
+        let (bp_b, bp_sig) = sign_v2(&bp);
+        assert!(gh_v2("o/r", &er, &bad_url_b, &bad_url_sig, "0.1.0", false).is_err());
+        assert!(gh_v2("o/r", &rel, &mb, "bad-sig", "0.1.0", true).is_err());
+        assert!(gh_v2("o/r", &rel, &bp_b, &bp_sig, "0.1.0", true).is_err());
 
-        assert!(
-            pm(
-                &serde_json::to_vec(&m).unwrap(),
-                "https://e/l.json",
-                "0.1.0"
-            )
+        assert!(pm_v2(&mb, &msig, "https://e/latest-v2.json", "0.1.0")
             .unwrap()
-            .is_newer
-        );
-        for bad in [
-            r#"{"version":"1.0.0","url":"http://bad"}"#,
-            r#"{"version":"1.0.0","url":"https://ok/a.zip"}"#,
-        ] {
-            assert!(pm(bad.as_bytes(), "https://e/l.json", "0.1.0").is_err());
-        }
-        assert!(fetch_github_latest_release("no-slash").is_err());
-        assert!(fetch_github_latest_release("owner/repo/extra").is_err());
-        assert!(fetch_github_latest_release("owner/repo?foo=bar").is_err());
-        assert!(fetch_github_latest_release("../evil").is_err());
+            .is_newer);
+        assert!(pm_v2(b"{\"version\":\"1.0.0\"}", &msig, "https://e/latest-v2.json", "0.1.0").is_err());
+        assert!(fetch_github_latest_release_with_proxy("no-slash", &UpdateProxy::System).is_err());
         assert!(
-            fetch_remote_update_manifest(" ").is_err()
-                && fetch_remote_update_manifest("http://bad").is_err()
+            fetch_github_latest_release_with_proxy("owner/repo/extra", &UpdateProxy::System)
+                .is_err()
+        );
+        assert!(
+            fetch_github_latest_release_with_proxy("owner/repo?foo=bar", &UpdateProxy::System)
+                .is_err()
+        );
+        assert!(fetch_github_latest_release_with_proxy("../evil", &UpdateProxy::System).is_err());
+        assert!(
+            fetch_remote_update_manifest_with_proxy(" ", &UpdateProxy::System).is_err()
+                && fetch_remote_update_manifest_with_proxy("http://bad", &UpdateProxy::System)
+                    .is_err()
         );
         assert!(dl("https://e/a.zip", None, None, false).is_err());
         assert!(dl("http://e/a.zip", Some(&sl), None, false).is_err());
@@ -1486,7 +1345,7 @@ mod tests {
         ];
         with_env(&ev, || {
             assert_eq!(resolve_github_token().as_deref(), Some("ghp_unit"));
-            assert!(check_remote_hot_update(Some("o/r")).is_err());
+            assert!(check_remote_hot_update_with_proxy(Some("o/r"), &UpdateProxy::System).is_err());
         });
     }
 
@@ -1497,13 +1356,15 @@ mod tests {
         let bid = snaildock_platform::EXPECTED_BUNDLE_IDENTIFIER;
         for (sub, ver) in [("p1", "8.0.0"), ("p2", "9.9.9")] {
             let app = tmp.join(sub).join("dist/SnailDock.app");
-            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::create_dir_all(app.join("Contents")).unwrap();
             let plist = format!(
                 "<plist><dict><key>CFBundleIdentifier</key><string>{bid}</string><key>CFBundleShortVersionString</key><string>{ver}</string></dict></plist>"
             );
             std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
-            for b in ["snaildock", "snaildock-muxd", "snaildock-hook"] {
-                std::fs::write(app.join("Contents/MacOS").join(b), "#!/bin/sh\n").unwrap();
+            for (_, rel) in snaildock_sys::REQUIRED_MACOS_BUNDLE_BINARIES {
+                let p = app.join(rel);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, "#!/bin/sh\n").unwrap();
             }
         }
         let paths: Vec<String> = ["p1", "p2"]
@@ -1542,8 +1403,22 @@ mod tests {
         assert!(fa("http://127.0.0.1:1/dead", None).is_err());
         let _ = (srv.join(), srv2.join());
 
-        let (sha, dl) = ("a".repeat(64), download_and_stage_remote_update_verified);
-        assert!(fetch_remote_update_manifest("https://127.0.0.1:1/latest.json").is_err());
+        let sha = "a".repeat(64);
+        let dl = |url: &str, sha: Option<&str>, ver: Option<&str>, auth: bool| {
+            download_and_stage_remote_update_verified_with_options(
+                url,
+                sha,
+                ver,
+                auth,
+                &UpdateProxy::System,
+                |_, _| {},
+            )
+        };
+        assert!(fetch_remote_update_manifest_with_proxy(
+            "https://127.0.0.1:1/latest-v2.json",
+            &UpdateProxy::System,
+        )
+        .is_err());
         assert!(dl(
             "https://127.0.0.1:1/u.tar.gz",
             Some(&sha),

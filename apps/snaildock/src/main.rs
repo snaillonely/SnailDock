@@ -257,17 +257,6 @@ fn main() {
         _ => {}
     }
 
-    if let Some(sock) = args
-        .windows(2)
-        .find(|w| w[0] == "--mux-socket")
-        .map(|w| w[1].as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        unsafe {
-            std::env::set_var("SNAILDOCK_MUX_SOCK", sock);
-        }
-    }
-
     let force_direct = args.iter().any(|a| a == "--direct")
         || std::env::var("SNAILDOCK_DIRECT_GPUI")
             .ok()

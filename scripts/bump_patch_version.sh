@@ -5,6 +5,30 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CARGO_TOML="${ROOT_DIR}/Cargo.toml"
 CARGO_LOCK="${ROOT_DIR}/Cargo.lock"
 
+if [[ "${1:-}" == "--print" ]]; then
+  SRC="${2:-${CARGO_TOML}}"
+  python3 - "${SRC}" <<'PY'
+import pathlib, re, sys
+
+src = sys.argv[1]
+text = sys.stdin.read() if src == "-" else pathlib.Path(src).read_text(encoding="utf-8")
+in_ws_pkg = False
+for line in text.splitlines():
+    s = line.strip()
+    if s.startswith("["):
+        in_ws_pkg = s == "[workspace.package]"
+        continue
+    if in_ws_pkg:
+        m = re.match(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', s)
+        if m:
+            print(m.group(1))
+            sys.exit(0)
+print(f"Error: failed to parse [workspace.package].version from {src}", file=sys.stderr)
+sys.exit(1)
+PY
+  exit 0
+fi
+
 python3 - "${CARGO_TOML}" "${CARGO_LOCK}" <<'PY'
 import pathlib
 import re

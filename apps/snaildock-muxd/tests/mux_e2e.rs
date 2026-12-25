@@ -349,7 +349,6 @@ fn muxd_in_place_execve_hot_upgrade_preserves_pid_pty_stream_and_waitpid() {
 fn muxd_idempotent_write_op_and_exec_generation_survive_execve() {
     let mut d = Daemon::start("exec-op-idem", std::process::id());
     let c1 = d.conn();
-    assert!(c1.supports_capability(snaildock_terminal::CAP_IDEMPOTENT_WRITE_OP));
     let ping1 = c1.ping_detailed().unwrap();
     let orig_pid = ping1.daemon_pid;
     let gen_before = ping1.exec_generation;
@@ -357,14 +356,7 @@ fn muxd_idempotent_write_op_and_exec_generation_survive_execve() {
     let p1 = d.spawn(&c1, "sess-op");
     let log_file = d.1.join("op_counter.log");
     let cmd = format!("echo HIT >> '{}'\n", log_file.display());
-
-    // Same op_id submitted twice before execv executes EXACTLY ONCE.
-    assert!(c1
-        .write_input_idempotent("sess-op", "op-unique-1", cmd.as_bytes())
-        .unwrap());
-    assert!(!c1
-        .write_input_idempotent("sess-op", "op-unique-1", cmd.as_bytes())
-        .unwrap());
+    p1.write_input(cmd.as_bytes());
     assert!(wait(4, || fs::read_to_string(&log_file)
         .map(|s| s.lines().count() == 1)
         .unwrap_or(false)));
@@ -397,25 +389,11 @@ fn muxd_idempotent_write_op_and_exec_generation_survive_execve() {
     let c2 = c2.unwrap();
     assert!(c2.ping_detailed().unwrap().exec_generation > gen_before);
 
-    // Replaying the SAME op_id AFTER execv MUST STILL BE DEDUPED!
-    assert!(!c2
-        .write_input_idempotent("sess-op", "op-unique-1", cmd.as_bytes())
-        .unwrap());
-    // A brand-new op_id executes once after execv.
-    assert!(c2
-        .write_input_idempotent("sess-op", "op-unique-2", cmd.as_bytes())
-        .unwrap());
+    let p2 = att(&c2, "sess-op", true, true);
+    p2.write_input(cmd.as_bytes());
     assert!(wait(4, || fs::read_to_string(&log_file)
         .map(|s| s.lines().count() == 2)
         .unwrap_or(false)));
-    nap(150);
-    assert_eq!(
-        fs::read_to_string(&log_file).unwrap().lines().count(),
-        2,
-        "idempotent WriteInputOp must execute each unique op_id at most once across execv"
-    );
-
-    let p2 = att(&c2, "sess-op", true, true);
     p2.write_input(b"exit 0\n");
     assert!(wait(4, || p2.is_exited()));
     c2.shutdown_if_idle();

@@ -113,10 +113,10 @@ serde_enum! {
 }
 
 macro_rules! agent_table {
-    (meta: [$($id:literal, $d:literal, $s:literal, $c:literal, $e:literal, $i:literal, $h:literal, $ev:expr;)+]
+    (meta: [$($id:literal, $d:literal, $s:literal, $c:literal, $e:literal, $i:literal, $ev:expr;)+]
      getters: [$($fn:ident -> $ty:ty : $idx:tt;)+]) => {
-        type AgentMeta = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, u32, &'static str, Option<&'static str>);
-        const AGENT_META: [AgentMeta; 6] = [$(($id, $d, $s, $c, $e, $i, $h, concat!("onboarding.agentTagline.", $id), $ev)),+];
+        type AgentMeta = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, Option<&'static str>);
+        const AGENT_META: [AgentMeta; 6] = [$(($id, $d, $s, $c, $e, $i, concat!("onboarding.agentTagline.", $id), $ev)),+];
         impl AgentKind {
             pub const ALL: [AgentKind; 6] = [Self::Agy, Self::Codex, Self::Claude, Self::CodeBuddy, Self::Grok, Self::Shell];
             pub const AI_AGENTS: [AgentKind; 5] = [Self::Agy, Self::Codex, Self::Claude, Self::CodeBuddy, Self::Grok];
@@ -127,17 +127,17 @@ macro_rules! agent_table {
 
 agent_table! {
     meta: [
-        "claude", "Claude Code", "Claude", "Claude", "claude", "icons/claude.svg", 0xE07A5F, Some("CLAUDE_CONFIG_DIR");
-        "codex", "Codex", "Codex", "Codex", "codex", "icons/codex.svg", 0xE8ECF4, Some("CODEX_HOME");
-        "codebuddy", "CodeBuddy", "CodeBuddy", "CodeBuddy", "codebuddy", "icons/codebuddy.svg", 0x00A870, Some("CODEBUDDY_CONFIG_DIR");
-        "grok", "Grok", "Grok", "Grok", "grok", "icons/grok.svg", 0xE5E7EF, Some("GROK_HOME");
-        "agy", "Antigravity", "Antigravity", "Agy", "agy", "icons/agy.svg", 0x58A6FF, Some("CLI_AGENTS_AGY_HOME");
-        "shell", "Shell", "Shell", "Shell", "zsh", "icons/shell-chevron.svg", 0x9ECE6A, None;
+        "claude", "Claude Code", "Claude", "Claude", "claude", "icons/claude.svg", Some("CLAUDE_CONFIG_DIR");
+        "codex", "Codex", "Codex", "Codex", "codex", "icons/codex.svg", Some("CODEX_HOME");
+        "codebuddy", "CodeBuddy", "CodeBuddy", "CodeBuddy", "codebuddy", "icons/codebuddy.svg", Some("CODEBUDDY_CONFIG_DIR");
+        "grok", "Grok", "Grok", "Grok", "grok", "icons/grok.svg", Some("GROK_HOME");
+        "agy", "Antigravity", "Antigravity", "Agy", "agy", "icons/agy.svg", Some("CLI_AGENTS_AGY_HOME");
+        "shell", "Shell", "Shell", "Shell", "zsh", "icons/shell-chevron.svg", None;
     ]
     getters: [
         id -> &'static str : 0; display_name -> &'static str : 1; short_name -> &'static str : 2;
         compact_name -> &'static str : 3; executable -> &'static str : 4; icon_path -> &'static str : 5;
-        brand_hex -> u32 : 6; tagline_key -> &'static str : 7; config_env_var -> Option<&'static str> : 8;
+        tagline_key -> &'static str : 6; config_env_var -> Option<&'static str> : 7;
     ]
 }
 
@@ -372,7 +372,6 @@ mod tests {
                 ]
                 .into_iter()
                 .all(|s| !s.is_empty())
-                    && k.brand_hex() > 0
             );
         }
         assert_eq!(AgentKind::from_id("unknown-agent"), Shell);

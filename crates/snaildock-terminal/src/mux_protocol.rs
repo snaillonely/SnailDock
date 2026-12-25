@@ -12,7 +12,6 @@ pub const CAP_SEQUENCED_OUTPUT: &str = "sequenced_output";
 pub const CAP_INPUT_OWNERSHIP: &str = "input_ownership";
 pub const CAP_CLAIM_INPUT: &str = "claim_input";
 pub const CAP_HOT_EXEC_UPGRADE: &str = "hot_exec_upgrade_v1";
-pub const CAP_IDEMPOTENT_WRITE_OP: &str = "idempotent_write_op_v1";
 
 pub const FRAME_TAG_REQUEST_JSON: u8 = 0x01;
 pub const FRAME_TAG_EVENT_JSON: u8 = 0x02;
@@ -153,7 +152,6 @@ pub_enum! {
         SetPalette { session_id: String, fg: (u8, u8, u8), bg: (u8, u8, u8), cursor: (u8, u8, u8) },
         Kill { session_id: String }, ClientDetach { reason: String, grace_secs: u64 }, ShutdownIfIdle,
         HotExecUpgrade { binary_path: String, #[serde(default)] expected_version: Option<String> },
-        WriteInputOp { session_id: String, op_id: String, data_b64: String },
     }
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
@@ -191,7 +189,6 @@ pub_enum! {
         ResyncRequired { session_id: String, reason: String, current_seq: u64 },
         Exited { session_id: String, exit_code: i32 },
         HotExecScheduled { pid: u32, target_binary: String, session_count: usize },
-        WriteInputOpAck { session_id: String, op_id: String, applied: bool, duplicate: bool },
         Ack { request: String }, Error { request: String, message: String },
     }
 }

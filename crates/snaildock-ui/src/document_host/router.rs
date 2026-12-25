@@ -27,7 +27,7 @@ use snaildock_document::{
     ScrollAnchor, SearchOptions, SourceEncoding, SourceSelection, SourceSnapshot, SourceSpan,
     TrustScope, ViewId,
 };
-use snaildock_markdown::{parse_markdown_snapshot, MarkdownDocumentSnapshot, NodeId};
+use snaildock_markdown::{parse_markdown_snapshot, NodeId};
 use snaildock_markdown_gpui::{
     render_markdown_virtual_body, DiagramCamera, MarkdownAction, MarkdownTheme, MarkdownViewState,
 };
@@ -481,10 +481,6 @@ impl DocumentWorkbench {
             .as_ref()
             .map(|s| s.lock().current.text.as_str().into_owned())
             .unwrap_or_default()
-    }
-
-    pub fn current_markdown_doc(&self) -> Option<Arc<MarkdownDocumentSnapshot>> {
-        self.markdown_view.as_ref().map(|m| Arc::clone(&m.doc))
     }
 
     pub fn set_language_override(&mut self, lang: LanguageId) {
@@ -1165,7 +1161,6 @@ impl DocumentWorkbench {
                 scope: g.scope.clone(),
                 source: g.source.clone(),
                 span: SourceSpan::point(byte),
-                revision_hint: Some(g.revision()),
             },
             anchor: ScrollAnchor::at_byte(byte),
             label: Some(format!("{label}@L{line_1based}")),
@@ -2966,7 +2961,7 @@ pub fn render_workbench_bars(
         );
     }
 
-    // Shared multi-window live session indicator (replaces legacy DraftLockTable read-only block!)
+    // Shared multi-window live session indicator
     if wb.attached_view_count() > 1 {
         out.push(
             div()

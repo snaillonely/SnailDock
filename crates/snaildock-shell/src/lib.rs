@@ -24,12 +24,12 @@ pub use orchestrator::{
 };
 pub use surface_pool::{WindowSwapchain, WorkerSurfacePool};
 
-/// Resolve helper binary inside `.app/Contents/Helpers/`, `.app/Contents/MacOS/`, or sibling
-/// `target/{debug,release}/` directory when running locally via `cargo run`.
+/// Resolve helper binary inside `.app/Contents/Helpers/` (including embedded `LSBackgroundOnly`
+/// helper `.app` bundles) or sibling `target/{debug,release}/` directory when running via `cargo run`.
 pub fn resolve_bundled_helper_binary(bin_name: &str, helper_app: Option<&str>) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
-    // 1. Inside macOS .app bundle: Contents/Helpers/<Helper>.app/Contents/MacOS/<bin>
+    // 1. Inside macOS .app bundle: Contents/Helpers/<Helper>.app/Contents/MacOS/<bin> or Contents/Helpers/<bin>
     if let Some(contents) = exe_dir.parent() {
         if let Some(app_name) = helper_app {
             let nested = contents
@@ -46,7 +46,7 @@ pub fn resolve_bundled_helper_binary(bin_name: &str, helper_app: Option<&str>) -
             return Some(helper_bin);
         }
     }
-    // 2. Sibling binary in Contents/MacOS/ or target/debug/
+    // 2. Sibling binary in target/{debug,release}/ when running outside a .app bundle
     let sibling = exe_dir.join(bin_name);
     if sibling.is_file() {
         return Some(sibling);

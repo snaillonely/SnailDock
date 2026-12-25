@@ -102,7 +102,8 @@ impl PricingCatalog {
         CATALOG.get_or_init(|| Self::from_json_str(RAW_PRICING_JSON))
     }
 
-    pub fn model_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn model_count(&self) -> usize {
         self.exact.len()
     }
 

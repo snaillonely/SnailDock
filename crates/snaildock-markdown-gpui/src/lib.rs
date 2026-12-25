@@ -9,16 +9,17 @@ pub mod theme;
 pub mod workbench;
 
 pub use paragraph::{
-    prepare_inline_math, render_rich_inlines, render_rich_inlines_ext,
-    BaselineInlineParagraphElement, PreparedInlineMath,
+    prepare_inline_math, render_rich_inlines_ext, BaselineInlineParagraphElement,
+    PreparedInlineMath,
 };
 pub use projection::{
-    build_view_projection, build_view_projection_with_folds, compute_shared_table_column_widths,
+    build_view_projection_with_folds, compute_shared_table_column_widths,
     compute_table_column_fractions, compute_table_min_width_px, heading_section_block_count,
-    map_block_index_to_projected_index, map_source_byte_to_projected_index,
-    snippet_parent_line_numbers, LayoutItemId, ProjectedBlockItem, ProjectedItemKind,
+    map_source_byte_to_projected_index, LayoutItemId, ProjectedBlockItem, ProjectedItemKind,
     CODE_CHUNK_LINES, TABLE_CHUNK_ROWS,
 };
+#[cfg(test)]
+pub use projection::build_view_projection;
 pub use render_image::raster_to_render_image;
 pub use theme::MarkdownTheme;
 pub use workbench::{

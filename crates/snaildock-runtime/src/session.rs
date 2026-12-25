@@ -52,6 +52,9 @@ pub struct ManagedSession {
     pub model_display_name: Option<String>,
     pub effort_badge: String,
     pub state: SessionState,
+    pub pty_driven_running: bool,
+    pub explicit_resume: bool,
+    pub process_started_at: i64,
     pub runtime_phase: SessionLifecyclePhase,
     pub process_generation: u64,
     pub dormant_cwd: Option<String>,
@@ -191,6 +194,9 @@ impl ManagedSession {
             model_display_name: None,
             effort_badge: "HIGH".into(),
             state: SessionState::Ready,
+            pty_driven_running: false,
+            explicit_resume: false,
+            process_started_at: 0,
             runtime_phase: SessionLifecyclePhase::Running,
             process_generation: 1,
             dormant_cwd: None,
@@ -952,6 +958,9 @@ pub(crate) struct BgSessionProbeSpec {
     pub pty_pid: i32,
     pub pty_exited: bool,
     pub pty_active_hint: bool,
+    pub can_auto_bind_transcript: bool,
+    pub has_prior_prompts: bool,
+    pub explicit_resume: bool,
     pub eff_kind: Option<AgentKind>,
     pub is_shell_origin: bool,
     pub project_path: String,
@@ -975,6 +984,7 @@ pub(crate) struct BgProbeOutput {
     pub git_by_project: HashMap<String, (Option<String>, usize, usize, usize)>,
     pub proc_trees: HashMap<i32, PtyProcessTreeSample>,
     pub telemetry_by_session: HashMap<String, LiveTranscriptTelemetry>,
+    pub invalidated_session_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

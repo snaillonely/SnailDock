@@ -368,35 +368,3 @@ pub fn map_source_byte_to_projected_index(
     }
     items.len() - 1
 }
-
-/// Map a top-level AST block index (e.g. TOC heading `block_index`) to its first projected item.
-pub fn map_block_index_to_projected_index(
-    items: &[ProjectedBlockItem],
-    block_index: usize,
-) -> usize {
-    items
-        .iter()
-        .position(|it| it.block_index == block_index)
-        .unwrap_or(0)
-}
-
-/// Collect the 1-based parent source line numbers for every line in a `CodeSnippet`.
-pub fn snippet_parent_line_numbers(doc: &MarkdownDocumentSnapshot, block: &Block) -> Vec<usize> {
-    let BlockKind::Code(ref snippet) = block.kind else {
-        return Vec::new();
-    };
-    (0..snippet.line_count)
-        .map(|local_line| {
-            snippet
-                .map
-                .local_line_to_parent_span(local_line)
-                .map(|sp| {
-                    doc.source
-                        .lines
-                        .byte_to_line_col_utf8(sp.start)
-                        .display_line()
-                })
-                .unwrap_or(local_line + 1)
-        })
-        .collect()
-}

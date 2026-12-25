@@ -15,9 +15,11 @@ use snaildock_markdown_gpui::MarkdownTheme;
 use crate::theme::ThemePalette;
 
 pub use file_bridge::{
-    fit_image_size, fit_markdown_image_size, invalidate_image_dimensions_cache,
-    read_image_dimensions, read_image_dimensions_and_size, FileSaveError,
+    fit_image_size, invalidate_image_dimensions_cache, read_image_dimensions,
+    read_image_dimensions_and_size, FileSaveError,
 };
+#[cfg(test)]
+pub(crate) use file_bridge::fit_markdown_image_size;
 pub use handoff::{
     char_offset_to_utf8_byte, extract_window_handoff, utf8_byte_to_char_offset,
     RestoredHandoffDocument,

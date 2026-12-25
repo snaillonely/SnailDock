@@ -218,15 +218,6 @@ impl DocumentSource {
             _ => None,
         }
     }
-
-    pub fn display_label(&self) -> String {
-        match self {
-            Self::File(id) => id.display_path.display().to_string(),
-            Self::InMemory { label, .. }
-            | Self::Stream { label, .. }
-            | Self::HistoricalBlob { label, .. } => label.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -241,7 +232,6 @@ pub struct DiskVersion {
 pub struct Capabilities {
     pub can_edit: bool,
     pub can_save: bool,
-    pub can_format_apply: bool,
     pub can_lsp: bool,
     pub readonly_reason: Option<String>,
 }
@@ -251,7 +241,6 @@ impl Capabilities {
         Self {
             can_edit: true,
             can_save: true,
-            can_format_apply: true,
             can_lsp,
             readonly_reason: None,
         }
@@ -261,36 +250,10 @@ impl Capabilities {
         Self {
             can_edit: false,
             can_save: false,
-            can_format_apply: false,
             can_lsp: false,
             readonly_reason: Some(reason.into()),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ReadOnlyCapabilities {
-    pub can_copy: bool,
-    pub can_reveal_in_parent: bool,
-}
-
-impl ReadOnlyCapabilities {
-    pub const EMBEDDED_SNIPPET: Self = Self {
-        can_copy: true,
-        can_reveal_in_parent: true,
-    };
-}
-
-/// Orthogonal load state (Doc 06 §5.1).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum LoadState {
-    #[default]
-    Loading,
-    Ready,
-    Failed {
-        reason: String,
-    },
 }
 
 /// Orthogonal save state (Doc 06 §5.1) so editing rev N+1 while saving rev N is cleanly represented.
@@ -416,20 +379,9 @@ impl EditHistory {
         }
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
-
+    #[cfg(test)]
     pub fn undo_len(&self) -> usize {
         self.undo_stack.len()
-    }
-
-    pub fn redo_len(&self) -> usize {
-        self.redo_stack.len()
     }
 
     pub fn approx_bytes(&self) -> usize {
@@ -509,7 +461,6 @@ pub struct DocumentSession {
     pub saved_revision: Revision,
     pub saved_digest: ContentDigest,
     pub disk_base: Option<DiskVersion>,
-    pub load: LoadState,
     pub save: SaveState,
     pub conflict: ConflictState,
     pub access: AccessMode,
@@ -545,7 +496,6 @@ impl DocumentSession {
             saved_revision,
             saved_digest,
             disk_base,
-            load: LoadState::Ready,
             save: SaveState::Idle,
             conflict: ConflictState::None,
             access,

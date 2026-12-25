@@ -88,8 +88,6 @@ pub struct WorkerBridge {
     shell_supports_hot_update_v2: bool,
     shell_supports_bundle_sync: bool,
     shell_supports_silent_relaunch: bool,
-    chaos_panic_frame: Option<u64>,
-    chaos_hang_frame: Option<u64>,
 }
 
 impl WorkerBridge {
@@ -98,8 +96,6 @@ impl WorkerBridge {
     pub fn connect_and_handshake(
         surface_sock: &Path,
         worker_version: String,
-        chaos_panic_frame: Option<u64>,
-        chaos_hang_frame: Option<u64>,
     ) -> Result<Arc<Self>> {
         let mut stream = UnixStream::connect(surface_sock).with_context(|| {
             format!(
@@ -248,8 +244,6 @@ impl WorkerBridge {
             shell_supports_hot_update_v2,
             shell_supports_bundle_sync,
             shell_supports_silent_relaunch,
-            chaos_panic_frame,
-            chaos_hang_frame,
         });
 
         // Spawn reader loop for live Shell -> Worker frames.
@@ -388,12 +382,6 @@ impl WorkerBridge {
                     });
                     entry.descriptor = Some(descriptor);
                     self.cv.notify_all();
-                }
-                ShellToWorker::WindowClosed { window_id } => {
-                    let mut st = self.state.lock();
-                    st.sinks.remove(&window_id);
-                    st.retained_surfaces.remove(&window_id);
-                    st.active_windows.remove(&window_id);
                 }
                 ShellToWorker::FreezeAndExportHandoff { last_input_seq } => {
                     // Barrier onto GPUI's macOS GCD main queue so all previously queued inputs
@@ -547,9 +535,6 @@ impl WorkerBridge {
                 }
                 sink.push_focus(active);
             }
-            RemoteInputEvent::HoverChanged { hovered } => {
-                sink.push_hover(hovered);
-            }
             RemoteInputEvent::FullscreenChanged { fullscreen, .. } => {
                 sink.push_fullscreen(fullscreen);
             }
@@ -558,13 +543,6 @@ impl WorkerBridge {
             }
             RemoteInputEvent::CloseRequested => {
                 sink.push_close_requested();
-            }
-            RemoteInputEvent::AppearanceChanged { dark } => {
-                sink.push_appearance(if dark {
-                    WindowAppearance::Dark
-                } else {
-                    WindowAppearance::Light
-                });
             }
             other => {
                 if let Some(pi) = to_gpui_input(other) {
@@ -718,15 +696,7 @@ impl RemoteSurfaceBridge for WorkerBridge {
         logical_height: f32,
         is_first_frame: bool,
     ) {
-        let total = self.frame_count.fetch_add(1, Ordering::AcqRel) + 1;
-        if self.chaos_panic_frame.is_some_and(|n| total >= n) {
-            panic!("SNAILDOCK_CHAOS_PANIC_FRAME triggered at frame {total}");
-        }
-        if self.chaos_hang_frame.is_some_and(|n| total >= n) {
-            loop {
-                thread::sleep(Duration::from_secs(60));
-            }
-        }
+        self.frame_count.fetch_add(1, Ordering::AcqRel);
         let _ = self.send(&WorkerToShell::FrameReady {
             window_id,
             slot_index,
@@ -900,13 +870,6 @@ impl RemoteUiHostCallbacks for WorkerBridge {
         });
     }
 
-    fn request_hot_upgrade(&self, release_dir: String, manifest: ReleaseManifestV2) {
-        let _ = self.send(&WorkerToShell::RequestHotUpgrade {
-            release_dir,
-            manifest,
-        });
-    }
-
     fn request_hot_upgrade_with_tx(
         &self,
         tx_id: String,
@@ -921,8 +884,6 @@ impl RemoteUiHostCallbacks for WorkerBridge {
                 manifest,
                 force_fullscreen,
             });
-        } else {
-            self.request_hot_upgrade(release_dir, manifest);
         }
     }
 
@@ -931,10 +892,6 @@ impl RemoteUiHostCallbacks for WorkerBridge {
             return false;
         }
         self.send(&WorkerToShell::RequestUiReload { tx_id }).is_ok()
-    }
-
-    fn request_app_restart(&self, tx_id: String, target_app: Option<String>) -> bool {
-        self.request_app_restart_with_mode(tx_id, target_app, false)
     }
 
     fn request_app_restart_with_mode(
@@ -990,7 +947,7 @@ impl RemoteUiHostCallbacks for WorkerBridge {
     }
 }
 
-pub fn recv_surface_slots(
+fn recv_surface_slots(
     stream: &UnixStream,
     backing_kind: SurfaceBackingKind,
     metas: &[SurfaceSlotMeta],

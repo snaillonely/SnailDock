@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{Ordering::*, *};
 use std::sync::mpsc::{self, TrySendError::*};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     env, fs,
     path::*,
     ptr::*,
@@ -27,8 +27,7 @@ use snaildock_terminal::mux_protocol::{
 };
 use snaildock_terminal::{
     MuxEvent as E, MuxRequest as R, CAP_BINARY_CHECKPOINT as C_BIN, CAP_CLAIM_INPUT as C_CLM,
-    CAP_GRID_CHECKPOINT as C_GRID, CAP_HOT_EXEC_UPGRADE as C_EXEC,
-    CAP_IDEMPOTENT_WRITE_OP as C_IDEM, CAP_INPUT_OWNERSHIP as C_OWN,
+    CAP_GRID_CHECKPOINT as C_GRID, CAP_HOT_EXEC_UPGRADE as C_EXEC, CAP_INPUT_OWNERSHIP as C_OWN,
     CAP_SEQUENCED_OUTPUT as C_SEQ, *,
 };
 
@@ -221,7 +220,6 @@ struct SessionInner {
     seq: u64,
     owner_client_id: Option<u64>,
     subscribers: Subs,
-    executed_op_ids: VecDeque<String>,
 }
 struct ManagedMuxSession {
     id: String,
@@ -257,25 +255,6 @@ impl ManagedMuxSession {
         if ok && self.inner.lock().owner_client_id.is_none_or(|o| o == cid) {
             self.input_writer.write(d);
         }
-    }
-    fn write_pty_idempotent(&self, cid: u64, op_id: &str, d: &[u8]) -> (bool, bool) {
-        if self.exited.load(Acquire) || d.is_empty() {
-            return (false, false);
-        }
-        let mut inner = self.inner.lock();
-        if inner.owner_client_id.is_some_and(|o| o != cid) {
-            return (false, false);
-        }
-        if inner.executed_op_ids.iter().any(|existing| existing == op_id) {
-            return (false, true);
-        }
-        if inner.executed_op_ids.len() >= 512 {
-            inner.executed_op_ids.pop_front();
-        }
-        inner.executed_op_ids.push_back(op_id.to_string());
-        drop(inner);
-        self.input_writer.write(d);
-        (true, false)
     }
     fn resize_if_owner(&self, cid: u64, rows: u16, cols: u16) {
         let (r, c) = (rows.max(6), cols.max(20));
@@ -708,7 +687,7 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             tx.set_caps(&caps);
             muxlog!("client connected: id={cid} pid={pid} version={cv} caps={caps:?}");
             let sessions = st.snapshot().iter().map(|s| s.summary()).collect();
-            let capabilities = [C_GRID, C_BIN, C_SEQ, C_OWN, C_CLM, C_EXEC, C_IDEM]
+            let capabilities = [C_GRID, C_BIN, C_SEQ, C_OWN, C_CLM, C_EXEC]
                 .map(Into::into)
                 .into();
             send(E::Welcome {
@@ -774,7 +753,6 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
                 seq: 0,
                 owner_client_id: Some(cid),
                 subscribers: subs,
-                executed_op_ids: VecDeque::new(),
             });
             let wr = PtyInputWriter::new(sfd.clone(), sex.clone());
             let s = Arc::new(ManagedMuxSession {
@@ -951,23 +929,6 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
                 st_wake.handing_off.store(true, SeqCst);
                 signal_pipe(st_wake.quiesce_pipe.1);
                 signal_pipe(st_wake.accept_wake_pipe.1);
-            });
-        }
-        R::WriteInputOp {
-            session_id: sid,
-            op_id,
-            data_b64,
-        } => {
-            let Some(s) = st.session(&sid) else {
-                return miss("write_input_op", &sid);
-            };
-            let data = b64_decode(&data_b64);
-            let (applied, duplicate) = s.write_pty_idempotent(cid, &op_id, &data);
-            send(E::WriteInputOpAck {
-                session_id: sid,
-                op_id,
-                applied,
-                duplicate,
             });
         }
     }
@@ -1182,40 +1143,12 @@ fn perform_in_place_exec(
     let state_fd = state_file.as_raw_fd();
     keep_fds.push(state_fd);
 
-    // Preserve exec generation counter and per-session idempotency op ledger across execv
-    // without changing the postcard schema v1 `MuxExecHandoffState` wire layout.
+    // Preserve exec generation counter across execv without changing the postcard schema v1
+    // `MuxExecHandoffState` wire layout.
     let next_exec_gen = st.exec_generation.saturating_add(1);
     unsafe {
         env::set_var("SNAILDOCK_MUX_EXEC_GEN", next_exec_gen.to_string());
     }
-    let op_ledger: HashMap<String, Vec<String>> = snap
-        .iter()
-        .filter_map(|s| {
-            let ops: Vec<String> = s.inner.lock().executed_op_ids.iter().cloned().collect();
-            (!ops.is_empty()).then(|| (s.id.clone(), ops))
-        })
-        .collect();
-    let _op_ledger_file = if !op_ledger.is_empty() {
-        if let Ok(bytes) = serde_json::to_vec(&op_ledger) {
-            if let Ok(f) = write_anonymous_state_fd(&bytes) {
-                let fd = f.as_raw_fd();
-                keep_fds.push(fd);
-                unsafe {
-                    env::set_var("SNAILDOCK_MUX_OP_LEDGER_FD", fd.to_string());
-                }
-                Some(f)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        unsafe {
-            env::remove_var("SNAILDOCK_MUX_OP_LEDGER_FD");
-        }
-        None
-    };
 
     // 3. Clear FD_CLOEXEC strictly on the FDs handed across execv.
     for &fd in &keep_fds {
@@ -1304,21 +1237,6 @@ pub fn run_daemon_adopt(state_fd: RawFd) -> Result<()> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(1);
-    let mut op_ledger: HashMap<String, Vec<String>> = env::var("SNAILDOCK_MUX_OP_LEDGER_FD")
-        .ok()
-        .and_then(|s| s.trim().parse::<RawFd>().ok())
-        .filter(|&fd| fd >= 0)
-        .and_then(|fd| {
-            let mut f = unsafe { fs::File::from_raw_fd(fd) };
-            let mut raw = Vec::new();
-            let _ = f.seek(SeekFrom::Start(0));
-            f.read_to_end(&mut raw).ok()?;
-            serde_json::from_slice(&raw).ok()
-        })
-        .unwrap_or_default();
-    unsafe {
-        env::remove_var("SNAILDOCK_MUX_OP_LEDGER_FD");
-    }
 
     let sock = PathBuf::from(&handoff.sock_path);
     let st = Arc::new(DaemonState::new_with_generation(
@@ -1336,10 +1254,6 @@ pub fn run_daemon_adopt(state_fd: RawFd) -> Result<()> {
         let sfd = AI::new(s.master_fd.into());
         let sex = AB::new(s.exited.into());
         let wr = PtyInputWriter::new(sfd.clone(), sex.clone());
-        let restored_ops: VecDeque<String> = op_ledger
-            .remove(&s.id)
-            .map(VecDeque::from)
-            .unwrap_or_default();
         let sess = Arc::new(ManagedMuxSession {
             id: s.id.clone(),
             child_pid: s.child_pid,
@@ -1354,7 +1268,6 @@ pub fn run_daemon_adopt(state_fd: RawFd) -> Result<()> {
                 seq: s.seq,
                 owner_client_id: None,
                 subscribers: HashMap::new(),
-                executed_op_ids: restored_ops,
             }),
         });
         st.sessions.lock().insert(s.id.clone(), sess.clone());

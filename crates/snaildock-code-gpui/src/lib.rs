@@ -8,15 +8,14 @@ pub mod surface;
 pub mod theme;
 
 pub use display_map::{
-    BlockMap, DisplayByteRun, DisplayConfig, DisplayMap, DisplayRow, FoldMap, InlayMap, TabMap,
-    WrapMap, MAX_SEGMENT_SOURCE_BYTES,
+    DisplayByteRun, DisplayConfig, DisplayMap, DisplayRow, FoldMap, TabMap, WrapMap,
+    MAX_SEGMENT_SOURCE_BYTES,
 };
 pub use json_tree::{JsonTreeRow, JsonTreeState, DEFAULT_JSON_ARRAY_PAGE_SIZE};
 pub use line_element::{RowGeometryRegistry, RowHighlightOverlay, ShapedCodeLineElement};
 pub use surface::{
-    code_fold_icon_size_px, embedded_code_gutter_width_px, render_embedded_code_rows,
-    render_embedded_code_rows_with_options, render_json_tree_panel, render_outline_panel,
-    render_virtualized_code_list, render_virtualized_code_list_with_hscroll,
+    code_fold_icon_size_px, embedded_code_gutter_width_px, render_embedded_code_rows_with_options,
+    render_json_tree_panel, render_outline_panel, render_virtualized_code_list_with_hscroll,
     standalone_code_gutter_width_px, CodeSurfaceState, EmbeddedCodeRenderOptions, JsonViewTab,
     PresentationMode,
 };

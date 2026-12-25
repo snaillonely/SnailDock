@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use snaildock_code::LanguageId;
 use snaildock_document::{
-    ContentDigest, Diagnostic, DocumentId, LinkTarget, ReadOnlyCapabilities, ResourceRef, Revision,
-    SnippetId, SourceSnapshot, SourceSpan,
+    ContentDigest, Diagnostic, DocumentId, LinkTarget, ResourceRef, Revision, SnippetId,
+    SourceSnapshot, SourceSpan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +52,6 @@ pub enum TableAlign {
 pub enum MappingKind {
     Direct,
     PrefixStripped,
-    EscapedProjection,
 }
 
 /// Piecewise mapping segment connecting extracted snippet bytes to parent Markdown bytes.
@@ -82,7 +81,6 @@ impl SnippetSourceMap {
             MappingKind::Direct | MappingKind::PrefixStripped => {
                 Some((seg.parent.start + offset).min(seg.parent.end))
             }
-            MappingKind::EscapedProjection => Some(seg.parent.start),
         }
     }
 
@@ -105,15 +103,6 @@ impl SnippetSourceMap {
         }
         self.segments.get(local_line).map(|s| s.parent)
     }
-
-    pub fn parent_to_local(&self, parent_byte: usize) -> Option<usize> {
-        let seg = self
-            .segments
-            .iter()
-            .find(|s| s.parent.contains_inclusive(parent_byte))?;
-        let offset = parent_byte.saturating_sub(seg.parent.start);
-        Some((seg.local.start + offset).min(seg.local.end))
-    }
 }
 
 /// Shared contract for embedded code blocks inside Markdown (consumed by `snaildock-code` & `snaildock-code-gpui`).
@@ -123,13 +112,11 @@ pub struct CodeSnippet {
     pub parent: DocumentId,
     pub node: NodeId,
     pub revision: Revision,
-    pub info_string: String,
     pub language: LanguageId,
     pub text: String,
     pub content_digest: ContentDigest,
     pub line_count: usize,
     pub map: SnippetSourceMap,
-    pub capabilities: ReadOnlyCapabilities,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +131,6 @@ pub struct MathSource {
 pub struct DiagramSource {
     pub raw_span: SourceSpan,
     pub content_span: SourceSpan,
-    pub engine_hint: String,
     pub source: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -202,7 +188,6 @@ pub enum InlineKind {
     FootnoteRef(String),
     Superscript(Vec<Inline>),
     Subscript(Vec<Inline>),
-    Unsupported(SourceSpan),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,7 +281,6 @@ pub fn append_inlines_plain(inlines: &[Inline], out: &mut String) {
                 out.push_str(label);
                 out.push(']');
             }
-            InlineKind::Unsupported(_) => {}
         }
     }
 }

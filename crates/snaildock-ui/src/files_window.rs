@@ -9,11 +9,6 @@ use gpui::{
 };
 use snaildock_domain::WindowGeometry;
 use snaildock_platform::{self as plat, move_key_window_to_next_display};
-pub use snaildock_runtime::{
-    canonical_draft_key, has_any_draft_lock_under, is_draft_locked_by_other,
-    list_draft_locks_under, release_all_draft_locks_for_window, release_draft_lock,
-    try_acquire_draft_lock, DraftLockTable,
-};
 
 use crate::{
     actions::{

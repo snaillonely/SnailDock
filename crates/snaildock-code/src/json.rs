@@ -950,7 +950,7 @@ impl IndentStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrettyTokenPair {
+pub(crate) struct PrettyTokenPair {
     pub raw: SourceSpan,
     pub pretty: SourceSpan,
 }
@@ -984,7 +984,8 @@ impl PrettySourceMapping {
             .map(|p| p.pretty)
     }
 
-    pub fn pairs(&self) -> &[PrettyTokenPair] {
+    #[cfg(test)]
+    pub(crate) fn pairs(&self) -> &[PrettyTokenPair] {
         &self.pairs
     }
 }
@@ -1034,7 +1035,6 @@ pub fn format_json_strict(
 
     let mut out =
         String::with_capacity((source.len() * 3 / 2).min(budget.json_preview_max_output_bytes));
-    let mut pairs = Vec::with_capacity(doc.tokens.len());
     let mut depth = 0usize;
     let tokens = &doc.tokens;
 
@@ -1047,12 +1047,7 @@ pub fn format_json_strict(
 
         match tok.kind {
             JsonTokenKind::LBrace | JsonTokenKind::LBracket => {
-                let p_start = out.len();
                 out.push_str(raw_slice);
-                pairs.push(PrettyTokenPair {
-                    raw: tok.span,
-                    pretty: SourceSpan::new(p_start, out.len()),
-                });
                 let empty_container = matches!(
                     (tok.kind, next_kind),
                     (JsonTokenKind::LBrace, Some(JsonTokenKind::RBrace))
@@ -1079,29 +1074,14 @@ pub fn format_json_strict(
                     out.push_str(eol);
                     indent.push_indent(&mut out, depth);
                 }
-                let p_start = out.len();
                 out.push_str(raw_slice);
-                pairs.push(PrettyTokenPair {
-                    raw: tok.span,
-                    pretty: SourceSpan::new(p_start, out.len()),
-                });
             }
             JsonTokenKind::Colon => {
-                let p_start = out.len();
                 out.push_str(raw_slice);
-                pairs.push(PrettyTokenPair {
-                    raw: tok.span,
-                    pretty: SourceSpan::new(p_start, out.len()),
-                });
                 out.push(' ');
             }
             JsonTokenKind::Comma => {
-                let p_start = out.len();
                 out.push_str(raw_slice);
-                pairs.push(PrettyTokenPair {
-                    raw: tok.span,
-                    pretty: SourceSpan::new(p_start, out.len()),
-                });
                 out.push_str(eol);
                 indent.push_indent(&mut out, depth);
             }
@@ -1110,12 +1090,7 @@ pub fn format_json_strict(
             | JsonTokenKind::True
             | JsonTokenKind::False
             | JsonTokenKind::Null => {
-                let p_start = out.len();
                 out.push_str(raw_slice);
-                pairs.push(PrettyTokenPair {
-                    raw: tok.span,
-                    pretty: SourceSpan::new(p_start, out.len()),
-                });
             }
         }
 
@@ -1158,6 +1133,15 @@ pub fn format_json_strict(
         } else {
             (true, None)
         };
+
+    let pairs: Vec<PrettyTokenPair> = tokens
+        .iter()
+        .zip(pretty_tokens.iter())
+        .map(|(orig, fmt)| PrettyTokenPair {
+            raw: orig.span,
+            pretty: fmt.span,
+        })
+        .collect();
 
     let proposal = FormatProposal {
         base_revision,

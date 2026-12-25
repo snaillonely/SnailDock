@@ -16,7 +16,6 @@ use snaildock_domain::{
 };
 
 use crate::diff_render::{render_structured_diff as r_diff, DiffCacheSlot};
-use crate::files_window::list_draft_locks_under as draft_locks;
 use crate::text_input::{render_single_line_input as r_inp, InputSurfaceId, TextInputBuffer};
 use crate::theme::ThemePalette;
 use crate::ui_kit::{btn_tint as btint, modal_box as mbox, on_click, on_click_cx, pick, Ui, UiExt};
@@ -431,15 +430,7 @@ fn render_pr_pane(view: &Ws, run: &Run, pr: &LocalPr, u: Ui<'_>, cx: Cx<'_, '_>)
         let raw = pr_draft(v, &pa);
         let cmt = pick(raw.is_empty(), "LGTM，批准本地合入".into(), raw);
         let f = |x: &str| {
-            let p = Path::new(x);
-            let mut out = draft_locks(p);
-            for dp in crate::document_host::DocumentSessionStore::global().list_dirty_paths_under(p)
-            {
-                if !out.contains(&dp) {
-                    out.push(dp);
-                }
-            }
-            out
+            crate::document_host::DocumentSessionStore::global().list_dirty_paths_under(Path::new(x))
         };
         let dr = wt_path.as_deref().map(f).unwrap_or_default();
         let st = v.orchestration_merge_strategy;

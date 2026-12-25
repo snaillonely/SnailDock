@@ -4323,9 +4323,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.2",
- "block2",
  "dispatch2",
- "libc",
  "objc2",
 ]
 
@@ -6273,11 +6271,9 @@ name = "snaildock-cored"
 version = "0.1.2"
 dependencies = [
  "anyhow",
- "chrono",
  "libc",
  "lz4_flex",
  "parking_lot",
- "postcard",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6297,7 +6293,6 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -6368,7 +6363,6 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "snaildock-domain",
  "snaildock-sys",
  "snaildock-terminal",
 ]
@@ -6428,10 +6422,8 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-app-kit",
- "objc2-core-foundation",
  "objc2-foundation",
  "parking_lot",
- "serde",
  "serde_json",
  "snaildock-domain",
  "snaildock-platform",
@@ -6524,8 +6516,6 @@ dependencies = [
  "anyhow",
  "gpui",
  "parking_lot",
- "serde",
- "serde_json",
  "snaildock-domain",
  "snaildock-platform",
  "snaildock-runtime",

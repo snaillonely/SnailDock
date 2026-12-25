@@ -151,17 +151,6 @@ pub struct TextProjection {
 }
 
 impl TextProjection {
-    pub fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<(SourceSpan, usize)> {
-        let opts = snaildock_document::SearchOptions {
-            case_sensitive,
-            whole_word: false,
-            regex: false,
-            max_matches: 10_000,
-        };
-        self.find_matches_with_options(query, &opts)
-            .unwrap_or_default()
-    }
-
     pub fn find_matches_with_options(
         &self,
         query: &str,
@@ -216,11 +205,6 @@ impl TextProjection {
             SourceSpan::new(src_start, src_end.max(src_start)),
             seg.block_index,
         ))
-    }
-
-    /// Extract visible plain text overlapping a source selection range across blocks.
-    pub fn visible_text_for_source_span(&self, range: SourceSpan) -> String {
-        self.visible_text_for_source_span_filtered(range, &std::collections::HashSet::new())
     }
 
     /// Extract visible plain text overlapping `range`, skipping hidden folded code nodes and
@@ -470,7 +454,6 @@ fn project_inlines(
                     });
                 push_projected_segment(proj, &format!("[^{label}]"), inl.span, top_idx);
             }
-            InlineKind::Unsupported(_) => {}
         }
     }
 }

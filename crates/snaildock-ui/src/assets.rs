@@ -26,9 +26,6 @@ pub fn register_embedded_fonts(cx: &App) {
         Cow::Borrowed(include_bytes!(
             "../../../assets/fonts/JetBrainsMono-BoldItalic.ttf"
         )),
-        Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/SymbolsNerdFontMono-Regular.ttf"
-        )),
     ];
     let _ = cx.text_system().add_fonts(fonts);
 }
@@ -65,7 +62,6 @@ impl AssetSource for EmbeddedAssets {
             "icons/ui/code.svg" => Some(include_bytes!("../../../assets/icons/ui/code.svg")),
             "icons/ui/coins.svg" => Some(include_bytes!("../../../assets/icons/ui/coins.svg")),
             "icons/ui/command.svg" => Some(include_bytes!("../../../assets/icons/ui/command.svg")),
-            "icons/ui/copy.svg" => Some(include_bytes!("../../../assets/icons/ui/copy.svg")),
             "icons/ui/corner-down-left.svg" => Some(include_bytes!(
                 "../../../assets/icons/ui/corner-down-left.svg"
             )),
@@ -198,7 +194,6 @@ impl AssetSource for EmbeddedAssets {
             "icons/ui/code.svg",
             "icons/ui/coins.svg",
             "icons/ui/command.svg",
-            "icons/ui/copy.svg",
             "icons/ui/corner-down-left.svg",
             "icons/ui/doc-text.svg",
             "icons/ui/eye-off.svg",

@@ -31,7 +31,6 @@ use crate::{
         fit_image_size, render_workbench_bars, render_workbench_body, render_workbench_status_bar,
         DocumentSessionStore, WORKBENCH_MD_BODY_FONT_SIZE,
     },
-    files_window::has_any_draft_lock_under,
     icons::file_icon_and_color,
     lightbox::ImageLightboxState,
     text_input::InputSurfaceId as IS,
@@ -198,11 +197,6 @@ impl<'a> C<'a> {
         let bsz = pick(isz <= 12.5, 22.0, 26.0);
         icon_btn(id, ic, isz * self.3, bsz * self.3, col, self.hbg())
     }
-    fn close(self, id: &'static str, isz: f32, cx: Cx<'_, '_>) -> SD {
-        let ck = cx.listener(|v, _, w, cx| v.request_close_deck_drawer(w, cx));
-        let b = self.ib(id, ic!("xmark"), isz, self.1.text_muted);
-        b.on_click(ck)
-    }
     fn sbtn(self, id: &'static str, g: [f32; 4], col: (u32, Hsla, Hsla)) -> SD {
         let d = idv(id).pad(g[0] * self.3, g[1] * self.3);
         let d = d.surface_a(col.1, col.2, g[2] * self.3);
@@ -329,7 +323,6 @@ fn trash_deck_item(v: &mut Ws, target: &Path) {
     let cur = v.deck_draft_path.as_ref().or(f);
     let hit = |p: &PathBuf| p == target || p.starts_with(target);
     if (v.deck_dirty && cur.is_some_and(hit))
-        || has_any_draft_lock_under(target)
         || DocumentSessionStore::global().has_dirty_under(target)
     {
         let m = "无法移至废纸篓：该路径下存在未保存的编辑草稿，请先保存或放弃";
@@ -837,8 +830,7 @@ fn empty_stage(c: C<'_>, cx: Cx<'_, '_>) -> Div {
     let nid = "deck-empty-toggle-nav";
     let bn = c1.ib(nid, ic!("sidebar-left"), 13.5, p.text_secondary);
     let bn = bn.clk(cx, |v| v.deck_nav_collapsed = !v.deck_nav_collapsed);
-    let bc = c1.close("deck-empty-close-btn", 13.5, cx);
-    let hdr = div().hbar((12.0, 8.0), tb(), c.bd(0.6)).c2(bn, bc);
+    let hdr = div().hbar((12.0, 8.0), tb(), c.bd(0.6)).child(bn);
     let ic = icon_svg(ic!("review-deck"), 28.0, p.text_muted);
     let body = div().flex_1().col(10.0).items_center().justify_center();
     let msg = c.0.m(tk!(d c, "empty.selectFile"), 13.0);
@@ -1051,9 +1043,6 @@ fn deck_header(v: &Ws, fp: &Path, dl: &Dl, c: C<'_>, cx: Cx<'_, '_>) -> Div {
         let ck = cx.listener(|v, _, _, _| reload_wv(v.window_uid));
         let b = u.btn("deck-webview-reload", "↻", sec, cbg);
         rt.push(b.on_click(ck).ae());
-    }
-    if v.is_embedded() && !dl.1 {
-        rt.push(c.close("deck-close-btn", 13.0, cx).ae());
     }
     let hdr = btw(lbox, u.row(6.5).flex_shrink_0().children(rt));
     let hdr = hdr.h(u.px(44.0)).px(u.px(14.0)).bg(rgb(c.1.topbar_bg));
@@ -1286,13 +1275,11 @@ fn toc_pane(v: &Ws, toc_w: f32, c: C<'_>, cx: Cx<'_, '_>) -> SD {
         d.clk(cx, ck).child(e.title)
     });
     let bd = c.bd(0.55);
-    let cls = div().w_full().frow().justify_end();
-    let cls = cls.child(c.close("deck-close-btn", 11.5, cx));
     let gd = u.col(4.0).w_full().pl(u.px(8.0));
     let gd = gd.border_l_1().border_color(bd).children(items);
     let sc = u.col(6.0).id("deck-md-toc-scroll").fh().px(u.px(14.0));
     let sc = sc.pt(u.px(10.0)).pb(u.px(12.0)).overflow_y_scroll();
-    let sc = sc.children([cls, hdr, gd]);
+    let sc = sc.children([hdr, gd]);
     let ft = u.col(3.0).w_full().pad(16.0 * s, 12.0 * s);
     let ft = ft.border_t_1().border_color(c.bd(0.4));
     let ft = ft.txt(10.5 * s, m).c2(wl, rl);

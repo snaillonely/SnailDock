@@ -16,8 +16,9 @@ use snaildock_terminal::PtyTerminal;
 
 use crate::pty_signals::{inspect_pty_screen_signals_cached, PtyScreenSignals};
 use crate::session::{
-    default_model_for_agent, live_osc_dir, pending_baseline_registry, save_persisted_quota_cache,
-    short_dir_name, start_baseline, BgProbeOutput, BoolGuard, ManagedSession, QuotaCacheMap,
+    default_model_for_agent, last_session_user_submit_epoch, live_osc_dir,
+    pending_baseline_registry, save_persisted_quota_cache, short_dir_name, start_baseline,
+    update_session_input_guard_fast, BgProbeOutput, BoolGuard, ManagedSession, QuotaCacheMap,
 };
 use crate::{broadcast_hub_wake, runtime_hub, SnailDockCoordinator};
 
@@ -136,7 +137,7 @@ fn apply_shell_proc_tree(
             (s.dynamic_agent_override, s.native_session_id) = (None, None);
             (s.excluded_native_ids, s.shell_baseline_mtimes) = (Default::default(), None);
             (s.model, s.model_display_name) = ("zsh".into(), None);
-            (s.state, s.last_measured_tps) = (SessionState::Ready, 0.0);
+            (s.state, s.pty_driven_running, s.last_measured_tps) = (SessionState::Ready, false, 0.0);
             (ch, pers) = (true, true);
         }
         (None, None) => {}
@@ -271,18 +272,24 @@ fn apply_session_telem(
         }
     }
     let prev = s.state.clone();
-    s.updated_at = s.updated_at.max(t.updated_at_epoch);
+    let sub_ep = last_session_user_submit_epoch(&s.id);
+    let pre_spawn_stale = s.process_started_at > 0
+        && t.updated_at_epoch < s.process_started_at
+        && sub_ep < s.process_started_at;
+    if !pre_spawn_stale {
+        s.updated_at = s.updated_at.max(t.updated_at_epoch);
+    }
     let sig = if !pty.is_exited() {
         inspect_pty_screen_signals_cached(&s.id, eff, pty)
     } else {
         PtyScreenSignals::default()
     };
-    let (age, has_tool) = (
-        now.saturating_sub(t.updated_at_epoch),
-        t.last_tool_name.is_some(),
-    );
+    let eff_tool = (!pre_spawn_stale)
+        .then_some(t.last_tool_name.as_deref())
+        .flatten();
+    let (age, has_tool) = (now.saturating_sub(t.updated_at_epoch), eff_tool.is_some());
     let ac = |p, tn: usize, pn: usize| {
-        if p && (pn > 0 || age <= 1800) {
+        if !pre_spawn_stale && p && (pn > 0 || age <= 1800) {
             tn.max(pn).max(1)
         } else if pn > 0 && !has_tool {
             pn
@@ -305,38 +312,44 @@ fn apply_session_telem(
     let was_act = prev.is_running() || matches!(prev, SessionState::WaitingApproval(_));
     let idle = is_idle_or_wait(&s.state);
     let appr = sig.waiting_approval.clone().or_else(|| {
-        (!t.last_event_is_done)
+        (!pre_spawn_stale && !t.last_event_is_done)
             .then_some(t.waiting_approval_tool)
             .flatten()
     });
     let sub_n = t.subagent_running_count;
     if let Some(tool) = appr {
+        s.pty_driven_running = false;
         s.state = SessionState::WaitingApproval(tool);
     } else if a_sub > 0 && !has_tool {
+        s.pty_driven_running = pre_spawn_stale || !t.async_subagents_pending;
         s.state = SessionState::SubagentRunning(a_sub);
     } else if a_bg > 0 && !has_tool {
+        s.pty_driven_running = pre_spawn_stale || !t.async_tasks_pending;
         s.state = SessionState::BackgroundRunning(a_bg);
     } else if t.last_event_is_done && was_act && fresh_done && !sig.actively_working {
+        s.pty_driven_running = false;
         s.state = SessionState::Done;
     } else if sig.actively_working && idle {
-        let by_tool = t.last_tool_name.as_deref().map(|n| tool_state(n, sub_n));
+        let by_tool = eff_tool.map(|n| tool_state(n, sub_n));
+        s.pty_driven_running = by_tool.is_none() && (pre_spawn_stale || t.last_event_is_done);
         s.state = by_tool
             .or_else(|| pty_sig_state(&sig))
             .unwrap_or(SessionState::Thinking);
-    } else if !t.last_event_is_done
+    } else if !pre_spawn_stale
+        && !t.last_event_is_done
         && t.prompt_count > 0
         && (now - t.updated_at_epoch) <= 120
         && idle
     {
-        s.state = t
-            .last_tool_name
-            .as_deref()
-            .map_or(SessionState::Thinking, |n| tool_state(n, sub_n));
-    } else if let Some(tool) = t.last_tool_name {
+        s.pty_driven_running = false;
+        s.state = eff_tool.map_or(SessionState::Thinking, |n| tool_state(n, sub_n));
+    } else if let Some(tool) = eff_tool {
         if was_act {
-            s.state = tool_state(&tool, sub_n);
+            s.pty_driven_running = false;
+            s.state = tool_state(tool, sub_n);
         }
-    } else if !t.last_event_is_done
+    } else if !pre_spawn_stale
+        && !t.last_event_is_done
         && matches!(
             prev,
             SessionState::ToolUse(_)
@@ -345,6 +358,7 @@ fn apply_session_telem(
                 | SessionState::WaitingApproval(_)
         )
     {
+        s.pty_driven_running = false;
         s.state = SessionState::Thinking;
     }
     if s.state != prev {
@@ -382,6 +396,7 @@ impl SnailDockCoordinator {
             {
                 s.pending_initial_submit = None;
                 pty.write_input(b"\r");
+                update_session_input_guard_fast(&s.id, "", false, Some(Local::now().timestamp()));
                 ch = true;
             }
             let due = s.pending_initial_paste.as_ref().is_some_and(|(_, t)| {
@@ -395,6 +410,13 @@ impl SnailDockCoordinator {
                     if !cr {
                         s.pending_initial_submit =
                             Some(Instant::now() + Duration::from_millis(180));
+                    } else {
+                        update_session_input_guard_fast(
+                            &s.id,
+                            "",
+                            false,
+                            Some(Local::now().timestamp()),
+                        );
                     }
                     ch = true;
                 }
@@ -486,7 +508,30 @@ impl SnailDockCoordinator {
             if !q_targets.iter().any(|(k, a, _)| *k == eff && *a == acct) {
                 q_targets.push((eff, acct.clone(), s.model.clone()));
             }
-            if let Some(t) = bg.telemetry_by_session.get(&s.id).cloned() {
+            if bg.invalidated_session_ids.contains(&s.id) {
+                if let Some(prev_nid) = s.native_session_id.take() {
+                    Arc::make_mut(&mut s.excluded_native_ids).insert(prev_nid);
+                    if s.prompts.is_empty() {
+                        s.reset_conversation_counters();
+                    }
+                    pers = true;
+                }
+                let sig = inspect_pty_screen_signals_cached(&s.id, eff, &pty);
+                let prev = s.state.clone();
+                if let Some(next) = pty_sig_state(&sig) {
+                    s.pty_driven_running = next.is_running();
+                    s.state = next;
+                } else if s.state.is_running()
+                    || (matches!(s.state, SessionState::Done) && s.prompts.is_empty())
+                {
+                    s.pty_driven_running = false;
+                    s.state = SessionState::Ready;
+                }
+                if s.state != prev {
+                    trans.push((s.id.clone(), s.display_title(), eff, s.state.clone()));
+                }
+                (ch, hub) = (true, true);
+            } else if let Some(t) = bg.telemetry_by_session.get(&s.id).cloned() {
                 let (c, h, p) = apply_session_telem(
                     s,
                     &pty,
@@ -660,10 +705,20 @@ impl SnailDockCoordinator {
             {
                 s.cost_microusd = s.cost_microusd.max((usd * 1_000_000.0) as u64);
             }
+            s.pty_driven_running = false;
             s.state = match env.event_name.as_str() {
-                "UserPromptSubmit" | "TurnStarted" | "BeforeAgent" | "PostToolUse"
-                | "SubagentStop" => SessionState::Thinking,
-                "PreToolUse" => tool_state(jstr(&env.payload, &["tool_name"]).unwrap_or("tool"), 1),
+                "UserPromptSubmit" | "TurnStarted" | "BeforeAgent" | "PreInvocation"
+                | "PostToolUse" | "SubagentStop" => SessionState::Thinking,
+                "PreToolUse" => tool_state(
+                    jstr(&env.payload, &["tool_name", "toolName"])
+                        .or_else(|| {
+                            env.payload
+                                .get("toolCall")
+                                .and_then(|tc| jstr(tc, &["name", "toolName"]))
+                        })
+                        .unwrap_or("tool"),
+                    1,
+                ),
                 "PermissionRequest"
                 | "approval-requested"
                 | "exec-approval-request"
@@ -699,7 +754,9 @@ impl SnailDockCoordinator {
                     let sig = p
                         .map(|p| inspect_pty_screen_signals_cached(&s.id, eff, p))
                         .unwrap_or_default();
-                    pty_sig_state(&sig).unwrap_or(SessionState::Done)
+                    let next = pty_sig_state(&sig);
+                    s.pty_driven_running = next.as_ref().is_some_and(SessionState::is_running);
+                    next.unwrap_or(SessionState::Done)
                 }
                 "StopFailure" | "PostToolUseFailure" => SessionState::Error("failed".into()),
                 _ => s.state.clone(),
@@ -749,16 +806,30 @@ impl SnailDockCoordinator {
                     s.state.clone(),
                 );
                 if let Some(tool) = sig.waiting_approval {
+                    s.pty_driven_running = false;
                     if !matches!(s.state, SessionState::WaitingApproval(_)) {
                         s.state = SessionState::WaitingApproval(tool);
                     }
                 } else if is_idle_or_wait(&s.state) {
                     if let Some(next) = pty_sig_state(&sig) {
+                        s.pty_driven_running = next.is_running();
                         s.state = next;
                     } else if matches!(s.state, SessionState::WaitingApproval(_))
                         && s.native_session_id.is_none()
                     {
+                        s.pty_driven_running = false;
                         s.state = SessionState::Ready;
+                    }
+                } else if s.pty_driven_running {
+                    if let Some(next) = pty_sig_state(&sig) {
+                        s.state = next;
+                    } else {
+                        s.pty_driven_running = false;
+                        s.state = if s.prompts.is_empty() && s.native_session_id.is_none() {
+                            SessionState::Ready
+                        } else {
+                            SessionState::Done
+                        };
                     }
                 } else if let SessionState::BackgroundRunning(pn) = s.state {
                     if sig.background_task_count > 0 && sig.background_task_count != pn {

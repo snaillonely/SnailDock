@@ -1,24 +1,17 @@
 //! Headless code engine for SnailDock: language registry, Tree-sitter + syntect highlighting,
 //! AST folding & outline, strict RFC 8259 JSON parser & lossless formatter, and LSP 3.17 client.
 
-pub mod cache;
 pub mod json;
 pub mod language;
 pub mod model;
 pub mod semantic;
 pub mod syntax;
 
-/// Structured-data module namespace (Doc 06 §2.2: keeps clear boundary for future YAML/CSV/XML).
-pub mod structured_data {
-    pub use crate::json;
-}
-
-pub use cache::{AnalysisCache, AnalysisCacheKey};
 pub use json::{
     decode_json_string, escape_json_pointer_token, format_json_strict, parse_strict_json,
     tokenize_strict_json, FormatProposal, IndentStyle, JsonDocument, JsonFormatError, JsonKind,
     JsonMember, JsonNode, JsonNodeId, JsonParseError, JsonPointerInfo, JsonScalarKind, JsonToken,
-    JsonTokenKind, PrettySourceMapping, PrettyTokenPair,
+    JsonTokenKind, PrettySourceMapping,
 };
 pub use language::{LanguageCapabilities, LanguageId, LanguagePack, LanguageRegistry};
 pub use model::{
@@ -28,14 +21,16 @@ pub use model::{
 };
 pub use semantic::{
     find_syntax_candidates, identifier_at_byte, lsp_uri_to_path, path_to_lsp_uri, read_lsp_message,
-    resolve_target_span, write_lsp_message, LspClient, LspError, NavigationConfidence,
-    NavigationTarget, SemanticStatus, ServerKey, MAX_LSP_FRAME_BYTES, MAX_LSP_HEADER_LINE_BYTES,
-    MAX_LSP_SYNC_BYTES,
+    write_lsp_message, LspClient, LspError, NavigationConfidence, NavigationTarget, SemanticStatus,
+    ServerKey, MAX_LSP_FRAME_BYTES, MAX_LSP_HEADER_LINE_BYTES, MAX_LSP_SYNC_BYTES,
 };
+#[cfg(test)]
+pub use semantic::resolve_target_span;
 pub use syntax::{
-    build_input_edit, shared_code_engine, AnalysisRequest, CodeEngine, IncrementalParseState,
-    GRAMMAR_EPOCH,
+    shared_code_engine, CodeEngine, IncrementalParseState, GRAMMAR_EPOCH,
 };
+#[cfg(test)]
+pub use syntax::build_input_edit;
 
 #[cfg(test)]
 mod tests {
@@ -43,8 +38,8 @@ mod tests {
     use std::sync::Arc;
 
     use snaildock_document::{
-        CacheBudgetTracker, CancellationToken, DocumentId, DocumentScope, EditTransaction,
-        NewlineStyle, ResourceBudget, Revision, SourceSnapshot, SourceSpan, TrustScope,
+        CancellationToken, DocumentId, DocumentScope, EditTransaction, NewlineStyle,
+        ResourceBudget, Revision, SourceSnapshot, SourceSpan, TrustScope,
     };
 
     use super::*;
@@ -561,28 +556,6 @@ function greet(name) {
         assert!(client
             .refused_server_requests()
             .contains("workspace/applyEdit"));
-
-        // Verify cache respects unified budget tracker
-        let tracker = Arc::new(CacheBudgetTracker::new(ResourceBudget::default()));
-        let cache = AnalysisCache::new(Arc::clone(&tracker), 16);
-        let engine = CodeEngine::new();
-        let a = Arc::new(engine.analyze(
-            &src_snap,
-            LanguageId::Rust,
-            ResourceBudget::default(),
-            &CancellationToken::new(),
-        ));
-        let key = AnalysisCacheKey {
-            doc_id: src_snap.id,
-            revision: src_snap.revision,
-            language: LanguageId::Rust,
-            grammar_epoch: GRAMMAR_EPOCH,
-        };
-        cache.insert(key.clone(), Arc::clone(&a));
-        assert!(cache.get(&key).is_some());
-        assert!(tracker.total_bytes() > 0);
-        cache.invalidate_document(src_snap.id);
-        assert_eq!(tracker.total_bytes(), 0);
     }
 
     #[test]

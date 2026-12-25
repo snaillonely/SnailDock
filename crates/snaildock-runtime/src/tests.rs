@@ -5,7 +5,7 @@ use snaildock_domain::{
     DispatchStepInput, HandoffScope, Language, LocalPr, LocalPrState as PrState, OrchestrationRun,
     OrchestrationRunState as RunState, OrchestrationStep, OrchestrationStepState as StepState,
     OrchestrationWorkspaceMode as WsMode, SessionLifecyclePhase as Phase, SessionState as Ss,
-    SessionWorktreeRecord, WorktreeMergeMode as MergeMode, CTL_PROTOCOL_VERSION,
+    SessionWorktreeRecord, WorktreeMergeMode as MergeMode,
 };
 use snaildock_platform::PtyProcessTreeSample;
 use snaildock_storage::{
@@ -125,7 +125,12 @@ struct TempTestEnv {
 impl TempTestEnv {
     fn new(tag: &str, with_git: bool) -> Self {
         let id = &Uuid::new_v4().simple().to_string()[..8];
-        let base = std::env::temp_dir().join(format!("snaildock-rt-{tag}-{id}"));
+        let tmp_root = if cfg!(unix) && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let base = tmp_root.join(format!("sd-rt-{tag}-{id}"));
         let (repo, data_dir) = (base.join("repo"), base.join("data"));
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&data_dir).unwrap();
@@ -296,6 +301,7 @@ fn mk_sess(id: &str, proj: &str, kind: Ak, state: Ss) -> ManagedSession {
         title: id.into(), custom_title: None, agent_kind: kind, dynamic_agent_override: None,
         downgrade_shield_ticks: 0, account_id: None, model: default_model_for_agent(kind),
         model_display_name: None, effort_badge: "HIGH".into(), state,
+        pty_driven_running: false, explicit_resume: false, process_started_at: 0,
         runtime_phase: Phase::Running, process_generation: 1, pty: None, prompts: d(),
         listening_ports: d(), input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
         cache_write_tokens: 0, last_turn_context_tokens: 0, last_turn_cache_read: 0,
@@ -392,7 +398,7 @@ fn reg_bl(sid: &str, kind: Ak, pri: &str, sec: Option<String>, excl: &str) {
 }
 fn mk_ast(kind: Ak, bin: Option<&str>, cfg: PathBuf, hooked: bool) -> AgentConnectionStatus {
     mk!(AgentConnectionStatus => kind, installed: true, binary_path: bin.map(PathBuf::from),
-        version: Some("1.0".into()), config_path: cfg, hook_connected: hooked, backup_paths: d())
+        config_path: cfg, hook_connected: hooked, backup_paths: d())
 }
 fn mk_acct(id: &str, kind: Ak, label: &str, dir: PathBuf) -> AgentAccount {
     mk!(AgentAccount => id: id.into(), agent_kind: kind, label: label.into(),
@@ -635,10 +641,7 @@ impl SnailDockCoordinator {
                 depth: 0, run_id: None, step_id: None)
         });
         let (tx, rx) = channel();
-        let request = mk!(CtlRequest => protocol_version: CTL_PROTOCOL_VERSION,
-            caller_token: Some(tok.into()), caller_session_id: Some(id.session_id.clone()),
-            caller_depth: id.depth, caller_run_id: id.run_id.clone(),
-            caller_step_id: id.step_id.clone(), command);
+        let request = mk!(CtlRequest => caller_token: Some(tok.into()), command);
         self.incoming_ctl.lock().push(mk!(IncomingCtlEnvelope =>
             request, trusted_identity: id, reply_tx: tx));
         rx
@@ -1168,7 +1171,7 @@ fn coordinator_tick_all_phases_and_shell_integration() {
     let bg = mk!(BgProbeOutput =>
         git_by_project: HashMap::from([(canon.clone(), (Some("main".into()), 2, 15, 3))]),
         proc_trees: HashMap::from([(sh_pid, pt1)]),
-        telemetry_by_session: HashMap::from([("s-ai".into(), t1)]));
+        telemetry_by_session: HashMap::from([("s-ai".into(), t1)]); ..);
     *c.bg_output.lock() = Some(bg);
     chk!(
         c.tick(false); c.projects[0].git_dirty_count == 2;
@@ -1438,9 +1441,17 @@ fn orchestration_local_pr_review_guards_drift_and_fail_closed() {
         assert!(c.trev(&pr_id, "approve", hd, rv).is_err());
     }
     let draft_p = wt_dir.join("notes.md");
-    try_acquire_draft_lock(55, &draft_p).unwrap();
-    assert!(c.trev(&pr_id, "approve", Some(&h1), Some(1)).is_err());
-    release_draft_lock(55, &draft_p);
+    assert!(c
+        .review_local_pr_with_drafts(
+            &pr_id,
+            "approve",
+            "ok",
+            None,
+            Some(&h1),
+            Some(1),
+            vec![draft_p.to_string_lossy().into_owned()],
+        )
+        .is_err());
     c.in_flight_pr_approves.lock().insert(pr_id.clone());
     assert!(c.trev(&pr_id, "approve", Some(&h1), Some(1)).is_err());
     c.in_flight_pr_approves.lock().remove(&pr_id);
@@ -1678,9 +1689,7 @@ fn full_ipc_to_coordinator_orchestration_e2e_pipeline() {
     let tok = c.ctl_identities.issue_lead_token("lead-e2e");
     let send_ipc = |t: &str, command: Cmd| -> std::thread::JoinHandle<CtlResponse> {
         let sp = sock.clone();
-        let req = mk!(CtlRequest => protocol_version: CTL_PROTOCOL_VERSION,
-            caller_token: Some(t.into()), caller_session_id: Some("lead-e2e".into()),
-            caller_depth: 0, caller_run_id: None, caller_step_id: None, command);
+        let req = mk!(CtlRequest => caller_token: Some(t.into()), command);
         std::thread::spawn(move || {
             let mut s = UnixStream::connect(&sp).unwrap();
             writeln!(s, "{}", serde_json::to_string(&req).unwrap()).unwrap();
@@ -2773,4 +2782,243 @@ fn close_active_session_prefers_adjacent_session_in_same_project_and_falls_back_
     w2.release_window_slot();
     c.release_window_slot();
     runtime_hub().lock().resources = None;
+}
+
+#[test]
+fn idle_unsubmitted_and_resumed_agy_sessions_do_not_falsely_show_running() {
+    let _g = TEST_RUNTIME_HUB_LOCK.lock();
+    clear_all_session_input_guards_fast();
+    let e = TempTestEnv::new("idle-not-running", false);
+    let fh = e.base.join("home");
+    fs::create_dir_all(&fh).unwrap();
+    let _env = EnvGuard::set(&[
+        ("HOME", os(&fh)),
+        ("SNAILDOCK_DISABLE_MUXD", os("1")),
+    ]);
+    let mut c = e.coord();
+    let r = e.r();
+    let now = Local::now().timestamp();
+    let iso_now = chrono::DateTime::from_timestamp(now, 0)
+        .unwrap()
+        .to_rfc3339();
+    let iso_prev = chrono::DateTime::from_timestamp(now - 15, 0)
+        .unwrap()
+        .to_rfc3339();
+    let agy_brain = fh.join(".gemini/antigravity-cli/brain");
+    let write_agy = |cid: &str, body: &str| {
+        let p = agy_brain
+            .join(cid)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        wr(&p, body);
+        p
+    };
+
+    // 1) Active parent session `Bug 修复` bound to `parent-conv` with an active subagent `sub-conv`,
+    //    plus an unrelated active conversation `ext-conv` created right after `s_idle` spawns.
+    let parent_cid = "aaaa1111-1111-1111-1111-111111111111";
+    let sub_cid = "bbbb2222-2222-2222-2222-222222222222";
+    let ext_cid = "cccc3333-3333-3333-3333-333333333333";
+    write_agy(
+        parent_cid,
+        &format!(
+            concat!(
+                "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{0}\",\"content\":\"<USER_REQUEST>\\nBug 修复\\n</USER_REQUEST>\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"tool_calls\":[{{\"name\":\"invoke_subagent\",\"args\":{{}}}}]}}\n",
+                "{{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{0}\",\"content\":\"Created the following subagent:\\n{{\\\"conversationId\\\": \\\"{1}\\\"}}\"}}\n"
+            ),
+            iso_prev, sub_cid
+        ),
+    );
+    let _p_parent = c.tpty("s-parent", &r, Ak::Agy, Ss::SubagentRunning(1));
+    c.tsm("s-parent").native_session_id = Some(parent_cid.into());
+    c.tsm("s-parent").explicit_resume = true;
+    c.tsm("s-parent").prompts.push((now - 15, "Bug 修复".into()));
+
+    // Spawn a brand-new idle Antigravity session (welcome prompt only, zero commands executed).
+    let idle_sid = c.spawn_session(&r, Ak::Agy, None).unwrap();
+    c.tsm(&idle_sid).pty = Some(spawn_seeded(
+        b"Antigravity CLI 1.5.31\r\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n",
+    ));
+    assert_eq!(c.ts(&idle_sid).state, Ss::Ready);
+
+    // Subagent and external transcripts write new in-flight tool steps AFTER `idle_sid` spawned.
+    write_agy(
+        sub_cid,
+        &format!(
+            concat!(
+                "{{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"created_at\":\"{0}\",\"content\":\"[Message] sender={1} content=Audit status\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{}}}}]}}\n"
+            ),
+            iso_now, parent_cid
+        ),
+    );
+    write_agy(
+        ext_cid,
+        &format!(
+            concat!(
+                "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{0}\",\"content\":\"External CLI task\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{}}}}]}}\n"
+            ),
+            iso_now
+        ),
+    );
+
+    c.select_session(&idle_sid);
+    // Shift+Enter (`\x1b\r`) and multiline bracketed paste do NOT submit a command.
+    c.send_input_to_active(b"draft\x1b\rline2");
+    c.send_input_to_active(b"\x1b[200~pasted\nblock\x1b[201~");
+    assert_eq!(last_session_user_submit_epoch(&idle_sid), 0);
+
+    c.push_bg_probe_input();
+    let sampled = git_files::sample_bg_telemetry(&c.bg_input.lock());
+    *c.bg_output.lock() = Some(sampled);
+    c.tick(true);
+
+    // Idle session MUST remain Ready and unbound!
+    assert_eq!(c.ts(&idle_sid).native_session_id, None);
+    assert_eq!(c.ts(&idle_sid).state, Ss::Ready);
+
+    // 2) Self-heal a previously poisoned promptless session bound to `sub_cid`.
+    c.tsm(&idle_sid).native_session_id = Some(sub_cid.into());
+    c.tsm(&idle_sid).explicit_resume = false;
+    c.tsm(&idle_sid).state = Ss::Thinking;
+    c.push_bg_probe_input();
+    let sampled_heal = git_files::sample_bg_telemetry(&c.bg_input.lock());
+    assert!(sampled_heal.invalidated_session_ids.contains(&idle_sid));
+    *c.bg_output.lock() = Some(sampled_heal);
+    c.tick(true);
+    assert_eq!(c.ts(&idle_sid).native_session_id, None);
+    assert_eq!(c.ts(&idle_sid).state, Ss::Ready);
+    assert!(!snaildock_adapters::is_valid_restored_native_id(
+        Ak::Agy, &r, None, sub_cid, now,
+    ));
+    assert!(snaildock_adapters::is_valid_restored_native_id(
+        Ak::Agy, &r, None, parent_cid, now,
+    ));
+
+    // 3) Freshly `--resume`d session whose old transcript ended mid-turn 15s BEFORE spawn must
+    //    stay Ready while idle, not jump to Thinking/ToolUse.
+    let stale_cid = "dddd4444-4444-4444-4444-444444444444";
+    let stale_p = write_agy(
+        stale_cid,
+        &format!(
+            concat!(
+                "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{0}\",\"content\":\"Old interrupted prompt\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"input_tokens\":500,\"output_tokens\":50,\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{}}}}]}}\n"
+            ),
+            iso_prev
+        ),
+    );
+    fs::File::options()
+        .write(true)
+        .open(&stale_p)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - secs(15))
+        .unwrap();
+    let resumed_sid = c
+        .resume_native_session(&r, stale_cid, Ak::Agy, Some("Resumed Task".into()))
+        .unwrap();
+    c.tsm(&resumed_sid).pty = Some(spawn_seeded(
+        b"Antigravity CLI 1.5.31\r\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n",
+    ));
+    c.push_bg_probe_input();
+    let sampled_res = git_files::sample_bg_telemetry(&c.bg_input.lock());
+    *c.bg_output.lock() = Some(sampled_res);
+    c.tick(true);
+    assert_eq!(c.ts(&resumed_sid).state, Ss::Ready);
+    assert_eq!(c.ts(&resumed_sid).input_tokens, 500);
+
+    // 4) L1 PTY working signals — including Antigravity 1.5.31 Braille step spinner + checklist
+    //    (`⣷ 1/6 steps · Reading file...`) without `"esc to interrupt"` — must promote even a
+    //    `Done` session to `Thinking`, and ignore quoted braille lines in completed markdown prose.
+    assert!(pty_w(Ak::Agy, &["Press esc to interrupt generation."]));
+    let agy_step_screen = [
+        "> 清理已经退役的子系统",
+        "○ Thought for 3m 17s (Embedded font registration)",
+        "● Ran 3 commands, checked 1 task",
+        "● Explored 6 files (text_system.rs, settings.rs, snaildock-cored)",
+        "⣷ 1/6 steps · Reading file...",
+        "  └ ✓ 移除重复守护进程副本并更新查找校验",
+        "    ● 梳理退役子系统、v1清单、依赖与",
+        "      静态资源文件",
+        "    ○ 清理退役子系统与旧版写盘链路",
+        "    ○ 清理v1更新清单并复用发布清单生",
+        "      成逻辑",
+        "    ○ 清理未使用的Cargo依赖与静态资",
+        "      源",
+        "    ○ 运行测试套件并验证打包产物与签名",
+        "────────────────────────────────────────",
+        "> ",
+        "────────────────────────────────────────",
+    ];
+    assert!(pty_w(Ak::Agy, &agy_step_screen));
+    let completed_screen_with_quoted_braille = [
+        "> 检查侧边栏状态",
+        "○ Thought for 24s, 1.5k tokens",
+        "● Edited 2 files (pty_signals.rs, tick.rs)",
+        "已完成修复：",
+        "⠋ Thinking... 示例旧输出",
+        "1. 空闲会话保持就绪；",
+        "2. 侧边栏不再误显 ⠿ 运行中 · Gemini Carbon (High)；",
+        "3. 执行中会话不再误显为完成。",
+        "────────────────────────────────────────",
+        "> ",
+        "────────────────────────────────────────",
+    ];
+    assert!(!pty_w(Ak::Agy, &completed_screen_with_quoted_braille));
+
+    c.tsm(&idle_sid).state = Ss::Done;
+    c.tsm(&idle_sid).pty = Some(spawn_seeded(
+        agy_step_screen.join("\r\n").as_bytes(),
+    ));
+    c.tick(true);
+    assert_eq!(c.ts(&idle_sid).state, Ss::Thinking);
+    c.tsm(&idle_sid).pty = Some(spawn_seeded(
+        b"> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n",
+    ));
+    c.tick(true);
+    assert_eq!(c.ts(&idle_sid).state, Ss::Ready);
+
+    // 5) Previously poisoned session bound to a FINISHED subagent (`Done`) where the user has
+    //    already submitted real prompts (`sub_ep > 0`) must unbind from the finished subagent,
+    //    atomically rebind to its real conversation, and enter Running instead of staying `Done`.
+    write_agy(
+        sub_cid,
+        &format!(
+            concat!(
+                "{{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"created_at\":\"{0}\",\"content\":\"[Message] sender={1} content=Audit status\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"content\":\"Subagent done\"}}\n"
+            ),
+            iso_now, parent_cid
+        ),
+    );
+    c.select_session(&idle_sid);
+    c.send_input_to_active(b"Fix status bug\r");
+    assert!(last_session_user_submit_epoch(&idle_sid) >= now);
+    c.tsm(&idle_sid).native_session_id = Some(sub_cid.into());
+    c.tsm(&idle_sid).explicit_resume = false;
+    c.tsm(&idle_sid).state = Ss::Done;
+    let own_cid = "eeee5555-5555-5555-5555-555555555555";
+    write_agy(
+        own_cid,
+        &format!(
+            concat!(
+                "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{0}\",\"content\":\"<USER_REQUEST>\\nFix status bug\\n</USER_REQUEST>\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"tool_calls\":[{{\"name\":\"read_file\",\"args\":{{}}}}]}}\n"
+            ),
+            iso_now
+        ),
+    );
+    Arc::make_mut(&mut c.tsm(&idle_sid).excluded_native_ids).insert(ext_cid.into());
+    c.push_bg_probe_input();
+    let sampled_own = git_files::sample_bg_telemetry(&c.bg_input.lock());
+    *c.bg_output.lock() = Some(sampled_own);
+    c.tick(true);
+    assert_eq!(c.ts(&idle_sid).native_session_id.as_deref(), Some(own_cid));
+    assert!(c.ts(&idle_sid).state.is_running());
+
+    c.close_session(&idle_sid);
+    c.close_session(&resumed_sid);
+    c.close_session("s-parent");
+    clear_all_session_input_guards_fast();
 }

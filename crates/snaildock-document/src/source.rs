@@ -7,7 +7,6 @@ use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::navigation::Affinity;
 use crate::session::{DocumentId, DocumentScope, Revision};
@@ -60,12 +59,6 @@ impl SourceSpan {
         self.start < other.end && other.start < self.end
     }
 
-    pub fn intersect(self, other: Self) -> Option<Self> {
-        let start = self.start.max(other.start);
-        let end = self.end.min(other.end);
-        (start <= end).then_some(Self { start, end })
-    }
-
     pub fn clamp(self, max_len: usize) -> Self {
         Self::new(self.start.min(max_len), self.end.min(max_len))
     }
@@ -78,20 +71,6 @@ impl SourceSpan {
 impl From<Range<usize>> for SourceSpan {
     fn from(r: Range<usize>) -> Self {
         Self::new(r.start, r.end)
-    }
-}
-
-/// 0-based UTF-8 byte position in logical document text.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-pub struct SourcePosition {
-    pub byte: usize,
-}
-
-impl SourcePosition {
-    pub const fn new(byte: usize) -> Self {
-        Self { byte }
     }
 }
 
@@ -697,14 +676,6 @@ impl LineIndex {
         LineCol::new(line, col)
     }
 
-    /// Convert 0-based `(line, byte_col)` to UTF-8 byte offset, clamped to line content end.
-    pub fn line_col_utf8_to_byte(&self, pos: LineCol, text: &ImmutableText) -> usize {
-        let line = pos.line.min(self.line_count().saturating_sub(1));
-        let span = self.line_content_span(line, text);
-        let raw = span.start.saturating_add(pos.col).min(span.end);
-        text.snap_byte_floor(raw)
-    }
-
     /// Convert UTF-8 byte offset to 0-based `(line, col)` in the requested position encoding.
     pub fn byte_to_line_col(
         &self,
@@ -754,40 +725,8 @@ impl LineIndex {
         span.end
     }
 
-    /// Snap an arbitrary byte offset to a valid Unicode grapheme cluster boundary so UI selection
-    /// never splits multi-codepoint emoji or combining marks.
-    pub fn snap_to_grapheme_boundary(
-        &self,
-        byte: usize,
-        text: &ImmutableText,
-        affinity: Affinity,
-    ) -> usize {
-        let clamped = byte.min(self.total_bytes);
-        let lc = self.byte_to_line_col_utf8(clamped);
-        let span = self.line_full_span(lc.line);
-        let rel = clamped.saturating_sub(span.start);
-        let line = text.slice_bytes(span);
-        if rel == 0 || rel >= line.len() {
-            return clamped;
-        }
-        let mut prev = 0usize;
-        for (idx, g) in line.grapheme_indices(true) {
-            let end = idx + g.len();
-            if rel == idx {
-                return span.start + idx;
-            }
-            if rel > idx && rel < end {
-                return match affinity {
-                    Affinity::Upstream => span.start + idx,
-                    Affinity::Downstream => span.start + end,
-                };
-            }
-            prev = end;
-        }
-        span.start + prev
-    }
-
     /// Convert a logical LF-normalized UTF-8 byte offset into raw disk byte offset (BOM + CRLF).
+    #[cfg(test)]
     pub fn logical_to_disk_byte(&self, logical_byte: usize, meta: &EncodingMetadata) -> usize {
         let clamped = logical_byte.min(self.total_bytes);
         let bom = meta.encoding.bom_byte_len();
@@ -799,6 +738,7 @@ impl LineIndex {
     }
 
     /// Convert a raw disk byte offset (for UTF-8 / UTF-8-BOM) into logical UTF-8 byte offset.
+    #[cfg(test)]
     pub fn disk_to_logical_byte(&self, disk_byte: usize, meta: &EncodingMetadata) -> usize {
         let after_bom = disk_byte.saturating_sub(meta.encoding.bom_byte_len());
         match meta.newline {
@@ -881,13 +821,6 @@ impl EditMap {
         (offset as isize + shift).max(0) as usize
     }
 
-    /// Project a span from pre-edit coordinates to post-edit coordinates.
-    pub fn map_span(&self, span: SourceSpan) -> SourceSpan {
-        let start = self.map_offset(span.start, Affinity::Upstream);
-        let end = self.map_offset(span.end, Affinity::Downstream);
-        SourceSpan::new(start, end.max(start))
-    }
-
     /// Returns whether the edit touches or overlaps the given pre-edit span.
     pub fn intersects(&self, span: SourceSpan) -> bool {
         self.deltas.iter().any(|d| {
@@ -963,7 +896,8 @@ impl SourceSnapshot {
         self.text.len_bytes()
     }
 
-    pub fn line_content(&self, line: usize) -> Cow<'_, str> {
+    #[cfg(test)]
+    pub(crate) fn line_content(&self, line: usize) -> Cow<'_, str> {
         let span = self.lines.line_content_span(line, &self.text);
         self.text.slice_bytes(span)
     }

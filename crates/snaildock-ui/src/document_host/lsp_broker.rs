@@ -123,7 +123,8 @@ impl LspBroker {
         None
     }
 
-    pub fn active_server_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn active_server_count(&self) -> usize {
         self.servers.lock().len()
     }
 

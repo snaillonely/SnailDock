@@ -1,7 +1,7 @@
 use gpui::{
     div, prelude::*, px, rgb, rgba, svg, AnyElement, App, ClickEvent, Context, Div, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Window,
+    Hsla, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Svg, Window,
 };
 
 use crate::theme::{hex_with_alpha, ThemePalette};
@@ -458,10 +458,6 @@ pub fn hstack(gap: f32) -> Div {
     div().row(gap)
 }
 
-pub fn hstack_between() -> Div {
-    div().row_between()
-}
-
 pub fn vstack(gap: f32) -> Div {
     div().col(gap)
 }
@@ -526,18 +522,6 @@ pub fn badge(text: impl Into<SharedString>, color: u32, bg_alpha: f32, size: f32
         .child(text.into())
 }
 
-pub fn kbd_chip(key: impl Into<SharedString>, scale: f32, pal: &ThemePalette) -> Div {
-    div()
-        .pad(5.0 * scale, 1.5 * scale)
-        .surface_a(
-            rgb(pal.card_bg).into(),
-            hex_with_alpha(pal.border_subtle, 0.7),
-            4.0 * scale,
-        )
-        .txt(10.0 * scale, pal.text_muted)
-        .child(key.into())
-}
-
 pub fn pill_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -568,34 +552,6 @@ pub fn pill_btn(
         .hover(move |s| s.bg(hbg))
         .cursor_pointer()
         .txt(11.0 * scale, fg)
-        .child(label.into())
-}
-
-pub fn accent_btn(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    scale: f32,
-    color: u32,
-    filled: bool,
-    pal: &ThemePalette,
-) -> Stateful<Div> {
-    let (bg, bd, fg): (Hsla, Hsla, u32) = if filled {
-        (rgb(color).into(), rgb(color).into(), pal.on_solid(color))
-    } else {
-        (
-            hex_with_alpha(color, 0.16),
-            hex_with_alpha(color, 0.48),
-            color,
-        )
-    };
-    div()
-        .id(id.into())
-        .pad(11.0 * scale, 5.5 * scale)
-        .surface_a(bg, bd, 7.0 * scale)
-        .hover(move |s| s.bg(hex_with_alpha(color, if filled { 0.88 } else { 0.26 })))
-        .cursor_pointer()
-        .centered()
-        .txt(11.5 * scale, fg)
         .child(label.into())
 }
 
@@ -746,27 +702,6 @@ pub fn popover_scrim(
         .on_mouse_down(MouseButton::Left, on_close)
 }
 
-pub fn modal_card(
-    id: &'static str,
-    w: f32,
-    max_h: f32,
-    scale: f32,
-    pal: &ThemePalette,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(px(w * scale))
-        .max_h(px(max_h))
-        .surface_a(
-            rgb(pal.modal_bg).into(),
-            hex_with_alpha(pal.border_subtle, 0.92),
-            13.0 * scale,
-        )
-        .col(0.0)
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-}
-
 pub fn modal_box(
     id: &'static str,
     w: f32,
@@ -821,22 +756,6 @@ pub fn close_x(
         .child("✕")
 }
 
-pub fn modal_header(
-    title: impl Into<SharedString>,
-    close_id: &'static str,
-    scale: f32,
-    pal: &ThemePalette,
-    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Div {
-    div()
-        .row_between()
-        .pad(16.0 * scale, 12.0 * scale)
-        .border_b_1()
-        .border_color(hex_with_alpha(pal.border_subtle, 0.7))
-        .child(lbl_sb(title, 13.5 * scale, pal.text_primary))
-        .child(close_x(close_id, scale, pal, on_close))
-}
-
 pub fn section_hdr(
     title: impl Into<SharedString>,
     right: Option<SharedString>,
@@ -847,24 +766,4 @@ pub fn section_hdr(
         .row_between()
         .child(muted(title, 11.0 * scale, pal))
         .when_some(right, |d, r| d.child(muted(r, 10.0 * scale, pal)))
-}
-
-pub fn setting_row(
-    title: impl Into<SharedString>,
-    desc: Option<SharedString>,
-    scale: f32,
-    pal: &ThemePalette,
-    control: impl IntoElement,
-) -> Div {
-    div()
-        .row_between()
-        .gap(px(12.0 * scale))
-        .py(px(6.0 * scale))
-        .child(
-            vstack(2.0 * scale)
-                .flex_1()
-                .child(lbl(title, 12.0 * scale, pal.text_primary))
-                .when_some(desc, |d, s| d.child(muted(s, 10.5 * scale, pal))),
-        )
-        .child(control)
 }

@@ -13,7 +13,7 @@ use crate::{any_pat, between, has_word, jparse_str, jstr, read_dir_entries, trim
 records! {
     pub AgentConnectionStatus [Debug, Clone] {
         kind: AgentKind; installed, hook_connected: bool; binary_path: Option<PathBuf>;
-        version: Option<String>; config_path: PathBuf; backup_paths: Vec<PathBuf>;
+        config_path: PathBuf; backup_paths: Vec<PathBuf>;
     }
     pub DiscoveredAccountDir [Debug, Clone] {
         agent_kind: AgentKind; config_dir, suggested_label, suggested_alias: String;
@@ -110,7 +110,7 @@ pub fn probe_agent(kind: AgentKind) -> AgentConnectionStatus {
     let hook_connected = fs::read_to_string(&config_path)
         .is_ok_and(|s| any_pat(&s, "SNAILDOCK_HOOK_BIN|snaildock-hook"));
     let backup_paths = list_agent_config_backups(&config_path);
-    mk!(AgentConnectionStatus => kind, installed: binary_path.is_some(), binary_path, version: None, config_path, hook_connected, backup_paths)
+    mk!(AgentConnectionStatus => kind, installed: binary_path.is_some(), binary_path, config_path, hook_connected, backup_paths)
 }
 
 fn sh_quote(s: &str) -> String {

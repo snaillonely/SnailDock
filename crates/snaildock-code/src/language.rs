@@ -75,10 +75,6 @@ impl LanguageId {
         }
     }
 
-    pub fn is_tree_sitter(&self) -> bool {
-        !matches!(self, Self::SyntectFallback(_) | Self::PlainText)
-    }
-
     pub fn is_json(&self) -> bool {
         matches!(self, Self::Json)
     }

@@ -723,11 +723,15 @@ pub fn sanitize_prompt_as_title(raw: &str) -> Option<String> {
         trim_ne(&c).map(str::to_string)
     })
 }
-fn is_non_user_prompt(v: &Value) -> bool {
+pub(crate) fn is_non_user_prompt(v: &Value) -> bool {
     let agy_sys = || {
         jstr(v, "source").is_some_and(|s| !s.is_empty() && s != "USER_EXPLICIT")
             || jstr(v, "content").is_some_and(|c| {
-                c.trim_start().starts_with("<CONTEXT_SUMMARY>") && !c.contains("<USER_REQUEST>")
+                let t = c.trim_start();
+                (t.starts_with("<CONTEXT_SUMMARY>")
+                    || t.starts_with("<SYSTEM_MESSAGE>")
+                    || t.starts_with("The following is a <SYSTEM_MESSAGE>"))
+                    && !c.contains("<USER_REQUEST>")
             })
     };
     jbool(v, "isMeta")

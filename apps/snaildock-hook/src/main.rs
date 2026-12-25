@@ -262,9 +262,8 @@ fn run_ctl_cli(args: &[String]) -> Result<(), i32> {
         .split_whitespace()
         .find_map(|p| p.strip_prefix(c)?.strip_prefix(':')?.parse().ok())
         .unwrap_or(if c == "wait" { wait_t } else { 60 });
-    let depth: u32 = ev("SNAILDOCK_ORCH_DEPTH").map_or(0, |v| v.parse().unwrap_or(0));
     let tok = ev("SNAILDOCK_CTL_TOKEN").filter(|v| !v.trim().is_empty());
-    let req_v = json!({"protocol_version": CTL_PROTOCOL_VERSION, "caller_token": tok, "caller_session_id": ev("SNAILDOCK_MANAGED_SESSION_ID"), "caller_depth": depth, "caller_run_id": ev(RUN_ENV), "caller_step_id": ev("SNAILDOCK_ORCH_STEP_ID"), "command": cmd_json});
+    let req_v = json!({"caller_token": tok, "command": cmd_json});
     let req: CtlRequest = serde_json::from_value(req_v).map_err(|e| fail!(1, "ctl error: {e}"))?;
     let resp = send_ctl_request(&req, &ctl_socket_path(), timeout)
         .map_err(|e| fail!(1, "ctl error: {e}"))?;

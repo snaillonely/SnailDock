@@ -35,7 +35,6 @@ mod macos_appkit {
     stubs! {
         pub(crate) fn lookup_bound_nswindow_ptr(_: u64) -> Option<usize> { None }
         pub fn stage_clipboard_image_to_temp() -> Option<PathBuf> { None }
-        pub fn macos_is_application_active() -> bool { true }
         pub fn macos_prefers_reduced_motion() -> bool { false }
         pub fn macos_is_frontmost_this_app_bundle() -> bool { true }
         pub fn perform_haptic_feedback() { () }
@@ -140,10 +139,16 @@ pub fn embedded_agent_icon_bytes(path: &str) -> Option<&'static [u8]> {
 // ─── Binary Resolution, Muxd Launch & Detached Handoff ──────────────────────
 
 pub fn resolve_hook_binary_path() -> PathBuf {
-    env::current_exe()
+    let exe_hook = env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|p| p.join("snaildock-hook")))
-        .filter(|p| p.exists())
+        .and_then(|e| e.parent().map(|p| p.join("snaildock-hook")));
+    let bundle_hook = current_app_bundle_path()
+        .or_else(parent_app_bundle_path)
+        .map(|app| app.join("Contents/MacOS/snaildock-hook"));
+    [exe_hook, bundle_hook]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("snaildock-hook"))
 }
 
@@ -151,6 +156,9 @@ pub fn resolve_muxd_binary_path() -> Option<PathBuf> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf));
+    let bundle_muxd = current_app_bundle_path()
+        .or_else(parent_app_bundle_path)
+        .and_then(|app| resolve_muxd_binary_in_bundle(&app));
     let deps_up = exe_dir
         .as_deref()
         .filter(|p| p.file_name() == Some(OsStr::new("deps")))
@@ -160,6 +168,7 @@ pub fn resolve_muxd_binary_path() -> Option<PathBuf> {
     [
         env_nonempty("SNAILDOCK_MUXD_BIN").map(|s| PathBuf::from(s.trim())),
         exe_dir.map(|p| p.join("snaildock-muxd")),
+        bundle_muxd,
         deps_up.map(|p| p.join("snaildock-muxd")),
         cwd.as_ref()
             .map(|d| d.join("target/release/snaildock-muxd")),
@@ -186,16 +195,26 @@ pub fn resolve_muxd_binary_build_id(expected_version: &str) -> Option<String> {
 const MUXD_LEGACY_LAUNCHD_LABEL: &str = "com.isnailbook.snaildock.muxd";
 const MUXD_HELPER_APP_REL_PATH: &str = "Contents/Helpers/SnailDockMuxd.app";
 
+fn resolve_muxd_binary_in_bundle(app_bundle: &Path) -> Option<PathBuf> {
+    let bin = app_bundle
+        .join(MUXD_HELPER_APP_REL_PATH)
+        .join("Contents/MacOS/snaildock-muxd");
+    bin.is_file().then_some(bin)
+}
+
 fn resolve_muxd_helper_app_in_bundle(app_bundle: &Path) -> Option<PathBuf> {
     let h = app_bundle.join(MUXD_HELPER_APP_REL_PATH);
-    (h.join("Contents/Info.plist").is_file() && h.join("Contents/MacOS/snaildock-muxd").is_file())
+    (h.join("Contents/Info.plist").is_file() && resolve_muxd_binary_in_bundle(app_bundle).is_some())
         .then_some(h)
 }
 
 pub fn resolve_muxd_helper_app_path() -> Option<PathBuf> {
     env_nonempty("SNAILDOCK_MUXD_BIN")
         .is_none()
-        .then(|| resolve_muxd_helper_app_in_bundle(&current_app_bundle_path()?))
+        .then(|| {
+            let app = current_app_bundle_path().or_else(parent_app_bundle_path)?;
+            resolve_muxd_helper_app_in_bundle(&app)
+        })
         .flatten()
 }
 
@@ -539,11 +558,6 @@ pub fn spawn_detached_app_relaunch_after_pid_with_options(
     }
 }
 
-/// Spawn a detached relauncher targeting the parent Tier 1 Shell PID (`getppid()`).
-pub fn spawn_detached_parent_shell_relaunch(app_bundle: &Path) -> Result<()> {
-    spawn_detached_parent_shell_relaunch_with_options(app_bundle, false)
-}
-
 /// Spawn a detached relauncher targeting the parent Tier 1 Shell PID (`getppid()`), with optional
 /// silent background launch (`open -g`).
 pub fn spawn_detached_parent_shell_relaunch_with_options(
@@ -751,9 +765,6 @@ pub fn install_crash_guard_and_instance_lock() -> std::result::Result<(), Option
 
 pub fn clear_instance_lock() {
     release_global_instance_lock();
-}
-pub fn reacquire_instance_lock(wait_ms: u64) -> bool {
-    acquire_global_instance_lock(wait_ms).is_ok()
 }
 
 // ─── Process Tree, Libproc & System Metrics ─────────────────────────────────
@@ -2021,6 +2032,10 @@ mod tests {
         assert!(res(&app).is_none());
         fs::write(h.join("Contents/MacOS/snaildock-muxd"), b"bin").unwrap();
         assert_eq!(res(&app).as_deref(), Some(h.as_path()));
+        assert_eq!(
+            resolve_muxd_binary_in_bundle(&app).as_deref(),
+            Some(h.join("Contents/MacOS/snaildock-muxd").as_path())
+        );
 
         let sock = "/Users/a&b/Application Support/SnailDock/snaildock-muxd-v1.sock";
         let envs = [

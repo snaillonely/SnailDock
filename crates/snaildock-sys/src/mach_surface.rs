@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Result};
@@ -335,11 +335,6 @@ impl Drop for MachRendezvousClient {
             self.child_recv_port = 0;
         }
     }
-}
-
-/// Convert raw FD into owned `File` cleanly (used by callers handling `ShmFd`).
-pub unsafe fn raw_fd_to_file(fd: RawFd) -> fs::File {
-    fs::File::from_raw_fd(fd)
 }
 
 #[cfg(target_os = "macos")]

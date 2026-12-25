@@ -186,16 +186,6 @@ pub fn resolve_trusted_ed25519_pubkeys_with_policy(
     )
 }
 
-pub fn resolve_trusted_ed25519_pubkeys_checked() -> Result<Vec<[u8; 32]>> {
-    let allow_dev = cfg!(debug_assertions) || is_dev_update_override_enabled();
-    resolve_trusted_ed25519_pubkeys_with_policy(allow_dev)
-}
-
-/// Resolve the active trusted Ed25519 publisher public key(s) for manifest verification.
-pub fn resolve_trusted_ed25519_pubkeys() -> Vec<[u8; 32]> {
-    resolve_trusted_ed25519_pubkeys_checked().unwrap_or_default()
-}
-
 pub fn verify_manifest_with_policy(
     payload: &[u8],
     sig_b64: &str,
@@ -465,23 +455,10 @@ impl ReleaseSlotStore {
         })
     }
 
-    pub fn clear_shell_auto_relaunch_attempt(&self) {
-        let _ = fs::remove_file(self.shell_auto_relaunch_attempt_file());
-    }
-
     pub fn load_hot_upgrade_result(&self) -> Option<HotUpgradeResultRecord> {
         fs::read(&self.last_upgrade_result_file())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-    }
-
-    pub fn record_hot_upgrade_result(
-        &self,
-        version: &str,
-        status: &str,
-        reason: Option<String>,
-    ) -> Result<()> {
-        self.record_hot_upgrade_result_with_shell(version, status, reason, false, false)
     }
 
     pub fn record_hot_upgrade_result_with_shell(
@@ -613,25 +590,6 @@ impl ReleaseSlotStore {
         verify_bin("snaildock-muxd", manifest.artifacts.muxd.as_ref(), false)?;
 
         Ok((manifest, sig_str))
-    }
-
-    /// Stage verified binaries into a brand-new immutable directory `releases/<ver>-<hash12>/`.
-    pub fn stage_verified_slot(
-        &self,
-        manifest_bytes: &[u8],
-        manifest_sig_b64: &str,
-        ui_worker_src: Option<&Path>,
-        cored_src: Option<&Path>,
-        muxd_src: Option<&Path>,
-    ) -> Result<(String, PathBuf, ReleaseManifestV2)> {
-        self.stage_verified_slot_with_app(
-            manifest_bytes,
-            manifest_sig_b64,
-            ui_worker_src,
-            cored_src,
-            muxd_src,
-            None,
-        )
     }
 
     /// Stage verified binaries and optional `.app` bundle atomically into
@@ -970,11 +928,11 @@ mod tests {
         let mut bad = mbytes.clone();
         bad[0] ^= 0x01;
         assert!(store
-            .stage_verified_slot(&bad, &msig, Some(&fake_worker), None, None)
+            .stage_verified_slot_with_app(&bad, &msig, Some(&fake_worker), None, None, None)
             .is_err());
 
         let (slot, slot_dir, parsed) = store
-            .stage_verified_slot(&mbytes, &msig, Some(&fake_worker), None, None)
+            .stage_verified_slot_with_app(&mbytes, &msig, Some(&fake_worker), None, None, None)
             .unwrap();
         assert_eq!(parsed.version, "0.2.0");
         assert!(slot_dir.join("snaildock-ui-worker").is_file());
@@ -1007,7 +965,13 @@ mod tests {
 
         // Durable hot-upgrade result recording & loading.
         store
-            .record_hot_upgrade_result("0.2.0", "rolled_back", Some("probe fail".into()))
+            .record_hot_upgrade_result_with_shell(
+                "0.2.0",
+                "rolled_back",
+                Some("probe fail".into()),
+                false,
+                false,
+            )
             .unwrap();
         let rec = store.load_hot_upgrade_result().unwrap();
         assert_eq!(rec.version, "0.2.0");
@@ -1031,7 +995,7 @@ mod tests {
         let fail_bytes = serde_json::to_vec(&manifest_fail).unwrap();
         let fail_sig = sign_bytes_ed25519_dev(&fail_bytes);
         assert!(store
-            .stage_verified_slot(&fail_bytes, &fail_sig, Some(&missing_bin), None, None)
+            .stage_verified_slot_with_app(&fail_bytes, &fail_sig, Some(&missing_bin), None, None, None)
             .is_err());
         let leaked: Vec<_> = fs::read_dir(store.root_dir())
             .unwrap()
@@ -1257,7 +1221,7 @@ mod tests {
             .unwrap();
         assert!(store.has_attempted_shell_auto_relaunch("0.1.0", "0.1.1"));
         assert!(!store.has_attempted_shell_auto_relaunch("0.1.0", "0.1.2"));
-        store.clear_shell_auto_relaunch_attempt();
+        fs::remove_file(store.shell_auto_relaunch_attempt_file()).unwrap();
         assert!(!store.has_attempted_shell_auto_relaunch("0.1.0", "0.1.1"));
 
         let _ = fs::remove_dir_all(&dir);

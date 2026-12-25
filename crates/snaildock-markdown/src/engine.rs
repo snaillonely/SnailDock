@@ -6,9 +6,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use snaildock_document::{
-    CacheBudgetTracker, CancellationToken, Diagnostic, ResourceBudget, SourceSpan,
-};
+use snaildock_document::{CacheBudgetTracker, CancellationToken, ResourceBudget};
 use merman::model::SemanticDiagramModel;
 use merman::svg::SvgPipeline;
 use merman::theme::{Appearance, BuiltinPreset};
@@ -92,12 +90,6 @@ pub struct DiagramRenderOutput {
 pub enum RenderArtifact {
     Math(Arc<MathRenderOutput>),
     Diagram(Arc<DiagramRenderOutput>),
-    VectorSvg(Arc<ValidatedSvg>),
-    Raster(Arc<RasterData>),
-    Fallback {
-        raw: SourceSpan,
-        diagnostic: Diagnostic,
-    },
 }
 
 impl RenderArtifact {
@@ -105,22 +97,8 @@ impl RenderArtifact {
         match self {
             Self::Math(m) => m.svg.svg.len() + m.raster.byte_len() + m.latex.len() + 128,
             Self::Diagram(d) => d.svg.svg.len() + d.raster.byte_len() + d.source.len() + 128,
-            Self::VectorSvg(s) => s.svg.len() + 64,
-            Self::Raster(r) => r.byte_len() + 64,
-            Self::Fallback { diagnostic, .. } => diagnostic.message.len() + 64,
         }
     }
-}
-
-/// Compile-time extension registry traits (Doc 05 §8.4 — no untrusted runtime plugins).
-pub trait FenceExtension: Send + Sync {
-    fn kind(&self) -> &'static str;
-    fn recognize(&self, info_token: &str) -> bool;
-}
-
-pub trait RenderBackend: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn engine_version(&self) -> &'static str;
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -558,16 +536,6 @@ pub fn rasterize_validated_svg(
 /// Native RaTeX mathematical typesetting engine (real 2D layout + embedded KaTeX glyph outlines).
 pub struct MathEngine;
 
-impl RenderBackend for MathEngine {
-    fn id(&self) -> &'static str {
-        "ratex"
-    }
-
-    fn engine_version(&self) -> &'static str {
-        "ratex-0.1.16"
-    }
-}
-
 impl MathEngine {
     pub fn render(
         latex: &str,
@@ -682,16 +650,6 @@ impl MathEngine {
 
 /// Native pure-Rust Merman Mermaid engine supporting Flowchart, Sequence, Class, State, ER, Gantt.
 pub struct MermaidEngine;
-
-impl RenderBackend for MermaidEngine {
-    fn id(&self) -> &'static str {
-        "merman"
-    }
-
-    fn engine_version(&self) -> &'static str {
-        "merman-0.13.1"
-    }
-}
 
 impl MermaidEngine {
     fn build_renderer(dark_mode: bool) -> Renderer {

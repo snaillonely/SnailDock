@@ -33,10 +33,6 @@ impl Default for DisplayConfig {
     }
 }
 
-/// Reserved InlayMap layer (Doc 06 §5.2: identity pass-through in P0).
-#[derive(Debug, Clone, Default)]
-pub struct InlayMap;
-
 /// Composable TabMap layer (Doc 06 §5.2: tab stop expansion & whitespace glyphs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TabMap {
@@ -103,10 +99,6 @@ impl WrapMap {
     }
 }
 
-/// Reserved BlockMap layer (Doc 06 §5.2: identity pass-through in P0).
-#[derive(Debug, Clone, Default)]
-pub struct BlockMap;
-
 /// FoldMap managing folded semantic `FoldKey`s and nested line visibility.
 #[derive(Debug, Clone, Default)]
 pub struct FoldMap {
@@ -120,10 +112,6 @@ impl FoldMap {
 
     pub fn folded_keys(&self) -> &HashSet<FoldKey> {
         &self.folded_keys
-    }
-
-    pub fn set_folded_keys(&mut self, keys: HashSet<FoldKey>) {
-        self.folded_keys = keys;
     }
 
     pub fn toggle(&mut self, key: &FoldKey) -> bool {
@@ -285,10 +273,6 @@ impl DisplayRow {
 /// Composed DisplayMap bridging `SourceSnapshot` + `FoldIndex` + `FoldMap` + `TabMap` + `WrapMap`.
 #[derive(Debug, Clone, Default)]
 pub struct DisplayMap {
-    pub inlay: InlayMap,
-    pub tab_map: TabMap,
-    pub wrap_map: WrapMap,
-    pub block: BlockMap,
     rows: Vec<DisplayRow>,
     max_visual_cols: usize,
     total_source_lines: usize,
@@ -396,10 +380,6 @@ impl DisplayMap {
         }
 
         Self {
-            inlay: InlayMap,
-            tab_map,
-            wrap_map,
-            block: BlockMap,
             rows,
             max_visual_cols,
             total_source_lines,
@@ -448,7 +428,8 @@ impl DisplayMap {
     }
 
     /// O(log N) lookup from 0-based logical source line to first visible `DisplayRow` index.
-    pub fn source_line_to_display_row(&self, source_line: usize) -> usize {
+    #[cfg(test)]
+    pub(crate) fn source_line_to_display_row(&self, source_line: usize) -> usize {
         if self.rows.is_empty() {
             return 0;
         }

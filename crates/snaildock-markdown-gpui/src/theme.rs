@@ -32,7 +32,6 @@ pub struct MarkdownTheme {
     pub mono_font_family: SharedString,
     pub body_font_size: f32,
     pub ui_scale: f32,
-    pub font_scale: f32,
     pub code_theme: CodeTheme,
 }
 
@@ -126,7 +125,6 @@ impl MarkdownTheme {
             mono_font_family: mono,
             body_font_size,
             ui_scale: us,
-            font_scale: fs,
             code_theme,
         }
     }
@@ -143,7 +141,8 @@ impl MarkdownTheme {
         (self.body_font_size * mult).round()
     }
 
-    pub fn theme_cache_tag(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn theme_cache_tag(&self) -> u64 {
         self.theme_cache_tag_for_scale(1.0)
     }
 

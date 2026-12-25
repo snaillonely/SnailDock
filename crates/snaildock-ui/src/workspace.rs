@@ -604,7 +604,6 @@ impl Drop for Ws {
         let uid = self.window_uid;
         LocalMediaServer::release_window(uid);
         plat::destroy_preview_webview_for_window(uid);
-        fw::release_all_draft_locks_for_window(uid);
         plat::release_macos_window_uid_tracking(uid);
         rt::flush_all_sessions_to_disk();
         let slot = self.coordinator.window_slot_id;
@@ -2834,18 +2833,6 @@ impl Ws {
             }
         }
         self.open_split_workspace(project_path, None, cx);
-    }
-    pub fn toggle_split_or_expand_files_from_deck(&mut self, cx: &mut Context<Self>) {
-        if self.route == MR::SplitWorkspace {
-            self.route = MR::ProjectDeck;
-            self.deck_view.update(cx, |d, cx| {
-                d.needs_focus = true;
-                cx.notify();
-            });
-            cx.notify();
-        } else {
-            self.open_split_workspace(None, None, cx);
-        }
     }
     pub fn toggle_split_workspace_orientation(&mut self, cx: &mut Context<Self>) {
         let next = self.cfg().split_workspace_layout.toggle_orientation();

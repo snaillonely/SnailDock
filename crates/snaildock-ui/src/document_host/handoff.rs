@@ -59,8 +59,9 @@ pub struct HandoffV2ViewExtras {
 }
 
 /// Snapshot both V2 (`SECTION_DOCUMENT_WORKBENCH_V2`) and legacy (`SECTION_DECK_DRAFTS`) state.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn build_handoff_payloads(
+pub(crate) fn build_handoff_payloads(
     window_id: u64,
     session: Option<&DocumentSession>,
     view_mode: &str,
@@ -375,13 +376,8 @@ pub fn apply_restored_handoff_to_session(
     }
 }
 
-/// Apply restored unsaved draft text onto a live `DocumentSession` (preserving dirty state).
-pub fn apply_restored_unsaved_content(session: &mut DocumentSession, unsaved_content: String) {
-    session.restore_unsaved_draft(unsaved_content);
-}
-
 #[cfg(test)]
-pub fn make_test_session(path: &str, initial: &str, edited: Option<&str>) -> DocumentSession {
+pub(crate) fn make_test_session(path: &str, initial: &str, edited: Option<&str>) -> DocumentSession {
     use snaildock_document::{
         Capabilities, ContentDigest, DiskVersion, DocumentId, DocumentScope, DocumentSource,
         EditTransaction, FileIdentity, Revision, SourceSnapshot, TrustScope,

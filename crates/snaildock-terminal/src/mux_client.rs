@@ -256,7 +256,6 @@ impl MuxClient {
             CAP_INPUT_OWNERSHIP,
             CAP_CLAIM_INPUT,
             CAP_HOT_EXEC_UPGRADE,
-            CAP_IDEMPOTENT_WRITE_OP,
         ];
         let req = MuxRequest::Hello {
             protocol_version: MUX_PROTOCOL_VERSION,
@@ -323,7 +322,6 @@ impl MuxClient {
         pub(crate) fn attach_existing_with_options(&self, sid: &str, claim: bool, cp: bool, sink: Arc<MuxSessionSink>) -> Result<MuxAttachResult> => self.attach_existing_with_timeout(sid, claim, cp, sink, Duration::from_secs(10));
         pub fn ping(&self) -> Result<(String, u32, usize, usize)> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { daemon_version, daemon_pid, live_sessions, total_sessions, .. } => Ok((daemon_version, daemon_pid, live_sessions, total_sessions)), other => Err(Box::new(other)) });
         pub fn ping_detailed(&self) -> Result<MuxPingDetails> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation } => Ok(MuxPingDetails { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation }), other => Err(Box::new(other)) });
-        pub fn write_input_idempotent(&self, session_id: &str, op_id: &str, data: &[u8]) -> Result<bool> => rpc_expect(self.rpc(MuxRequest::WriteInputOp { session_id: session_id.into(), op_id: op_id.into(), data_b64: b64_encode(data) }, Duration::from_secs(5))?, "muxd write_input_op failed: ", |e| match e { MuxEvent::WriteInputOpAck { applied, .. } => Ok(applied), other => Err(Box::new(other)) });
         pub fn list_sessions(&self) -> Result<Vec<MuxSessionSummary>> => rpc_expect(self.rpc(MuxRequest::ListSessions, Duration::from_secs(5))?, "", |e| match e { MuxEvent::SessionList { sessions } => Ok(sessions), other => Err(Box::new(other)) });
         pub fn claim_input(&self, session_id: &str, timeout: Duration) -> Result<MuxClaimInputOutcome> => rpc_expect(self.rpc(MuxRequest::ClaimInput { session_id: session_id.into() }, timeout)?, "", |e| match e { MuxEvent::InputClaimed { owner_claimed, generation, seq, was_subscribed, .. } => Ok(MuxClaimInputOutcome { owner_claimed, stream_continuous: was_subscribed, generation, seq }), other => Err(Box::new(other)) });
         fn enqueue_outbound(&self, tag: u8, payload: Vec<u8>) -> Result<()> => {

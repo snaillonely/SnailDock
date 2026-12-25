@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use snaildock_code::LanguageRegistry;
 use snaildock_document::{
-    ContentDigest, Diagnostic, LinkTarget, ReadOnlyCapabilities, ResourceBudget, ResourceRef,
-    SnippetId, SourceSnapshot, SourceSpan,
+    ContentDigest, Diagnostic, LinkTarget, ResourceBudget, ResourceRef, SnippetId, SourceSnapshot,
+    SourceSpan,
 };
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
@@ -721,7 +721,6 @@ impl<'a> AstBuilder<'a> {
                             kind: BlockKind::Diagram(DiagramSource {
                                 raw_span: full_span,
                                 content_span,
-                                engine_hint: "mermaid".into(),
                                 source: text,
                                 title,
                             }),
@@ -739,13 +738,11 @@ impl<'a> AstBuilder<'a> {
                                 parent: self.source.id,
                                 node: id,
                                 revision: self.source.revision,
-                                info_string: info,
                                 language,
                                 text,
                                 content_digest: digest,
                                 line_count,
                                 map,
-                                capabilities: ReadOnlyCapabilities::EMBEDDED_SNIPPET,
                             }),
                         });
                     }

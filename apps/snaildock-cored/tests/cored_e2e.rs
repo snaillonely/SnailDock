@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use snaildock_domain::{
     CoredMediaColors, CoredMediaMode, CoredRequest, CoredResponse, CtlCommand, CtlRequest,
-    HookEnvelope, CTL_PROTOCOL_VERSION,
+    HookEnvelope,
 };
 use snaildock_runtime::CoredClient;
 
@@ -135,15 +135,20 @@ fn cored_fencing_token_and_blue_green_scm_rights_upgrade_zero_drop() {
         accent: 0x4f9cff,
         muted: 0x8e98ad,
     };
-    let (media_url, media_port) = c
-        .grant_media_preview(
-            77,
-            None,
-            asset.to_string_lossy().into_owned(),
-            CoredMediaMode::RawDocument,
+    let (media_url, media_port) = match c
+        .call(&snaildock_domain::CoredRequest::GrantMediaPreview {
+            generation_id: c.generation_id(),
+            window_id: 77,
+            project_root: None,
+            file_path: asset.to_string_lossy().into_owned(),
+            mode: CoredMediaMode::RawDocument,
             colors,
-        )
-        .unwrap();
+        })
+        .unwrap()
+    {
+        snaildock_domain::CoredResponse::MediaGranted { url, port } => (url, port),
+        other => panic!("unexpected GrantMediaPreview response: {other:?}"),
+    };
     assert_eq!(media_port, v1_media_port);
     let media_path = media_url
         .strip_prefix(&format!("http://127.0.0.1:{media_port}"))
@@ -215,12 +220,7 @@ fn cored_fencing_token_and_blue_green_scm_rights_upgrade_zero_drop() {
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 let req = CtlRequest {
-                    protocol_version: CTL_PROTOCOL_VERSION,
                     caller_token: None,
-                    caller_session_id: None,
-                    caller_depth: 0,
-                    caller_run_id: None,
-                    caller_step_id: None,
                     command: CtlCommand::Ping,
                 };
                 match snaildock_sys::send_ctl_request(&req, &sock, 5) {

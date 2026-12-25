@@ -6,7 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use snaildock_code::AnalysisCache;
 use snaildock_document::{
     CacheBudgetTracker, DocumentId, DocumentScope, DocumentSession, FileIdentity, PhysicalAliasKey,
     ResourceBudget, TrustScope, ViewId,
@@ -55,7 +54,6 @@ pub struct DocumentSessionStore {
     fallback_path_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     budget: ResourceBudget,
     budget_tracker: Arc<CacheBudgetTracker>,
-    analysis_cache: Arc<AnalysisCache>,
 }
 
 impl DocumentSessionStore {
@@ -66,14 +64,12 @@ impl DocumentSessionStore {
 
     pub fn new(budget: ResourceBudget) -> Self {
         let budget_tracker = Arc::new(CacheBudgetTracker::new(budget));
-        let analysis_cache = Arc::new(AnalysisCache::new(Arc::clone(&budget_tracker), 64));
         Self {
             sessions: RwLock::new(HashMap::new()),
             physical_locks: Mutex::new(HashMap::new()),
             fallback_path_locks: Mutex::new(HashMap::new()),
             budget,
             budget_tracker,
-            analysis_cache,
         }
     }
 
@@ -83,10 +79,6 @@ impl DocumentSessionStore {
 
     pub fn budget_tracker(&self) -> Arc<CacheBudgetTracker> {
         Arc::clone(&self.budget_tracker)
-    }
-
-    pub fn analysis_cache(&self) -> Arc<AnalysisCache> {
-        Arc::clone(&self.analysis_cache)
     }
 
     pub fn alias_lock_for_path(&self, path: &Path) -> Arc<Mutex<()>> {

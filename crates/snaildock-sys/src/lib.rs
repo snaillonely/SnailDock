@@ -144,11 +144,6 @@ pub fn cored_socket_path() -> PathBuf {
         .unwrap_or_else(|| app_data_dir().join("snaildock-cored-v1.sock"))
 }
 
-pub fn shell_surface_socket_path() -> PathBuf {
-    env_path(&["SNAILDOCK_SURFACE_SOCK"])
-        .unwrap_or_else(|| app_data_dir().join("snaildock-surface-v1.sock"))
-}
-
 pub fn shell_control_socket_path() -> PathBuf {
     if let Some(p) = env_path(&["SNAILDOCK_SHELL_CTL_SOCK"]) {
         return p;
@@ -440,6 +435,23 @@ pub fn connect_unix_with_retry(
     }
 }
 
+pub const REQUIRED_MACOS_BUNDLE_BINARIES: &[(&str, &str)] = &[
+    ("snaildock", "Contents/MacOS/snaildock"),
+    ("snaildock-hook", "Contents/MacOS/snaildock-hook"),
+    (
+        "snaildock-ui-worker",
+        "Contents/Helpers/snaildock-ui-worker",
+    ),
+    (
+        "SnailDockMuxd.app/snaildock-muxd",
+        "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd",
+    ),
+    (
+        "SnailDockCored.app/snaildock-cored",
+        "Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored",
+    ),
+];
+
 pub fn verify_macos_app_bundle_signature_and_arch_with_team(
     app: &Path,
     expected_version: Option<&str>,
@@ -465,25 +477,16 @@ pub fn verify_macos_app_bundle_signature_and_arch_with_team(
         parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) => "更新包版本号格式非法：{ver}";
         exp_v.is_none_or(|e| norm == e) => "更新包版本与清单不匹配：期望 {}，实际 {norm}", exp_v.unwrap_or("");
     }
-    let macos = app.join("Contents/MacOS");
-    for b in ["snaildock", "snaildock-muxd", "snaildock-hook"] {
-        let p = macos.join(b);
+    for (_, rel) in REQUIRED_MACOS_BUNDLE_BINARIES {
+        let p = app.join(rel);
         ensure! { p.is_file() => "更新包缺少必需可执行文件：{}", p.display(); }
     }
     let mut team = None;
     #[cfg(target_os = "macos")]
     if enforce_codesign {
         let host = host_release_arch();
-        let mut machos: Vec<(String, PathBuf)> = ["snaildock", "snaildock-muxd", "snaildock-hook"]
-            .into_iter()
-            .map(|b| (b.to_string(), macos.join(b)))
-            .collect();
-        let helper_muxd =
-            app.join("Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd");
-        if helper_muxd.is_file() {
-            machos.push(("SnailDockMuxd.app/snaildock-muxd".to_string(), helper_muxd));
-        }
-        for (label, bin_path) in machos {
+        for (label, rel) in REQUIRED_MACOS_BUNDLE_BINARIES {
+            let bin_path = app.join(rel);
             let out = run_macos_tool(
                 "/usr/bin/lipo",
                 &["-archs"],
@@ -580,11 +583,15 @@ mod tests {
         );
         with_advisory_lock(&t, || Ok(())).unwrap();
         let app = tmp.join("Test.app");
-        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents")).unwrap();
         fs::write(app.join("Contents/Info.plist"), "<key>CFBundleIdentifier</key><string>com.isnailbook.snaildock</string><key>CFBundleShortVersionString</key><string>0.1.0</string>").unwrap();
-        for b in ["snaildock", "snaildock-muxd", "snaildock-hook"] {
-            fs::write(app.join("Contents/MacOS").join(b), b"stub").unwrap();
+        for (_, rel) in REQUIRED_MACOS_BUNDLE_BINARIES {
+            let p = app.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"stub").unwrap();
         }
+        assert!(!app.join("Contents/MacOS/snaildock-muxd").exists());
+        assert!(!app.join("Contents/MacOS/snaildock-cored").exists());
         let vf = verify_macos_app_bundle_signature_and_arch_with_team;
         let (bid, ver, _) = vf(&app, Some("v0.1.0"), None, false).unwrap();
         let id = EXPECTED_BUNDLE_IDENTIFIER;

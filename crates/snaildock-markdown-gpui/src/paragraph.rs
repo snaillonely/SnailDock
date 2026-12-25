@@ -179,7 +179,6 @@ fn flatten_inlines(
                 link: None,
                 footnote: Some(label.clone()),
             }),
-            InlineKind::Unsupported(_) => {}
         }
     }
 }
@@ -210,40 +209,6 @@ fn find_inline_search_ranges(
     )
     .map(|res| res.matches.into_iter().map(|m| m.span.as_range()).collect())
     .unwrap_or_default()
-}
-
-/// Render a rich Markdown inline sequence. Uses `BaselineInlineParagraphElement` whenever
-/// inline LaTeX math or superscript/subscript is present, and GPUI `InteractiveText` / `StyledText`
-/// otherwise.
-#[allow(clippy::too_many_arguments)]
-pub fn render_rich_inlines<V: 'static>(
-    id: impl Into<SharedString>,
-    inlines: &[Inline],
-    font_size_px: f32,
-    base_color: Hsla,
-    base_weight: FontWeight,
-    math_map: &HashMap<SourceSpan, Result<PreparedInlineMath, String>>,
-    search_query: &str,
-    theme: &MarkdownTheme,
-    cx: &gpui::Context<V>,
-    on_link: impl Fn(&mut V, LinkTarget, &mut gpui::Context<V>) + Clone + 'static,
-    on_footnote: impl Fn(&mut V, String, &mut gpui::Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_rich_inlines_ext(
-        id,
-        inlines,
-        font_size_px,
-        base_color,
-        base_weight,
-        math_map,
-        search_query,
-        &SearchOptions::default(),
-        theme,
-        cx,
-        on_link,
-        on_footnote,
-        |_, _, _| {},
-    )
 }
 
 /// Extended inline renderer supporting full `SearchOptions` (`Aa`/`W`/Regex), clickable links and

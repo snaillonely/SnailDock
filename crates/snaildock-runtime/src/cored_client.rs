@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use snaildock_domain::{
-    CoredCtlIdentityRecord, CoredMediaColors, CoredMediaMode, CoredPendingCtlDelivery,
-    CoredRequest, CoredResponse, CoredSequencedHook, CtlResponse, OrchestrationStoreFile, Settings,
-    WorktreeStoreFile,
+    CoredCtlIdentityRecord, CoredPendingCtlDelivery, CoredRequest, CoredResponse,
+    CoredSequencedHook, CtlResponse, OrchestrationStoreFile, Settings, WorktreeStoreFile,
 };
 use parking_lot::RwLock;
 
@@ -293,28 +292,6 @@ impl CoredClient {
             delivery_id,
             response,
         })?)
-    }
-
-    pub fn grant_media_preview(
-        &self,
-        window_id: u64,
-        project_root: Option<String>,
-        file_path: String,
-        mode: CoredMediaMode,
-        colors: CoredMediaColors,
-    ) -> Result<(String, u16)> {
-        match self.call(&CoredRequest::GrantMediaPreview {
-            generation_id: self.generation_id(),
-            window_id,
-            project_root,
-            file_path,
-            mode,
-            colors,
-        })? {
-            CoredResponse::MediaGranted { url, port } => Ok((url, port)),
-            CoredResponse::Error { code, message } => bail!("cored grant_media [{code}]: {message}"),
-            other => bail!("unexpected grant_media response: {other:?}"),
-        }
     }
 
     pub fn blue_green_upgrade(

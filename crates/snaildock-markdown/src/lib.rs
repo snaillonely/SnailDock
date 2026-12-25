@@ -9,9 +9,9 @@ pub mod parser;
 pub use engine::{
     is_private_or_loopback_ip, rasterize_validated_svg, resolve_safe_local_resource,
     shared_artifact_cache, validate_passive_svg, validate_remote_image_url, ArtifactCache,
-    ArtifactCacheKey, DiagramRenderOutput, FenceExtension, InlineMetrics, MathEngine,
-    MathRenderOutput, MermaidEngine, MermaidSemantics, RasterData, RenderArtifact, RenderBackend,
-    RenderError, ResourceSecurityError, ValidatedSvg,
+    ArtifactCacheKey, DiagramRenderOutput, InlineMetrics, MathEngine, MathRenderOutput,
+    MermaidEngine, MermaidSemantics, RasterData, RenderArtifact, RenderError,
+    ResourceSecurityError, ValidatedSvg,
 };
 pub use index::{
     build_document_indices, slugify_heading, FootnoteDefTarget, FootnoteIndex, FootnoteRefOrigin,

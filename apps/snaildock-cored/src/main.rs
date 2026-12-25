@@ -735,16 +735,6 @@ fn dispatch_rpc(st: &Arc<CoredState>, req: CoredRequest) -> CoredResponse {
                 media_port: st.media.port(),
             }
         }
-        CoredRequest::GetStateSnapshot => CoredResponse::StateSnapshot {
-            active_generation: st.active_generation.load(Acquire),
-            workspace_json: st.workspace_json.lock().clone(),
-            settings: Box::new(st.settings.lock().clone()),
-            orchestration_store: st.orchestration_store.lock().clone(),
-            worktree_store: st.worktree_store.lock().clone(),
-            ctl_identities: st.ctl_identities.lock().clone(),
-            media_port: st.media.port(),
-            hook_seq: st.next_hook_seq.load(Acquire),
-        },
         CoredRequest::PersistWorkspace {
             generation_id,
             workspace_json,
@@ -820,18 +810,6 @@ fn dispatch_rpc(st: &Arc<CoredState>, req: CoredRequest) -> CoredResponse {
             }
             let _wg = WriteGuard::enter(st);
             st.ctl_identities.lock().insert(token_hash, identity);
-            st.persist_ctl_identities();
-            CoredResponse::Ack
-        }
-        CoredRequest::RevokeCtlIdentity {
-            generation_id,
-            token_hash,
-        } => {
-            if let Err(e) = st.verify_write_generation(generation_id) {
-                return e;
-            }
-            let _wg = WriteGuard::enter(st);
-            st.ctl_identities.lock().remove(&token_hash);
             st.persist_ctl_identities();
             CoredResponse::Ack
         }

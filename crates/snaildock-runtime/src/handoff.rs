@@ -962,6 +962,12 @@ impl SnailDockCoordinator {
             p.pending_enter_at = None;
             if let Some(pty) = s.live_pty() {
                 pty.write_input(b"\r");
+                crate::session::update_session_input_guard_fast(
+                    &s.id,
+                    "",
+                    false,
+                    Some(Local::now().timestamp()),
+                );
             }
             mutated = true;
         }

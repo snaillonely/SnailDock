@@ -15,7 +15,6 @@ use parking_lot::Mutex;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::draft_locks::{canonical_draft_key, list_draft_locks_under};
 use crate::git_files::{
     execute_pr_approve_git_bg, git_probe_output, git_readonly_cmd,
     inspect_git_repo_branch_head_fast, run_pr_approve_cleanup_bg,
@@ -555,23 +554,30 @@ impl SnailDockCoordinator {
     pub fn collect_worktree_merge_plan_inputs(
         &self,
         worktree_id: &str,
-        mut unsaved_drafts: Vec<String>,
+        unsaved_drafts: Vec<String>,
     ) -> Result<WorktreeMergePlanInputs, String> {
-        let rec = self.clone_worktree_record(worktree_id)?;
-        let (wtp, rp) = (Path::new(&rec.worktree_path), Path::new(&rec.repo_root));
-        let wt_canon = canonical_draft_key(wtp);
-        for p in list_draft_locks_under(wtp)
-            .into_iter()
-            .chain(list_draft_locks_under(rp))
-        {
-            if !unsaved_drafts.contains(&p) {
-                unsaved_drafts.push(p);
+        fn canonicalize_or_parent(path: &Path) -> PathBuf {
+            if let Ok(c) = std::fs::canonicalize(path) {
+                return c;
             }
+            let (mut tail, mut cur) = (Vec::new(), path);
+            while let Some(p) = cur.parent() {
+                tail.extend(cur.file_name().map(|n| n.to_os_string()));
+                if let Ok(mut base) = std::fs::canonicalize(p) {
+                    tail.into_iter().rev().for_each(|c| base.push(c));
+                    return base;
+                }
+                cur = p;
+            }
+            path.to_path_buf()
         }
+        let rec = self.clone_worktree_record(worktree_id)?;
+        let wtp = Path::new(&rec.worktree_path);
+        let wt_canon = canonicalize_or_parent(wtp);
         let (mut seen, mut comps, mut ports) = (HashSet::new(), Vec::new(), Vec::new());
         for s in &self.sessions {
             let in_wt = s.work_root_override.as_deref().is_some_and(|wr| {
-                let c = canonical_draft_key(Path::new(wr));
+                let c = canonicalize_or_parent(Path::new(wr));
                 c == wt_canon || c.starts_with(&wt_canon)
             });
             let member = rec.member_session_ids.iter().any(|id| id == &s.id)
@@ -1941,6 +1947,12 @@ impl SnailDockCoordinator {
         }
         pty.paste_text(clean);
         pty.write_input(b"\r");
+        crate::session::update_session_input_guard_fast(
+            &s.id,
+            "",
+            false,
+            Some(chrono::Local::now().timestamp()),
+        );
         Deliv::Delivered
     }
 
@@ -1964,6 +1976,12 @@ impl SnailDockCoordinator {
             if let Some(msg) = s.pending_orchestration_messages.pop_front() {
                 pty.paste_text(&msg);
                 pty.write_input(b"\r");
+                crate::session::update_session_input_guard_fast(
+                    &s.id,
+                    "",
+                    false,
+                    Some(chrono::Local::now().timestamp()),
+                );
                 flushed = true;
             }
         }

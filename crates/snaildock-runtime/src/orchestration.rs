@@ -1223,7 +1223,7 @@ mod tests {
         remove_managed_worktree,
     };
     use snaildock_domain::{
-        DispatchPlanInput, DispatchStepInput, WorktreeMergeMode, CTL_PROTOCOL_VERSION,
+        DispatchPlanInput, DispatchStepInput, WorktreeMergeMode,
     };
 
     fn mk_step(id: &str, mode: WsMode, deps: &[&str], path: &str) -> DispatchStepInput {
@@ -1324,12 +1324,7 @@ mod tests {
         }
         fn send(&self, tok: Option<&str>, command: CtlCommand) -> CtlResponse {
             let req = CtlRequest {
-                protocol_version: CTL_PROTOCOL_VERSION,
                 caller_token: tok.map(Into::into),
-                caller_session_id: Some("lead-1".into()),
-                caller_depth: 0,
-                caller_run_id: None,
-                caller_step_id: None,
                 command,
             };
             self.send_raw(&serde_json::to_string(&req).unwrap())

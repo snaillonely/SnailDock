@@ -629,7 +629,18 @@ impl SnailDockStorage {
     json_store_accessors! {
         load_workspace_state / save_workspace_state / enqueue_save_workspace_state : WorkspacePersistState => "workspace_state.json";
         load_session_worktrees / save_session_worktrees / enqueue_save_session_worktrees : WorktreeStoreFile => "session_worktrees.json";
-        load_trusted_worktree_configs / save_trusted_worktree_configs / enqueue_save_trusted_worktree_configs : TrustedWorktreeConfigs => "trusted_worktree_configs.json";
+    }
+
+    pub fn load_trusted_worktree_configs(&self) -> TrustedWorktreeConfigs {
+        self.load_json_or_default("trusted_worktree_configs.json")
+    }
+    pub fn enqueue_save_trusted_worktree_configs(&self, v: TrustedWorktreeConfigs) {
+        self.enqueue(WriteCmd::Coalesced(
+            "trusted_worktree_configs.json",
+            Box::new(move |w| {
+                let _ = w.save_json_atomic("trusted_worktree_configs.json", &v);
+            }),
+        ));
     }
 
     pub fn enqueue_touch_frecency(&self, dir_path: String) {

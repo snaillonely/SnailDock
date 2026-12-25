@@ -22,7 +22,7 @@ const SUB_PHRASES: &str = " local agent| agent running| agents running| subagent
 const BG_PHRASES: &str = " background task| background shell| background terminal running| background terminals running| bash running| bashes running| running task";
 const BG_DONE: &str =
     " done| finished| completed| failed| exited| stopped| killed| canceled| cancelled| daemon";
-const LIVE_CUES: &str = "working|thinking|running|compacting|booting|waiting|searching|reading|editing|generating|s •|s ·";
+const LIVE_CUES: &str = "working|thinking|running|compacting|booting|waiting|searching|reading|editing|generating|generation|writing|analyzing|executing|checking|building|testing|step |steps |s •|s ·";
 
 fn any_in(s: &str, p: &str) -> bool {
     p.split('|').any(|x| s.contains(x))
@@ -43,9 +43,12 @@ pub(crate) fn inspect_pty_screen_signals_cached(
     eff_kind: AgentKind,
     pty: &PtyTerminal,
 ) -> PtyScreenSignals {
-    type PtySignalCache = HashMap<(String, AgentKind), (u64, PtyScreenSignals)>;
+    type PtySignalCache = HashMap<(String, AgentKind), ((usize, u64), PtyScreenSignals)>;
     static CACHE: OnceLock<Mutex<PtySignalCache>> = OnceLock::new();
-    let (ver, key) = (pty.version(), (session_id.to_string(), eff_kind));
+    let (ver, key) = (
+        (std::ptr::from_ref(pty) as usize, pty.version()),
+        (session_id.to_string(), eff_kind),
+    );
     let cache = CACHE.get_or_init(Default::default);
     if let Some((_, sig)) = cache.lock().get(&key).filter(|(v, _)| *v == ver) {
         return sig.clone();
@@ -334,11 +337,63 @@ pub fn detect_pty_active_bg_task_count(kind: AgentKind, screen_lines: &[String])
     }
 }
 
+fn is_braille_spinner(c: char) -> bool {
+    ('\u{2801}'..='\u{28FF}').contains(&c)
+}
+
+fn is_checklist_or_rule_line(raw: &str, t: &str, lc: &str) -> bool {
+    if t.chars().all(|c| "─━═╌┄╭╮╰╯┌┐└┘├┤┬┴┼ ".contains(c)) {
+        return true;
+    }
+    if any_pfx(
+        lc,
+        "○ thought for |▸ thought for |● ran |● explored |● edited ",
+    ) {
+        return false;
+    }
+    raw.starts_with("    ")
+        || t.chars()
+            .next()
+            .is_some_and(|c| "└├│✓✔●○◦▸▾⋮".contains(c))
+}
+
+fn is_live_braille_status(t: &str) -> bool {
+    let Some(first) = t.chars().next().filter(|&c| is_braille_spinner(c)) else {
+        return false;
+    };
+    let rest = t[first.len_utf8()..]
+        .trim_start_matches(is_braille_spinner)
+        .trim_start();
+    if rest.is_empty() {
+        return false;
+    }
+    let rlc = rest.to_ascii_lowercase();
+    let has_steps = rlc.split_once(" steps").is_some_and(|(lhs, _)| {
+        lhs.split_once('/').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+        })
+    });
+    has_steps || rest.contains("...") || rest.contains('…') || any_in(&rlc, LIVE_CUES)
+}
+
 fn detect_working_cue_only(kind: AgentKind, ls: &[String]) -> bool {
-    ls.iter().rev().any(|raw| {
+    let (mut saw_prompt, mut past_prior_prompt, mut prose_above_prompt) = (false, false, 0usize);
+    for raw in ls.iter().rev() {
         let t = raw.trim();
-        if t.is_empty() || t.starts_with(['›', '>', '$', '%']) {
-            return false;
+        if t.is_empty() {
+            continue;
+        }
+        let inner = t.trim_start_matches(['│', '┃', '║']).trim_start();
+        if inner.starts_with(['›', '>', '❯', '$', '%']) {
+            if !saw_prompt {
+                saw_prompt = true;
+            } else {
+                past_prior_prompt = true;
+            }
+            continue;
         }
         let lc = t.to_ascii_lowercase();
         let intr = lc.contains("esc to interrupt")
@@ -346,9 +401,19 @@ fn detect_working_cue_only(kind: AgentKind, ls: &[String]) -> bool {
         let cb = t
             .chars()
             .next()
-            .is_some_and(|c| c == '•' || c == '◦' || ('\u{2800}'..='\u{28FF}').contains(&c));
-        intr || (kind == AgentKind::Codex && cb && any_in(&lc, "working (|thinking (|compacting ("))
-    })
+            .is_some_and(|c| c == '•' || c == '◦' || is_braille_spinner(c));
+        let codex_cb =
+            kind == AgentKind::Codex && cb && any_in(&lc, "working (|thinking (|compacting (");
+        let braille_live =
+            !past_prior_prompt && prose_above_prompt <= 2 && is_live_braille_status(t);
+        if intr || codex_cb || braille_live {
+            return true;
+        }
+        if saw_prompt && !is_checklist_or_rule_line(raw, t, &lc) {
+            prose_above_prompt += 1;
+        }
+    }
+    false
 }
 
 pub fn detect_pty_active_working_signal(kind: AgentKind, screen_lines: &[String]) -> bool {

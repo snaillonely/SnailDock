@@ -16,6 +16,4 @@ snaildock-runtime.workspace = true
 snaildock-sys.workspace = true
 snaildock-ui.workspace = true
 parking_lot.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 uuid.workspace = true

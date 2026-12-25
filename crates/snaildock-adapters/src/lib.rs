@@ -1104,4 +1104,135 @@ mod tests {
                 .is_empty());
         });
     }
+
+    #[test]
+    fn agy_subagent_isolation_lazy_full_birthtime_and_canceled_error_completion() {
+        let d = td("agy-sub-iso");
+        let agy_r = d.0.join("agy-home");
+        let agy_s = agy_r.to_string_lossy().into_owned();
+        let now = Local::now().timestamp();
+        let ts_s = |s| DateTime::from_timestamp(s, 0).unwrap().to_rfc3339();
+        let t_old = ts_s(now - 20);
+        let t_now = ts_s(now);
+
+        // 1) Parent transcript spawns plural subagents; subagent transcript starts with SYSTEM_MESSAGE
+        //    or non-USER_EXPLICIT USER_INPUT and must be flagged `is_subagent_transcript` so unbound
+        //    idle sessions never steal it.
+        let parent_id = "11111111-1111-1111-1111-111111111111";
+        let sub_id_1 = "22222222-2222-2222-2222-222222222222";
+        let sub_id_2 = "33333333-3333-3333-3333-333333333333";
+        let parent_p = agy_log(
+            &agy_r,
+            parent_id,
+            "transcript.jsonl",
+            &format!(
+                concat!(
+                    "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{0}\",\"content\":\"<USER_REQUEST>\\nBug 修复\\n</USER_REQUEST>\"}}\n",
+                    "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"tool_calls\":[{{\"name\":\"invoke_subagent\",\"args\":{{}}}}]}}\n",
+                    "{{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{0}\",\"content\":\"Created the following subagents:\\n{{\\\"conversationId\\\": \\\"{1}\\\"}}\\n{{\\\"conversationId\\\": \\\"{2}\\\"}}\"}}\n"
+                ),
+                t_old, sub_id_1, sub_id_2
+            ),
+        );
+        let sub1_p = agy_log(
+            &agy_r,
+            sub_id_1,
+            "transcript.jsonl",
+            &format!(
+                concat!(
+                    "{{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"created_at\":\"{0}\",\"content\":\"[Message] sender={1} content=Inspect files\"}}\n",
+                    "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{}}}}]}}\n"
+                ),
+                t_now, parent_id
+            ),
+        );
+        let sub2_p = agy_log(
+            &agy_r,
+            sub_id_2,
+            "transcript.jsonl",
+            &format!(
+                concat!(
+                    "{{\"step_index\":0,\"source\":\"USER_IMPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{0}\",\"content\":\"<SYSTEM_MESSAGE>\\nsubagent brief\\n</SYSTEM_MESSAGE>\"}}\n",
+                    "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"model\":\"gemini-4-carbon-high\",\"tool_calls\":[{{\"name\":\"read_file\",\"args\":{{}}}}]}}\n"
+                ),
+                t_now
+            ),
+        );
+        let pt = parse_live_telemetry_from_file(Agy, &parent_p).unwrap();
+        let st1 = parse_live_telemetry_from_file(Agy, &sub1_p).unwrap();
+        let st2 = parse_live_telemetry_from_file(Agy, &sub2_p).unwrap();
+        eq!(
+            pt.subagent_session_ids => vec![sub_id_1.to_string(), sub_id_2.to_string()];
+            (pt.is_subagent_transcript, pt.prompt_count) => (false, 1);
+            (st1.is_subagent_transcript, st1.prompt_count, st1.title.as_deref()) => (true, 0, None);
+            (st2.is_subagent_transcript, st2.prompt_count, st2.title.as_deref()) => (true, 0, None)
+        );
+
+        let home = d.0.join("home");
+        with_home(&home, None, || {
+            let excl = HashSet::from([parent_id.to_string()]);
+            let claimed = HashSet::from([parent_id.to_string()]);
+            assert!(
+                probe!(Agy, "/tmp/proj", &agy_s; excl, claimed, HashMap::new(), now - 5).is_none()
+            );
+
+            // 2) Lazy creation of `transcript_full.jsonl` after `max_birth` must NOT let an older
+            //    conversation escape baseline exclusion when `brain/<id>` & `transcript.jsonl` existed earlier.
+            let old_lazy_id = "44444444-4444-4444-4444-444444444444";
+            let _ = agy_log(
+                &agy_r,
+                old_lazy_id,
+                "transcript.jsonl",
+                &format!(
+                    "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{t_old}\",\"content\":\"Old running session\"}}\n"
+                ),
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            let spawn_cutoff = SystemTime::now();
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = agy_log(
+                &agy_r,
+                old_lazy_id,
+                "transcript_full.jsonl",
+                &format!(
+                    "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{t_old}\",\"content\":\"Old running session\"}}\n{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{t_now}\",\"tool_calls\":[{{\"name\":\"run_command\"}}]}}\n"
+                ),
+            );
+            let base = snapshot_existing_native_id_mtimes_with_birthtime(
+                Agy,
+                "/tmp/proj",
+                Some(&agy_s),
+                None,
+                Some(spawn_cutoff),
+            );
+            assert!(base.contains_key(old_lazy_id));
+        });
+
+        // 3) Canceled tool execution (`GENERIC` status CANCELED) and `ERROR_MESSAGE` mark turn done.
+        let cancel_id = "55555555-5555-5555-5555-555555555555";
+        let cancel_p = agy_log(
+            &agy_r,
+            cancel_id,
+            "transcript.jsonl",
+            &format!(
+                concat!(
+                    "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"{0}\",\"content\":\"Run check\"}}\n",
+                    "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{0}\",\"tool_calls\":[{{\"name\":\"run_command\"}}]}}\n",
+                    "{{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"CANCELED\",\"created_at\":\"{0}\",\"content\":\"Interrupted\"}}\n"
+                ),
+                t_now
+            ),
+        );
+        let tc = parse_live_telemetry_from_file(Agy, &cancel_p).unwrap();
+        ok!(tc.last_event_is_done; tc.last_tool_name.is_none());
+
+        append(
+            &cancel_p,
+            &format!(
+                "{{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{t_now}\",\"tool_calls\":[{{\"name\":\"run_command\"}}]}}\n{{\"step_index\":4,\"type\":\"ERROR_MESSAGE\",\"created_at\":\"{t_now}\",\"content\":\"API error\"}}\n"
+            ),
+        );
+        let te = parse_live_telemetry_from_file(Agy, &cancel_p).unwrap();
+        ok!(te.last_event_is_done; te.last_tool_name.is_none());
+    }
 }

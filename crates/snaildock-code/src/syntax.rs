@@ -9,8 +9,10 @@ use parking_lot::Mutex;
 use syntect::highlighting::{HighlightState, Highlighter, ScopeSelectors, ThemeSet};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use tree_sitter::{
-    InputEdit, Language, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
+    InputEdit, Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree,
 };
+#[cfg(test)]
+use tree_sitter::Point;
 
 use crate::language::{LanguageId, LanguageRegistry};
 use crate::model::{
@@ -182,16 +184,8 @@ pub struct IncrementalParseState {
     tree: Tree,
 }
 
-/// Request payload for full or incremental syntax analysis.
-pub struct AnalysisRequest<'a> {
-    pub snapshot: &'a SourceSnapshot,
-    pub language: LanguageId,
-    pub budget: ResourceBudget,
-    /// Optional prior parse state + matching `InputEdit` sequence for incremental re-parsing.
-    pub incremental: Option<(&'a mut IncrementalParseState, &'a [InputEdit])>,
-}
-
 /// Build a `tree_sitter::InputEdit` from pre/post snapshots and a single byte-range edit.
+#[cfg(test)]
 pub fn build_input_edit(
     old_lines: &LineIndex,
     new_lines: &LineIndex,
@@ -1097,7 +1091,6 @@ fn collect_symbols(
                 start_line: node.start_position().row,
                 container,
                 depth,
-                uncertain: node.has_error(),
             });
             current_container = Some(id);
             next_depth = depth + 1;

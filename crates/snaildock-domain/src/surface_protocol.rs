@@ -16,10 +16,7 @@ pub const SHELL_DEFAULT_CAPS: &str =
 pub const SECTION_WINDOWS_LAYOUT: u16 = 1;
 pub const SECTION_COMPOSER_DRAFTS: u16 = 2;
 pub const SECTION_TERMINAL_SCROLLS: u16 = 3;
-pub const SECTION_MATRIX_STATE: u16 = 4;
 pub const SECTION_DECK_DRAFTS: u16 = 5;
-pub const SECTION_MODALS_SEARCH: u16 = 6;
-pub const SECTION_WEBVIEW_SLOTS: u16 = 7;
 pub const SECTION_DOCUMENT_WORKBENCH_V2: u16 = 8;
 
 /// Align physical surface dimensions up to 128px buckets to avoid reallocating GPU IOSurfaces
@@ -161,9 +158,6 @@ pub enum ShellControlRequest {
         tx_id: Option<String>,
         #[serde(default)]
         target_app: Option<String>,
-    },
-    QueryTransaction {
-        tx_id: String,
     },
 }
 
@@ -575,12 +569,6 @@ pub enum RemoteInputEvent {
     FocusChanged {
         active: bool,
     },
-    HoverChanged {
-        hovered: bool,
-    },
-    AppearanceChanged {
-        dark: bool,
-    },
     FullscreenChanged {
         fullscreen: bool,
         borderless: bool,
@@ -677,9 +665,6 @@ pub enum ShellToWorker {
     WindowOpened {
         request_id: u64,
         descriptor: RemoteWindowDescriptor,
-    },
-    WindowClosed {
-        window_id: u64,
     },
     FreezeAndExportHandoff {
         last_input_seq: u64,
@@ -781,10 +766,6 @@ pub enum WorkerToShell {
         mono_ms: u64,
         frame_count: u64,
         generation_id: u64,
-    },
-    RequestHotUpgrade {
-        release_dir: String,
-        manifest: ReleaseManifestV2,
     },
     RequestQuit,
     SetMenus {

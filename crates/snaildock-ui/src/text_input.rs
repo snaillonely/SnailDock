@@ -11,7 +11,6 @@ use gpui::{
 };
 use ropey::Rope;
 
-use crate::diff_render::MAX_RENDER_LINE_CHARS;
 use crate::theme::{hex_with_alpha as ha, ThemePalette};
 use crate::ui_kit::{hstack, pick, UiExt};
 
@@ -423,7 +422,8 @@ impl TextInputBuffer {
         (self.cursor, self.anchor) = (c, (a != c).then_some(a));
     }
 
-    pub fn select_line(&mut self, l: usize) {
+    #[cfg(test)]
+    pub(crate) fn select_line(&mut self, l: usize) {
         self.set_cursor_line_col(l, 0, false);
         let (a, b) = self.current_line_bounds();
         self.set_selection_and_cursor(a, b);
@@ -541,20 +541,8 @@ impl TextInputBuffer {
         true
     }
 
-    pub fn line_col_from_pixel_x(&self, l: usize, rx: f32, fs: f32, cw: f32) -> usize {
-        let (line_str, _, _) = self.text.line_prefix_and_start(l, MAX_RENDER_LINE_CHARS);
-        let (mut acc, mut col) = (0.0f32, 0usize);
-        for ch in line_str.chars() {
-            let w = pick((ch as u32) > 0x2E80, fs * 1.02, cw);
-            if rx < acc + w * 0.55 {
-                return col;
-            }
-            (acc, col) = (acc + w, col + 1);
-        }
-        col
-    }
-
-    pub fn select_word_at_line_col(&mut self, target_line: usize, target_col: usize) {
+    #[cfg(test)]
+    pub(crate) fn select_word_at_line_col(&mut self, target_line: usize, target_col: usize) {
         self.set_cursor_line_col(target_line, target_col, false);
         let total = self.char_len();
         if total == 0 {

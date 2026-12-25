@@ -296,8 +296,6 @@ pub struct Symbol {
     pub start_line: usize,
     pub container: Option<u64>,
     pub depth: usize,
-    /// True when the CST subtree contained syntax errors so scope accuracy is reduced.
-    pub uncertain: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,28 +322,6 @@ impl SymbolIndex {
             .iter()
             .filter(|s| s.declaration.contains_inclusive(byte))
             .min_by_key(|s| s.declaration.len())
-    }
-
-    pub fn next_symbol(&self, after_byte: usize) -> Option<&Symbol> {
-        self.symbols.iter().find(|s| s.selection.start > after_byte)
-    }
-
-    pub fn prev_symbol(&self, before_byte: usize) -> Option<&Symbol> {
-        self.symbols
-            .iter()
-            .rev()
-            .find(|s| s.selection.start < before_byte)
-    }
-
-    pub fn filter(&self, query: &str) -> Vec<&Symbol> {
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return self.symbols.iter().collect();
-        }
-        self.symbols
-            .iter()
-            .filter(|s| s.name.to_ascii_lowercase().contains(&q))
-            .collect()
     }
 
     pub fn approx_bytes(&self) -> usize {

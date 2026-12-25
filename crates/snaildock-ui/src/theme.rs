@@ -629,13 +629,6 @@ fn refresh_cache_from_dir(cache: &mut ThemeCache, dir: &Path, force: bool) {
     }
 }
 
-/// Force-reload all user theme overrides from `<app_data_dir>/themes/`.
-pub fn reload_user_themes() {
-    let lock = THEME_CACHE.get_or_init(init_theme_cache);
-    let mut cache = lock.write();
-    refresh_cache_from_dir(&mut cache, &user_themes_dir(), true);
-}
-
 impl ThemePalette {
     /// Parse a theme from its base JSON string and an optional partial JSON override string.
     pub fn from_json_with_override(
@@ -662,16 +655,12 @@ impl ThemePalette {
     }
 
     /// Load a theme applying any valid `<theme-id>.json` override found in `dir` (falls back cleanly).
-    pub fn load_with_overrides_dir(theme: ThemeId, dir: &Path) -> Self {
-        let fallback = Self::for_theme_embedded(theme);
-        let Some((path, _)) = find_override_file(dir, theme) else {
-            return fallback;
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return fallback;
-        };
-        Self::from_json_with_override(theme, embedded_theme_json(theme), Some(&text))
-            .unwrap_or(fallback)
+    #[cfg(test)]
+    pub(crate) fn load_with_overrides_dir(theme: ThemeId, dir: &Path) -> Self {
+        let mut cache = init_theme_cache().into_inner();
+        refresh_cache_from_dir(&mut cache, dir, true);
+        let _ = cache.last_check.elapsed();
+        cache.resolved[theme_index(theme)]
     }
 
     /// Resolve the active `ThemePalette` for `theme` (embedded JSON + live `<data_dir>/themes/` override).

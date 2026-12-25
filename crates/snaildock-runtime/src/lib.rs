@@ -1,6 +1,5 @@
 pub mod cored_client;
 mod ctl_runtime;
-pub mod draft_locks;
 mod git_files;
 mod handoff;
 pub mod orchestration;
@@ -18,11 +17,6 @@ pub use cored_client::{
     CoredClient, CoredPingDetails,
 };
 pub use ctl_runtime::{PrApproveBgJob, PrApproveBgOutcome, PrApproveCleanupTask};
-pub use draft_locks::{
-    canonical_draft_key, has_any_draft_lock_under, is_draft_locked_by_other,
-    list_draft_locks_under, release_all_draft_locks_for_window, release_draft_lock,
-    try_acquire_draft_lock, DraftLockTable,
-};
 pub use git_files::{
     attribute_review_git_changes, build_review_send_back_prompt, classify_file, classify_file_kind,
     classify_file_with_is_dir, evaluate_review_send_back_guard, execute_pr_approve_git_bg,
@@ -64,13 +58,11 @@ pub use snaildock_sys::{
     ReleaseSlotStore, ShellAutoRelaunchAttempt, ShellRelaunchState,
 };
 pub use updater::{
-    check_remote_hot_update, check_remote_hot_update_with_proxy, compare_semver,
-    discover_local_staging_app, download_and_stage_remote_update_verified,
-    download_and_stage_remote_update_verified_with_options, fetch_github_latest_release,
-    fetch_remote_update_manifest, is_dev_local_update_enabled, parse_release_manifest_v2_verified,
-    resolved_update_repo, select_preferred_hot_update, stage_immutable_release_slot_from_app,
+    check_remote_hot_update_with_proxy, compare_semver, discover_local_staging_app,
+    download_and_stage_remote_update_verified_with_options, is_dev_local_update_enabled,
+    parse_release_manifest_v2_verified, resolved_update_repo, select_preferred_hot_update,
     stage_immutable_release_slot_with_signed_manifest, validate_sha256_hex, AvailableHotUpdate,
-    UpdateManifest, UpdateProxy, DEFAULT_GITHUB_UPDATE_REPO,
+    UpdateProxy, DEFAULT_GITHUB_UPDATE_REPO,
 };
 pub use worktree::{
     build_readonly_repo_sandbox_profile, create_managed_worktree,
@@ -344,6 +336,37 @@ fn non_blank(s: Option<&str>) -> Option<&str> {
 }
 fn has_newline(b: &[u8]) -> bool {
     b.iter().any(|&c| c == b'\r' || c == b'\n')
+}
+fn has_submit_enter(bytes: &[u8]) -> bool {
+    let (mut i, mut pasted) = (0usize, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            let rem = &bytes[i..];
+            if rem.starts_with(b"\x1b[200~") || rem.starts_with(b"\x1b[201~") {
+                pasted = rem[4] == b'0';
+                i += 6;
+            } else if !pasted && rem.starts_with(b"\x1b[13u") {
+                return true;
+            } else if !pasted && matches!(bytes.get(i + 1), Some(b'\r' | b'\n')) {
+                i += 2;
+            } else if !pasted && bytes.get(i + 1) == Some(&b'[') {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if !pasted && matches!(b, b'\r' | b'\n') {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 fn doc_parent_info(s: &ManagedSession) -> (Option<String>, Option<AgentKind>, Option<String>) {
     s.handoff_doc_path
@@ -1471,13 +1494,30 @@ impl SnailDockCoordinator {
                 .is_none()
                 .then(|| pending_baseline_registry().lock().get(&s.id).cloned())
                 .flatten();
+            let submit_ts = last_session_user_submit_epoch(&s.id);
+            let recent_submit =
+                submit_ts > 0 && Local::now().timestamp().saturating_sub(submit_ts) <= 120;
+            let pty_active_hint = scr_act
+                || recent_submit
+                || s.state.is_running()
+                || matches!(s.state, SessionState::WaitingApproval(_));
+            let can_auto_bind_transcript = s.agent_kind == AgentKind::Shell
+                || submit_ts > 0
+                || !s.prompts.is_empty()
+                || s.pending_initial_paste.is_some()
+                || s.pending_initial_submit.is_some()
+                || scr_act
+                || (s.native_session_id.is_none()
+                    && (s.state.is_running()
+                        || matches!(s.state, SessionState::WaitingApproval(_))));
             specs.push(BgSessionProbeSpec {
                 session_id: s.id.clone(),
                 pty_pid,
                 pty_exited,
-                pty_active_hint: scr_act
-                    || s.state.is_running()
-                    || matches!(s.state, SessionState::WaitingApproval(_)),
+                pty_active_hint,
+                can_auto_bind_transcript,
+                has_prior_prompts: !s.prompts.is_empty(),
+                explicit_resume: s.explicit_resume,
                 eff_kind: (eff != AgentKind::Shell).then_some(eff),
                 is_shell_origin: s.agent_kind == AgentKind::Shell,
                 project_path: proj_path,
@@ -1486,7 +1526,7 @@ impl SnailDockCoordinator {
                 excluded_native_ids: s.excluded_native_ids.clone(),
                 shell_baseline_mtimes: s.shell_baseline_mtimes.clone(),
                 pending_baseline: pb,
-                last_user_submit_epoch: last_session_user_submit_epoch(&s.id),
+                last_user_submit_epoch: submit_ts,
                 created_at: s.created_at,
             });
         }
@@ -2328,9 +2368,17 @@ impl SnailDockCoordinator {
             cr,
             now,
         );
+        let had_initial_prompt = prompt.is_some();
+        let is_restored_spawn = ro.preserved_created_at.is_some();
         s.native_session_id = resume_native_id;
+        s.explicit_resume = s.native_session_id.is_some() && !is_restored_spawn;
         s.account_id = account_id;
         s.state = init_st;
+        if had_initial_prompt {
+            update_session_input_guard_fast(&sid, "", false, Some(now));
+        } else {
+            s.process_started_at = now;
+        }
         s.dormant_cwd = ro.initial_cwd;
         s.worktree_id = ro.worktree_id;
         s.work_root_override = ro
@@ -3739,7 +3787,7 @@ impl SnailDockCoordinator {
             }
             (s.id.clone(), s.input_line_buf.clone(), s.ime_composing)
         });
-        let sub = has_newline(bytes).then_some(now);
+        let sub = has_submit_enter(bytes).then_some(now);
         if let Some((sid, b, ime)) = mir {
             update_session_input_guard_fast(&sid, &b, ime, sub);
         }
@@ -3781,7 +3829,7 @@ impl SnailDockCoordinator {
             s.ime_composing,
             s.effective_agent_kind().short_name().into(),
         );
-        let sub = (rec_sub && has_newline(text.as_bytes())).then_some(now);
+        let sub = (rec_sub && !br && has_newline(text.as_bytes())).then_some(now);
         update_session_input_guard_fast(&id, &b, ime, sub);
         Some(name)
     }

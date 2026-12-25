@@ -411,13 +411,6 @@ pub fn probe_macos_permissions_detailed() -> MacOsPermissionsReport {
     }
 }
 
-pub fn macos_is_application_active() -> bool {
-    if crate::is_remote_worker_mode() {
-        return true;
-    }
-    MainThreadMarker::new().is_none_or(|m| app(m).isActive())
-}
-
 pub fn macos_prefers_reduced_motion() -> bool {
     if crate::is_remote_worker_mode() {
         return false;

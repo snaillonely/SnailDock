@@ -109,11 +109,7 @@ def_struct! {
     pub struct DispatchPlanInput { String: summary; #[serde(default = "default_concurrency")] usize: max_concurrent_workers; Vec<DispatchStepInput>: steps; }
     plain #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CtlRequest {
-        u32: protocol_version;
         #[serde(default)] Option<String>: caller_token;
-        Option<String>: caller_session_id;
-        u32: caller_depth;
-        Option<String>: caller_run_id, caller_step_id;
         CtlCommand: command;
     }
     plain #[derive(Debug, Clone, Serialize, Deserialize)]

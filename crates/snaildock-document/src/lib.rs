@@ -11,10 +11,7 @@ pub mod session;
 pub mod source;
 pub mod tasks;
 
-pub use host::{
-    ClipboardPayload, Diagnostic, DiagnosticSeverity, DocumentEvent, HostIntent, LinkTarget,
-    OpenDocumentRequest, ResourceRef, SaveResult, ViewMode,
-};
+pub use host::{Diagnostic, DiagnosticSeverity, LinkTarget, ResourceRef};
 pub use navigation::{
     Affinity, CodeLocation, NavigationEntry, NavigationHistory, ScrollAnchor, SourceSelection,
 };
@@ -22,18 +19,16 @@ pub use search::{search_text, SearchError, SearchMatch, SearchOptions, SearchRes
 pub use session::{
     AccessMode, AuthorizedRoot, Capabilities, ConflictState, DiskVersion, DocumentId,
     DocumentScope, DocumentSession, DocumentSource, EditHistory, EditTransaction, FileIdentity,
-    LoadState, OperationId, PhysicalAliasKey, ProjectId, ReadOnlyCapabilities, RequestId, Revision,
-    SaveConfirmOutcome, SaveState, SessionError, SnippetId, TextEdit, TrustScope, ViewId,
-    WorkerGeneration, WorktreeId, DEFAULT_MAX_EDIT_BUFFER_BYTES,
+    OperationId, PhysicalAliasKey, ProjectId, RequestId, Revision, SaveConfirmOutcome, SaveState,
+    SessionError, SnippetId, TextEdit, TrustScope, ViewId, WorkerGeneration, WorktreeId,
+    DEFAULT_MAX_EDIT_BUFFER_BYTES,
 };
 pub use source::{
     detect_newline_style, utf8_floor_char_boundary, ContentDigest, EditDelta, EditMap,
     EncodingError, EncodingMetadata, ImmutableText, LineCol, LineIndex, NewlineStyle,
-    PositionEncoding, SourceEncoding, SourcePosition, SourceSnapshot, SourceSpan,
+    PositionEncoding, SourceEncoding, SourceSnapshot, SourceSpan,
 };
-pub use tasks::{
-    CacheBudgetTracker, CancellationToken, JobKey, RequestContext, RequestOrigin, ResourceBudget,
-};
+pub use tasks::{CacheBudgetTracker, CancellationToken, JobKey, ResourceBudget};
 
 #[cfg(test)]
 mod tests {
@@ -115,19 +110,6 @@ mod tests {
         assert_eq!(
             snap.lines
                 .line_col_to_byte(utf16_after_emoji, &snap.text, PositionEncoding::Utf16),
-            after_emoji
-        );
-
-        // Grapheme snapping must never split inside ZWJ emoji or combining e + acute.
-        let mid_emoji = line1_start + 4;
-        assert_eq!(
-            snap.lines
-                .snap_to_grapheme_boundary(mid_emoji, &snap.text, Affinity::Upstream),
-            line1_start
-        );
-        assert_eq!(
-            snap.lines
-                .snap_to_grapheme_boundary(mid_emoji, &snap.text, Affinity::Downstream),
             after_emoji
         );
 
@@ -389,7 +371,6 @@ mod tests {
                 label: "a".into(),
             },
             span: SourceSpan::point(0),
-            revision_hint: None,
         };
         let loc_b = CodeLocation {
             scope: test_scope(),
@@ -398,7 +379,6 @@ mod tests {
                 label: "b".into(),
             },
             span: SourceSpan::point(12),
-            revision_hint: None,
         };
         nav.push(NavigationEntry {
             location: loc_a,

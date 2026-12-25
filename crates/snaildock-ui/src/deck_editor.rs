@@ -42,26 +42,12 @@ macro_rules! deck_doc_structs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeckSaveError {
-    InDiffMode,
-    NotMarkdown,
     ReadOnly(S),
     NoActiveDraft,
-    TargetMismatch,
     BufferLimitExceeded,
     FileDeleted,
     ExternalConflict,
     Io(S),
-}
-impl DeckSaveError {
-    pub fn i18n_key(&self) -> &'static str {
-        match self {
-            Self::ReadOnly(_) => "deck.editor.statusReadOnly",
-            Self::BufferLimitExceeded => "deck.editor.limitExceeded",
-            Self::FileDeleted => ERR_DEL,
-            Self::ExternalConflict => "deck.editor.conflictMessage",
-            _ => "deck.editor.saveErrorMessage",
-        }
-    }
 }
 
 deck_doc_structs!(
@@ -70,8 +56,8 @@ deck_doc_structs!(
     selected_full_path: Option<PathBuf> = None, selected_kind: K = K::Code,
     file_content: S = S::new(), editor_buf: TextInputBuffer = TextInputBuffer::new_multiline(""),
     selected_lines: Option<(usize, usize)> = None, disk_mtime_ns: i64 = 0,
-    disk_snapshot: Option<Vec<u8>> = None, draft_path: Option<PathBuf> = None,
-    dirty: bool = false, external_conflict: bool = false, readonly_reason: Option<S> = None,
+    draft_path: Option<PathBuf> = None, dirty: bool = false,
+    external_conflict: bool = false, readonly_reason: Option<S> = None,
     save_error: Option<S> = None, pending_unsaved_action: Option<Act> = None,
 );
 
@@ -132,12 +118,6 @@ impl<'a> DeckDocMut<'a> {
         *self.disk_mtime_ns > 0 && c > 0 && c != *self.disk_mtime_ns
     }
 
-    fn io_err(&mut self, e: std::io::Error) -> E {
-        let s = e.to_string();
-        *self.save_error = Some(s.clone());
-        E::Io(s)
-    }
-
     fn set_doc(&mut self, dk: (bool, K), rel: Option<S>, full: Option<PathBuf>, text: S) {
         (
             *self.viewing_diff,
@@ -145,12 +125,7 @@ impl<'a> DeckDocMut<'a> {
             *self.selected_rel_path,
             *self.selected_full_path,
         ) = (dk.0, dk.1, rel, full);
-        (
-            *self.file_content,
-            *self.selected_lines,
-            *self.disk_mtime_ns,
-            *self.disk_snapshot,
-        ) = (text, None, 0, None);
+        (*self.file_content, *self.selected_lines, *self.disk_mtime_ns) = (text, None, 0);
         (*self.draft_path, *self.readonly_reason) = (None, None);
         self.clr_d();
     }
@@ -205,11 +180,6 @@ impl<'a> DeckDocMut<'a> {
         true
     }
 
-    pub fn handle_cmd_s(&mut self, in_deck: bool) -> Option<Result<(), E>> {
-        let ed = matches!(*self.preview_mode, Pm::Raw | Pm::Edit | Pm::Split);
-        (in_deck && self.is_md() && ed).then(|| self.save_markdown(false))
-    }
-
     pub fn poll_external_disk_change(&mut self, root: Option<&Path>, note: &str) -> bool {
         let Some(fp) = self.is_md().then(|| self.draft_path.clone()).flatten() else {
             return false;
@@ -237,84 +207,6 @@ impl<'a> DeckDocMut<'a> {
         true
     }
 
-    pub fn save_markdown(&mut self, force_overwrite: bool) -> Result<(), E> {
-        if *self.viewing_diff || *self.mode != DeckMode::Files {
-            return Err(E::InDiffMode);
-        }
-        if *self.selected_kind != K::Markdown {
-            return Err(E::NotMarkdown);
-        }
-        if let Some(r) = self.readonly_reason.clone() {
-            return Err(E::ReadOnly(r));
-        }
-        let (dp, content) = (
-            self.draft_path.clone().ok_or(E::NoActiveDraft)?,
-            self.editor_buf.as_str().to_string(),
-        );
-        if self.selected_full_path.as_ref() != Some(&dp) {
-            return Err(E::TargetMismatch);
-        }
-        if content.len() > MAX_BUF {
-            return Err(E::BufferLimitExceeded);
-        }
-        if !force_overwrite {
-            match fs::metadata(&dp) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(self.mark_del()),
-                Err(e) => return Err(self.io_err(e)),
-                Ok(m) if !m.is_file() => {
-                    *self.readonly_reason = Some(RO_NR.into());
-                    return Err(E::ReadOnly(RO_NR.into()));
-                }
-                Ok(_) => {}
-            }
-            let bchg = self.disk_snapshot.as_deref().is_some_and(|s| {
-                let mut b = Vec::with_capacity(s.len().min(MAX_ED + 1));
-                fs::File::open(&dp)
-                    .and_then(|f| f.take(MAX_ED as u64 + 1).read_to_end(&mut b))
-                    .is_ok()
-                    && (b.len() > MAX_ED || s != b.as_slice())
-            });
-            if self.mt_chg(&dp) || bchg {
-                (*self.external_conflict, *self.save_error) = (true, None);
-                return Err(E::ExternalConflict);
-            }
-        }
-        let prev_perms = match fs::metadata(&dp) {
-            Ok(m) if m.permissions().readonly() => {
-                return Err(self.io_err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "file is read-only",
-                )));
-            }
-            Ok(m) => Some(m.permissions()),
-            Err(_) => None,
-        };
-        snaildock_platform::write_atomic(&dp, content.as_bytes()).map_err(|e| {
-            let io_err = e
-                .downcast::<std::io::Error>()
-                .unwrap_or_else(std::io::Error::other);
-            self.io_err(io_err)
-        })?;
-        if let Some(perms) = prev_perms {
-            let _ = fs::set_permissions(&dp, perms);
-        }
-        (*self.file_content, *self.disk_mtime_ns, *self.disk_snapshot) = (
-            content.clone(),
-            file_mtime_ns(&dp),
-            Some(content.into_bytes()),
-        );
-        self.clr_d();
-        Ok(())
-    }
-
-    pub fn resolve_unsaved_action(&mut self, save_first: bool) -> Result<Option<Act>, E> {
-        if save_first {
-            self.save_markdown(false)?;
-        } else {
-            self.clr_d();
-        }
-        Ok(self.pending_unsaved_action.take())
-    }
     pub fn open_file(&mut self, root: Option<&Path>, fp: PathBuf, note: &str) -> (S, K) {
         use FilePreviewKind::*;
         let rel = root.and_then(|r| fp.strip_prefix(r).ok()).unwrap_or(&fp);
@@ -337,7 +229,7 @@ impl<'a> DeckDocMut<'a> {
             (len > MAX_PV, RO_TR),
             (len > MAX_ED, RO_LG),
         ]);
-        let (mut snap, dp) = (None, fp.display());
+        let dp = fp.display();
         let text = if !reg {
             format!("(非普通文件，跳过读取: {dp})")
         } else if matches!(kind, Binary | Image | Video | Audio | Pdf) {
@@ -360,13 +252,11 @@ impl<'a> DeckDocMut<'a> {
                     ];
                     ro = ro.or_else(|| ro_any(&post));
                     let s = S::from_utf8_lossy(sl);
-                    let out = if tr {
+                    if tr {
                         format!("{s}\n\n{note}")
                     } else {
                         s.into_owned()
-                    };
-                    snap = (kind == Markdown && ro.is_none()).then_some(b);
-                    out
+                    }
                 }
                 Err(e) => {
                     ro.get_or_insert_with(|| RO_PM.into());
@@ -381,7 +271,7 @@ impl<'a> DeckDocMut<'a> {
         self.editor_buf.set_max_bytes(Some(MAX_BUF));
         self.editor_buf.set_text(text);
         self.editor_buf.set_cursor_line_col(0, 0, false);
-        (*self.disk_mtime_ns, *self.disk_snapshot) = (mt, snap);
+        *self.disk_mtime_ns = mt;
         (*self.draft_path, *self.readonly_reason) = (draft, ro);
         *self.preview_mode = pick(rend, Pm::Rendered, Pm::Raw);
         (rel, kind)
@@ -391,7 +281,6 @@ impl<'a> DeckDocMut<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn wr(p: &Path, b: impl AsRef<[u8]>) {
@@ -425,14 +314,10 @@ mod tests {
             (self.preview_mode, self.file_content, self.dirty) = (Pm::Edit, s.into(), true);
             self.editor_buf.set_text(s);
         }
-
-        fn cmd(&mut self) -> Option<Result<(), E>> {
-            self.as_mut().handle_cmd_s(true)
-        }
     }
 
     #[test]
-    fn deck_editor_draft_diff_conflict_and_save_lifecycle() {
+    fn deck_editor_draft_diff_and_external_change_lifecycle() {
         let (r, tn) = (tmp("lifecycle"), "TRUNCATED");
         let [a, b, notes] = ["A.md", "B.rs", "notes.md"].map(|n| r.join(n));
         wr(&a, "original A");
@@ -443,42 +328,26 @@ mod tests {
         let ro = d.as_mut().request_open_file(Some(&r), a.clone(), tn);
         assert!(ro.is_none() && d.dirty && d.editor_buf.as_str() == "draft A");
         assert!(d.pending_unsaved_action.is_none());
-        let mut dm = d.as_mut();
-        let ok = dm.request_open_git_diff(Some(&r), "B.rs".into(), true, |_, _| "diff".into());
+        let ro_other = d.as_mut().request_open_file(Some(&r), notes.clone(), tn);
+        assert!(ro_other.is_none() && d.pending_unsaved_action == Some(Act::OpenFile(notes.clone())));
+        let ok = d
+            .as_mut()
+            .request_open_git_diff(Some(&r), "B.rs".into(), true, |_, _| "diff".into());
         assert!(!ok && matches!(d.pending_unsaved_action, Some(Act::OpenDiff { .. })));
         let diff = "diff --git a/B.rs b/B.rs".into();
         d.as_mut().open_git_diff(Some(&r), "B.rs", diff);
         assert_eq!((d.preview_mode, d.draft_path.is_none()), (Pm::Raw, true));
-        assert!(d.cmd().is_none() && d.as_mut().save_markdown(false) == Err(E::InDiffMode));
         assert_eq!((rd(&a), rd(&b)), ("original A".into(), "original B".into()));
 
+        // External deletion while dirty marks conflict without touching disk.
         d = DeckDocState::default();
         d.draft(&r, &a, "my draft");
-        wr(&a, "external v2");
-        d.pending_unsaved_action = Some(Act::OpenFile(notes.clone()));
-        let r1 = d.as_mut().resolve_unsaved_action(true);
-        assert!(r1 == Err(E::ExternalConflict) && d.dirty && d.external_conflict);
-        assert!(d.pending_unsaved_action.is_some());
-        let ok = d.as_mut().save_markdown(true).is_ok();
-        assert!(ok && !d.dirty && !d.external_conflict && rd(&a) == "my draft");
+        fs::remove_file(&a).unwrap();
+        assert!(d.as_mut().poll_external_disk_change(Some(&r), tn));
+        assert!(d.external_conflict && d.save_error.as_deref() == Some(ERR_DEL));
 
-        d.editor_buf.set_text("unsaved v3");
-        (d.dirty, d.pending_unsaved_action) = (true, Some(Act::CloseDeck));
-        let ch = |m| fs::set_permissions(&a, fs::Permissions::from_mode(m)).unwrap();
-        ch(0o444);
-        let r2 = d.as_mut().resolve_unsaved_action(true);
-        assert!(matches!(r2, Err(E::Io(_))) && d.dirty && d.save_error.is_some());
-        assert_eq!(d.pending_unsaved_action, Some(Act::CloseDeck));
-        ch(0o644);
-
-        d = DeckDocState::default();
-        d.op(&r, &notes, tn);
-        assert!(d.preview_mode == Pm::Rendered && d.cmd().is_none());
-        for (mode, body) in [(Pm::Raw, "# Raw\n"), (Pm::Edit, "# Edit\n")] {
-            (d.preview_mode, d.dirty) = (mode, true);
-            d.editor_buf.set_text(body);
-            assert!(d.cmd() == Some(Ok(())) && !d.dirty && rd(&notes) == body);
-        }
+        d.as_mut().reset_for_project_switch();
+        assert!(!d.dirty && d.selected_full_path.is_none() && d.pending_unsaved_action.is_none());
         let _ = fs::remove_dir_all(&r);
     }
 
@@ -498,8 +367,6 @@ mod tests {
             wr(&p, vec![b'x'; len]);
             d.op(&r, &p, "[内容已截断]");
             assert!(d.readonly_reason.as_deref() == Some(reason) && d.draft_path.is_none());
-            d.preview_mode = Pm::Edit;
-            assert!(matches!(d.cmd(), Some(Err(E::ReadOnly(_)))));
             assert_eq!(fs::metadata(&p).unwrap().len(), len as u64);
         }
         let fake = r.join("blob.txt");

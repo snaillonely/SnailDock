@@ -14,9 +14,9 @@ use crate::hooks::agent_storage_root;
 use crate::quotas::{estimate_context_window_capacity, pct_u8, simple_quota, QuotaWindowSample};
 use crate::scan::{
     assistant_md, content_text, extract_native_session_id, extract_timestamp_us, file_mtime_secs,
-    find_transcript, is_codex_bootstrap, is_zst_path, parse_usage, prefer_agy_full,
-    project_candidates, sanitize_prompt_as_title, scan_jsonl, scoped_project_files,
-    stream_head_tail, transcript_signature,
+    find_transcript, is_codex_bootstrap, is_non_user_prompt, is_zst_path, parse_usage,
+    prefer_agy_full, project_candidates, sanitize_prompt_as_title, scan_jsonl,
+    scoped_project_files, stream_head_tail, transcript_signature,
 };
 use crate::{
     any_pat, any_pfx, between, evict_oldest, has_word, jarr, jbool, jget2, jparse_obj, jparse_str,
@@ -30,9 +30,11 @@ records! {
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
         last_turn_context_tokens, last_turn_cache_read, last_turn_output_tokens,
         context_window_capacity, cost_microusd: u64;
-        context_window_capacity_explicit, async_subagents_pending, async_tasks_pending, last_event_is_done: bool;
+        context_window_capacity_explicit, async_subagents_pending, async_tasks_pending,
+        last_event_is_done, is_subagent_transcript: bool;
         prompt_count, subagent_running_count, background_task_running_count: usize;
         quota_5h, quota_7d: Option<QuotaWindowSample>; user_prompts: Vec<(i64, String)>;
+        subagent_session_ids: Vec<String>;
         measured_turn_tps: f32; first_event_epoch: Option<i64>; updated_at_epoch: i64;
     }
     local TailState [Default] {
@@ -60,13 +62,32 @@ pub fn snapshot_existing_native_id_mtimes_with_birthtime(
         if nid.is_empty() {
             continue;
         }
-        let meta = fs::metadata(prefer_agy_full(&p, kind))
-            .or_else(|_| fs::metadata(&p))
-            .ok();
-        let birth = meta
+        let full_p = prefer_agy_full(&p, kind);
+        let meta = fs::metadata(&full_p).or_else(|_| fs::metadata(&p)).ok();
+        let birth_of = |q: &Path| {
+            fs::metadata(q)
+                .ok()
+                .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+        };
+        let mut birth = meta
             .as_ref()
             .and_then(|m| m.created().or_else(|_| m.modified()).ok());
-        let mt = meta.as_ref().map_or(0, MetadataExt::mtime);
+        for cand in [
+            Some(p.as_path()),
+            (kind == AgentKind::Agy).then(|| p.with_file_name("transcript.jsonl")).as_deref(),
+            (kind == AgentKind::Agy).then(|| p.ancestors().nth(3)).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(b) = birth_of(cand) {
+                birth = Some(birth.map_or(b, |cur| cur.min(b)));
+            }
+        }
+        let mt = meta
+            .as_ref()
+            .map_or(0, MetadataExt::mtime)
+            .max(fs::metadata(&p).map_or(0, |m| m.mtime()));
         if birth.zip(max_birth).is_some_and(|(t, c)| t > c) || max_mt.is_some_and(|c| mt >= c) {
             continue;
         }
@@ -134,8 +155,9 @@ pub fn probe_session_telemetry_for_live_session_with_submit(
                 let ok =
                     free(&nid) && nid != tgt && cmt > emt + 2 && now.saturating_sub(cmt) <= 120;
                 ok.then(|| parse(&cp))?.filter(|t| {
-                    t.first_event_epoch
-                        .is_some_and(|fe| fe >= emt.saturating_sub(2))
+                    !t.is_subagent_transcript
+                        && t.first_event_epoch
+                            .is_some_and(|fe| fe >= emt.saturating_sub(2))
                 })
             });
             if rebind.is_some() {
@@ -148,14 +170,19 @@ pub fn probe_session_telemetry_for_live_session_with_submit(
     let fresh = cands.iter().find_map(|(_, p)| {
         free(&nid_of(p))
             .then(|| parse(p))?
-            .filter(|t| t.first_event_epoch.is_none_or(|fe| fe >= min_mt - 30))
+            .filter(|t| {
+                !t.is_subagent_transcript
+                    && t.first_event_epoch.is_none_or(|fe| fe >= min_mt.saturating_sub(2))
+            })
     });
     fresh.or_else(|| {
         let base = baselines?;
         cands.iter().find_map(|(mt, p)| {
             let nid = nid_of(p);
             let newer = base.get(&nid).is_none_or(|&b| *mt > b);
-            (!nid.is_empty() && !claimed.contains(&nid) && newer).then(|| parse(p))?
+            (!nid.is_empty() && !claimed.contains(&nid) && newer)
+                .then(|| parse(p))?
+                .filter(|t| !t.is_subagent_transcript)
         })
     })
 }
@@ -174,8 +201,16 @@ pub fn is_valid_restored_native_id(
         return true;
     };
     let r = agent_storage_root(k, &home, acct);
-    let tr =
-        find_transcript(k, &r, pr, nid).is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0));
+    let tr_path = find_transcript(k, &r, pr, nid);
+    if k == AgentKind::Agy
+        && tr_path
+            .as_deref()
+            .and_then(|p| parse_live_telemetry_from_file(k, p))
+            .is_some_and(|t| t.is_subagent_transcript)
+    {
+        return false;
+    }
+    let tr = tr_path.is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0));
     tr || (k == AgentKind::Agy
         && (r.join("brain").join(nid).is_dir()
             || r.join(format!("conversations/{nid}.pb")).is_file()))
@@ -511,20 +546,21 @@ fn ingest_agy_planner(s: &mut TailState, v: &Value, ts: i64) {
 fn ingest_agy_generic(s: &mut TailState, v: &Value, ts: i64) {
     const P: &str = "Tool is running as a background task with task id:";
     const STOP: &str = "Command exited with code|Showing lines |Completed At:";
-    let aborted = matches!(jstr_or(v, "status"), "ERROR" | "CANCELED" | "CANCELLED");
+    let st = jstr_or(v, "status");
+    let canceled = matches!(st, "CANCELED" | "CANCELLED");
+    let aborted = canceled || st == "ERROR";
     if let Some(c) = jstr(v, "content") {
-        let sub = c
-            .split_once("Created the following subagent:")
-            .and_then(|(_, r)| {
-                let (_, r) = r.split_once("\"conversationId\"")?;
-                let q = r
+        if let Some((_, mut rest)) = c.split_once("Created the following subagent") {
+            while let Some((_, after)) = rest.split_once("\"conversationId\"") {
+                rest = after;
+                let id = after
                     .trim_start()
-                    .strip_prefix(':')?
-                    .trim_start()
-                    .strip_prefix('"')?;
-                trim_ne(&q[..q.find('"')?])
-            });
-        s.add_sub(sub.map(str::to_string), ts);
+                    .strip_prefix(':')
+                    .and_then(|x| x.trim_start().strip_prefix('"'))
+                    .and_then(|q| q.find('"').and_then(|e| trim_ne(&q[..e])));
+                s.add_sub(id.map(str::to_string), ts);
+            }
+        }
         let ok_b = |b: u8| b.is_ascii_alphanumeric() || b"-_/.:".contains(&b);
         let ok_t =
             |t: &&str| t.len() >= 4 && t.bytes().any(|b| b.is_ascii_digit()) && t.bytes().all(ok_b);
@@ -553,7 +589,14 @@ fn ingest_agy_generic(s: &mut TailState, v: &Value, ts: i64) {
             }
         }
     }
+    if canceled {
+        s.subs.clear();
+        s.tasks.clear();
+    }
     s.finish_step(ts, false, false);
+    if canceled {
+        s.telem.last_event_is_done = true;
+    }
 }
 
 fn ingest_agy_sysmsg(s: &mut TailState, v: &Value, ts: i64) {
@@ -802,10 +845,6 @@ fn ingest_line(s: &mut TailState, kind: AgentKind, raw: &[u8]) {
             }
         }
         s.finish_step(ts, true, true);
-        let is_meta = v.get("isMeta").and_then(Value::as_bool).unwrap_or(false)
-            || v.get("isSidechain")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
         let is_tool_res = v.get("toolUseResult").is_some()
             || mc.and_then(Value::as_array).is_some_and(|a| {
                 !a.is_empty() && a.iter().all(|b| jstr(b, "type") == Some("tool_result"))
@@ -818,7 +857,7 @@ fn ingest_line(s: &mut TailState, kind: AgentKind, raw: &[u8]) {
         let rp = jstr(&v, "content")
             .or_else(|| mc?.as_str())
             .or_else(first_txt);
-        if !is_meta && !is_tool_res && (kind == AgentKind::Agy || rp.is_some()) {
+        if !is_non_user_prompt(&v) && !is_tool_res && (kind == AgentKind::Agy || rp.is_some()) {
             s.telem.prompt_count += 1;
             if let Some(rp) = rp {
                 s.record_prompt(rp, ts, false);
@@ -869,6 +908,11 @@ fn ingest_line(s: &mut TailState, kind: AgentKind, raw: &[u8]) {
         "PLANNER_RESPONSE" => ingest_agy_planner(s, &v, ts),
         "GENERIC" if kind == AgentKind::Agy => ingest_agy_generic(s, &v, ts),
         "SYSTEM_MESSAGE" if kind == AgentKind::Agy => ingest_agy_sysmsg(s, &v, ts),
+        "ERROR_MESSAGE" if kind == AgentKind::Agy => {
+            s.finish_step(ts, true, true);
+            s.telem.last_event_is_done =
+                !s.telem.async_subagents_pending && !s.telem.async_tasks_pending;
+        }
         _ => {}
     }
     if let Some(pl) = v.get("payload") {
@@ -917,6 +961,10 @@ fn finalize_totals(s: &mut TailState, k: AgentKind) {
         let m = t.model.as_deref().unwrap_or(k.id());
         t.context_window_capacity = estimate_context_window_capacity(m, k);
     }
+    let mut sub_ids: Vec<String> = s.known_subs.iter().cloned().collect();
+    sub_ids.sort();
+    t.subagent_session_ids = sub_ids;
+    t.is_subagent_transcript = k == AgentKind::Agy && s.line_idx > 0 && t.prompt_count == 0;
 }
 
 pub fn parse_live_telemetry_from_file(

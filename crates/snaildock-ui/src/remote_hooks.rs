@@ -6,10 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use snaildock_domain::{
-    ComposerDraftSnapshot, DeckDraftSnapshot, DocumentWorkbenchHandoffV2, HandoffEnvelope,
-    ReleaseManifestV2, TerminalScrollSnapshot, WindowLayoutSnapshot, SECTION_COMPOSER_DRAFTS,
-    SECTION_DECK_DRAFTS, SECTION_DOCUMENT_WORKBENCH_V2, SECTION_TERMINAL_SCROLLS,
-    SECTION_WINDOWS_LAYOUT,
+    DeckDraftSnapshot, DocumentWorkbenchHandoffV2, HandoffEnvelope, ReleaseManifestV2,
+    TerminalScrollSnapshot, WindowLayoutSnapshot, SECTION_DECK_DRAFTS,
+    SECTION_DOCUMENT_WORKBENCH_V2, SECTION_TERMINAL_SCROLLS, SECTION_WINDOWS_LAYOUT,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -28,29 +27,24 @@ pub trait RemoteUiHostCallbacks: Send + Sync + 'static {
         url: Option<&str>,
         dark: bool,
     );
-    fn request_hot_upgrade(&self, release_dir: String, manifest: ReleaseManifestV2);
     fn request_hot_upgrade_with_tx(
         &self,
         _tx_id: String,
-        release_dir: String,
-        manifest: ReleaseManifestV2,
+        _release_dir: String,
+        _manifest: ReleaseManifestV2,
         _force_fullscreen: bool,
     ) {
-        self.request_hot_upgrade(release_dir, manifest);
     }
     fn request_ui_reload(&self, _tx_id: String) -> bool {
         false
     }
-    fn request_app_restart(&self, _tx_id: String, _target_app: Option<String>) -> bool {
-        false
-    }
     fn request_app_restart_with_mode(
         &self,
-        tx_id: String,
-        target_app: Option<String>,
+        _tx_id: String,
+        _target_app: Option<String>,
         _silent: bool,
     ) -> bool {
-        self.request_app_restart(tx_id, target_app)
+        false
     }
     fn shell_supports_hot_update_v2(&self) -> bool {
         false
@@ -77,7 +71,6 @@ struct HandoffMirrorState {
     windows: HashMap<u64, WindowLayoutSnapshot>,
     deck_drafts: HashMap<u64, DeckDraftSnapshot>,
     workbench_v2: HashMap<u64, DocumentWorkbenchHandoffV2>,
-    composer_drafts: HashMap<String, ComposerDraftSnapshot>,
     terminal_scrolls: HashMap<String, usize>,
     pending_apply: Option<Arc<HandoffEnvelope>>,
     pending_applied_windows: HashSet<u64>,
@@ -150,10 +143,6 @@ pub fn any_remote_window_active() -> bool {
 
 pub fn request_remote_ui_reload(tx_id: String) -> bool {
     remote_ui_callbacks().is_some_and(|cb| cb.request_ui_reload(tx_id))
-}
-
-pub fn request_remote_app_restart(tx_id: String, target_app: Option<String>) -> bool {
-    remote_ui_callbacks().is_some_and(|cb| cb.request_app_restart(tx_id, target_app))
 }
 
 pub fn request_remote_app_restart_with_mode(
@@ -251,16 +240,6 @@ pub fn has_any_in_flight_document_save() -> bool {
     crate::document_host::DocumentSessionStore::global().has_any_in_flight_save()
 }
 
-/// Update an unsubmitted composer draft entry in the live handoff mirror.
-pub fn update_composer_draft_mirror(draft: ComposerDraftSnapshot) {
-    let mut g = mirror_slot().lock();
-    if draft.text.is_empty() {
-        g.composer_drafts.remove(&draft.session_id);
-    } else {
-        g.composer_drafts.insert(draft.session_id.clone(), draft);
-    }
-}
-
 /// Export all live ephemeral UI state into a forward-compatible TLV [`HandoffEnvelope`].
 pub fn export_live_handoff_envelope(captured_at_mono_ms: u64) -> HandoffEnvelope {
     let g = mirror_slot().lock();
@@ -271,10 +250,6 @@ pub fn export_live_handoff_envelope(captured_at_mono_ms: u64) -> HandoffEnvelope
     let windows: Vec<WindowLayoutSnapshot> = g.windows.values().cloned().collect();
     if !windows.is_empty() {
         let _ = env.put_section(SECTION_WINDOWS_LAYOUT, &windows);
-    }
-    let drafts: Vec<ComposerDraftSnapshot> = g.composer_drafts.values().cloned().collect();
-    if !drafts.is_empty() {
-        let _ = env.put_section(SECTION_COMPOSER_DRAFTS, &drafts);
     }
     let deck_drafts: Vec<DeckDraftSnapshot> = g.deck_drafts.values().cloned().collect();
     if !deck_drafts.is_empty() {
@@ -318,11 +293,4 @@ pub fn take_pending_handoff_for_window(window_id: u64) -> Option<Arc<HandoffEnve
         return None;
     }
     Some(env)
-}
-
-/// Take and clear the queued [`HandoffEnvelope`] (legacy single-window helper).
-pub fn take_pending_handoff_envelope() -> Option<HandoffEnvelope> {
-    let mut g = mirror_slot().lock();
-    g.pending_applied_windows.clear();
-    g.pending_apply.take().map(|a| (*a).clone())
 }

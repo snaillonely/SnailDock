@@ -34,7 +34,6 @@ use crate::{
         RestoredHandoffDocument, WorkbenchJumpOutcome, WorkbenchKind,
     },
     drawers,
-    files_window::{release_all_draft_locks_for_window, release_draft_lock},
     lightbox::{self, ImageLightboxState},
     split_workspace::SplitPaneFocus,
     text_input::{
@@ -184,7 +183,6 @@ pub struct ProjectDeckView {
     pub deck_last_dir_click: Option<(String, Instant, bool)>,
     pub deck_context_menu: Option<(ProjectFileItem, f32, f32)>,
     pub deck_disk_mtime_ns: i64,
-    pub deck_disk_snapshot: Option<Vec<u8>>,
     pub pending_unsaved_md_action: Option<PendingUnsavedMdAction>,
     pub deck_git_line_marks: Arc<HashMap<usize, char>>,
     pub workbench: DocumentWorkbench,
@@ -221,7 +219,6 @@ impl Drop for ProjectDeckView {
             let uid = self.window_uid;
             LocalMediaServer::release_window(uid);
             plat::destroy_preview_webview_for_window(uid);
-            release_all_draft_locks_for_window(uid);
             plat::release_macos_window_uid_tracking(uid);
         }
         self.coordinator.release_window_slot();
@@ -346,7 +343,6 @@ impl ProjectDeckView {
             deck_last_dir_click: None,
             deck_context_menu: None,
             deck_disk_mtime_ns: 0,
-            deck_disk_snapshot: None,
             pending_unsaved_md_action: None,
             deck_git_line_marks: Default::default(),
             workbench: DocumentWorkbench::new(),
@@ -727,11 +723,6 @@ impl ProjectDeckView {
                 self.deck_save_error = Some("deck.editor.fileDeletedOnDisk".into());
             }
         }
-        if !self.deck_dirty {
-            if let Some(ref p) = self.deck_selected_full_path {
-                release_draft_lock(self.window_uid, p);
-            }
-        }
     }
 
     fn resolve_trust_scope(&self, root: Option<&Path>) -> TrustScope {
@@ -860,21 +851,6 @@ impl ProjectDeckView {
                 });
             }
         }
-    }
-
-    pub fn toggle_split_from_embedded_deck(&mut self, cx: &mut Context<Self>) {
-        if let DeckHost::EmbeddedWorkspace(ref ws) = self.host {
-            let ws = ws.clone();
-            cx.defer(move |cx| {
-                let _ = ws.update(cx, |v, cx| {
-                    v.toggle_split_or_expand_files_from_deck(cx);
-                });
-            });
-        }
-    }
-
-    pub fn sync_from_hub(&mut self) -> bool {
-        self.coordinator.pull_from_hub_if_newer()
     }
 
     pub fn set_window_active(&mut self, active: bool) {
@@ -1119,7 +1095,6 @@ impl ProjectDeckView {
             editor_buf: &mut self.deck_editor_buf,
             selected_lines: &mut self.deck_selected_lines,
             disk_mtime_ns: &mut self.deck_disk_mtime_ns,
-            disk_snapshot: &mut self.deck_disk_snapshot,
             draft_path: &mut self.deck_draft_path,
             dirty: &mut self.deck_dirty,
             external_conflict: &mut self.deck_external_conflict,
@@ -1336,12 +1311,6 @@ impl ProjectDeckView {
         }
     }
 
-    fn deck_lock_path(&self) -> Option<PathBuf> {
-        self.deck_draft_path
-            .clone()
-            .or_else(|| self.deck_selected_full_path.clone())
-    }
-
     pub fn request_open_file_in_deck(&mut self, full_path: PathBuf, cx: &mut Context<Self>) {
         let (root, note) = (self.current_deck_root(), self.tr("files.textTruncated"));
         if let Some((rel, kind)) =
@@ -1414,31 +1383,12 @@ impl ProjectDeckView {
         cx.notify();
     }
 
-    pub fn request_close_deck_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.deck_dirty {
-            self.pending_unsaved_md_action = Some(if self.is_preview_win() {
-                PendingUnsavedMdAction::CloseWindow
-            } else {
-                PendingUnsavedMdAction::CloseDeck
-            });
-            cx.notify();
-            return;
-        }
-        if self.is_preview_win() {
-            window.remove_window();
-        } else {
-            self.return_to_workspace_if_embedded(Some(window), cx);
-            cx.notify();
-        }
-    }
-
     pub fn resolve_unsaved_md_prompt(
         &mut self,
         save_first: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let saved = self.deck_lock_path();
         let next = if self.workbench.is_active() {
             if save_first {
                 if self.save_deck_markdown_file().is_err() {
@@ -1448,9 +1398,6 @@ impl ProjectDeckView {
             } else {
                 self.reload_deck_file_from_disk();
                 self.deck_dirty = false;
-                if let Some(ref p) = saved {
-                    release_draft_lock(self.window_uid, p);
-                }
             }
             self.pending_unsaved_md_action.take()
         } else {
@@ -1911,15 +1858,11 @@ impl ProjectDeckView {
         force_overwrite: bool,
     ) -> Result<(), DeckSaveError> {
         if self.workbench.is_active() {
-            let saved = self.deck_lock_path();
             match self.workbench.save(force_overwrite) {
                 Ok(msg) => {
                     self.sync_legacy_deck_fields_from_workbench();
                     self.deck_file_content = self.workbench.current_text_string();
                     self.mark_deck_content_replaced();
-                    if let Some(p) = saved.as_deref() {
-                        release_draft_lock(self.window_uid, p);
-                    }
                     self.toast(msg);
                     return Ok(());
                 }
@@ -1945,8 +1888,7 @@ impl ProjectDeckView {
                 }
             }
         }
-        // Single-writer discipline (Doc 05 §10 / §11.4): legacy `deck_editor::save_markdown`
-        // bypass write path is retired; all writes must go through `DocumentWorkbench`.
+        // Single-writer discipline (Doc 05 §10 / §11.4): all writes must go through `DocumentWorkbench`.
         self.toast("当前视图不支持直接写入磁盘");
         Err(DeckSaveError::NoActiveDraft)
     }
@@ -2158,11 +2100,6 @@ impl ProjectDeckView {
                     IS::DeckMarkdownEditor => {
                         self.workbench.set_editable_mode(false);
                         if self.workbench.kind == WorkbenchKind::Markdown {
-                            if !self.deck_dirty {
-                                if let Some(ref p) = self.deck_selected_full_path {
-                                    release_draft_lock(self.window_uid, p);
-                                }
-                            }
                             self.deck_preview_mode = PM::Rendered;
                         }
                     }

@@ -141,10 +141,6 @@ impl SplitWorkspaceLayout {
         matches!(self, Self::FilesLeftAgentRight | Self::AgentLeftFilesRight)
     }
 
-    pub fn is_vertical(self) -> bool {
-        !self.is_horizontal()
-    }
-
     pub fn files_first(self) -> bool {
         matches!(self, Self::FilesLeftAgentRight | Self::FilesTopAgentBottom)
     }
@@ -304,7 +300,8 @@ impl Settings {
             .round()
     }
 
-    pub fn split_workspace_files_ratio(&self) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn split_workspace_files_ratio(&self) -> f32 {
         let raw = if self.split_workspace_layout.is_horizontal() {
             self.split_workspace_ratio_h
         } else {
