@@ -192,8 +192,12 @@ jobs:
             echo "Missing expected DMG artifact: dist/${ASSET_NAME}" >&2
             exit 1
           fi
-          if [[ -e dist/SnailDock.app/Contents/MacOS/snaildock-muxd || -e dist/SnailDock.app/Contents/MacOS/snaildock-cored ]]; then
-            echo "Unexpected duplicate daemon binaries under Contents/MacOS/" >&2
+          if [[ -e dist/SnailDock.app/Contents/MacOS/snaildock-cored || -L dist/SnailDock.app/Contents/MacOS/snaildock-cored ]]; then
+            echo "Unexpected snaildock-cored binary under Contents/MacOS/" >&2
+            exit 1
+          fi
+          if [[ ! -L dist/SnailDock.app/Contents/MacOS/snaildock-muxd || ! -f dist/SnailDock.app/Contents/MacOS/snaildock-muxd ]]; then
+            echo "Expected Contents/MacOS/snaildock-muxd compatibility symlink pointing to Helpers/SnailDockMuxd.app" >&2
             exit 1
           fi
           codesign --verify --deep --strict dist/SnailDock.app

@@ -97,6 +97,10 @@ cat > "${MUXD_HELPER_BUNDLE}/Contents/Info.plist" <<MUXD_PLIST
 </plist>
 MUXD_PLIST
 
+# Zero-bloat relative symlink (58 bytes) so pre-v0.1.5 clients whose bundle verifier checks
+# `Contents/MacOS/snaildock-muxd` can hot-upgrade seamlessly in-app without duplicating the binary.
+ln -sf "../Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd" "${MACOS_DIR}/snaildock-muxd"
+
 # Tier 3b Embedded LSBackgroundOnly helper bundle: SnailDockCored.app (Hook/CTL/Media/SQLite coordinator)
 CORED_HELPER_BUNDLE="${HELPERS_DIR}/SnailDockCored.app"
 mkdir -p "${CORED_HELPER_BUNDLE}/Contents/MacOS"
@@ -164,13 +168,17 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Guard against accidental duplicate daemon binaries in Contents/MacOS/.
-for dup_daemon in snaildock-muxd snaildock-cored; do
-  if [[ -e "${MACOS_DIR}/${dup_daemon}" ]]; then
-    echo "Error: duplicate daemon binary found at ${MACOS_DIR}/${dup_daemon}" >&2
-    exit 1
-  fi
-done
+# Guard against accidental duplicate multi-MB daemon regular files in Contents/MacOS/
+# (`snaildock-muxd` is permitted ONLY as a relative symlink to Helpers/SnailDockMuxd.app;
+# `snaildock-cored` must not exist in Contents/MacOS/ at all).
+if [[ -e "${MACOS_DIR}/snaildock-cored" || -L "${MACOS_DIR}/snaildock-cored" ]]; then
+  echo "Error: duplicate daemon binary found at ${MACOS_DIR}/snaildock-cored" >&2
+  exit 1
+fi
+if [[ ! -L "${MACOS_DIR}/snaildock-muxd" || ! -f "${MACOS_DIR}/snaildock-muxd" ]]; then
+  echo "Error: expected ${MACOS_DIR}/snaildock-muxd to be a valid relative symlink to Helpers/SnailDockMuxd.app" >&2
+  exit 1
+fi
 
 # Sign strictly inside-out so `codesign --verify --deep --strict` passes for all 3 tiers.
 codesign --force --sign "${SIGN_ID}" "${MUXD_HELPER_BUNDLE}" >/dev/null 2>&1 || true

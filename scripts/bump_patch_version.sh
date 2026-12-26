@@ -7,7 +7,7 @@ CARGO_LOCK="${ROOT_DIR}/Cargo.lock"
 
 if [[ "${1:-}" == "--print" ]]; then
   SRC="${2:-${CARGO_TOML}}"
-  python3 - "${SRC}" <<'PY'
+  python3 -c '
 import pathlib, re, sys
 
 src = sys.argv[1]
@@ -19,13 +19,13 @@ for line in text.splitlines():
         in_ws_pkg = s == "[workspace.package]"
         continue
     if in_ws_pkg:
-        m = re.match(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', s)
+        m = re.match(r"^version\s*=\s*\"(\d+\.\d+\.\d+)\"", s)
         if m:
             print(m.group(1))
             sys.exit(0)
 print(f"Error: failed to parse [workspace.package].version from {src}", file=sys.stderr)
 sys.exit(1)
-PY
+' "${SRC}"
   exit 0
 fi
 
