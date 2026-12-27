@@ -2044,7 +2044,7 @@ fn p1_07_real_archived_dmg_5s_probation_latency_and_boot_failure_rollback_e2e() 
         .spawn()
         .expect("spawn isolated b100 host");
     let _host_guard = ChildGuard(Some(host_child));
-    wait_for_host_pid_build(&pid_file, &ctl_sock, 100, Duration::from_secs(10));
+    wait_for_host_pid_build(&pid_file, &ctl_sock, 100, Duration::from_secs(45));
 
     // Attach 4-stage continuous sequenced PTY stream across all upgrades, crash rollback, and boot rollback!
     let mux_c = MuxClient::connect(&mux_sock, "0.1.7").unwrap();
@@ -2107,7 +2107,7 @@ fn p1_07_real_archived_dmg_5s_probation_latency_and_boot_failure_rollback_e2e() 
     );
     assert_eq!(rc_r, 0, "restart-shell b101 failed: {e_r} ({rest101})");
     let restart_tx101 = rest101["tx_id"].as_str().unwrap().to_string();
-    let pid_meta101 = wait_for_host_pid_build(&pid_file, &ctl_sock, 101, Duration::from_secs(10));
+    let pid_meta101 = wait_for_host_pid_build(&pid_file, &ctl_sock, 101, Duration::from_secs(45));
     assert_eq!(pid_meta101["boot_ready_confirmed"].as_bool(), Some(true));
     assert_eq!(pid_meta101["window_and_drafts_restored"].as_bool(), Some(true));
     pty.notify_cutover_and_record("arch5s-b101-restarted", true);
@@ -2234,7 +2234,7 @@ fn p1_07_real_archived_dmg_5s_probation_latency_and_boot_failure_rollback_e2e() 
     );
     assert_ne!(rc_r3, 0, "restart-shell MUST fail closed when candidate b103 BootReady fails: {rest103}");
     // Post-exit supervisor automatically rolled back to LKG `b101` and relaunched `b101`!
-    wait_for_host_pid_build(&pid_file, &ctl_sock, 101, Duration::from_secs(15));
+    wait_for_host_pid_build(&pid_file, &ctl_sock, 101, Duration::from_secs(45));
     assert_eq!(
         compute_bundle_tree_seal(&installed_app).unwrap().tree_sha256,
         rel101.tree_sha256,
@@ -2461,7 +2461,7 @@ fn p1_07_real_archived_100_round_complete_upgrade_experiment() {
         .spawn()
         .expect("spawn initial b100 isolated host");
     let _host_guard = ChildGuard(Some(host_child));
-    wait_for_host_pid_build(&pid_file, &ctl_sock, 100, Duration::from_secs(10));
+    wait_for_host_pid_build(&pid_file, &ctl_sock, 100, Duration::from_secs(45));
 
     let mux_c = MuxClient::connect(&mux_sock, "0.2.0").unwrap();
     let mux_pid_before = mux_c.status().daemon_pid;

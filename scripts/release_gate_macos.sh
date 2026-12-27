@@ -1806,18 +1806,30 @@ class FeedHandler(http.server.BaseHTTPRequestHandler):
 
 class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
 
 srv = ThreadedServer(("127.0.0.1", 0), FeedHandler)
-with open(port_file, "w", encoding="utf-8") as pf:
+tmp_port_file = port_file + ".tmp"
+with open(tmp_port_file, "w", encoding="utf-8") as pf:
     pf.write(str(srv.server_address[1]))
+os.replace(tmp_port_file, port_file)
 srv.serve_forever()
 PY
     FEED_PID="$!"
-    for _ in $(seq 1 50); do
+    for _ in $(seq 1 300); do
       [[ -s "${FEED_PORT_FILE}" ]] && break
-      sleep 0.04
+      if ! kill -0 "${FEED_PID}" 2>/dev/null; then
+        break
+      fi
+      sleep 0.05
     done
-    FEED_PORT="$(cat "${FEED_PORT_FILE}")"
+    FEED_PORT=""
+    if [[ -s "${FEED_PORT_FILE}" ]]; then
+      FEED_PORT="$(cat "${FEED_PORT_FILE}")"
+    fi
     if [[ -z "${FEED_PORT}" ]]; then
       echo "Error: failed to start local loopback release feed server" >&2
       exit 1

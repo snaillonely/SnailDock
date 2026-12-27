@@ -1176,7 +1176,7 @@ fn slo_full_three_tier_live_upgrade_muxd_cored_and_ui_worker_zero_drop() {
         support::PtyEmissionMode::FixedCount {
             count: 150,
             interval_ms: 12,
-            hold_secs: 6,
+            hold_secs: 25,
         },
     );
     let child_pid_before = pty_harness.child_pid();

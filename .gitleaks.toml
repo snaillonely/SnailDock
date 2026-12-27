@@ -33,4 +33,5 @@ regexes = [
     '''BEARER_SECRET_999''',
     '''https?://user:pass@example\.com/''',
     '''\$\{\{\s*secrets\.''',
+    '''PRIVATE_KEY_ENV\s*=\s*"SNAILDOCK_ED25519_PRIVATE_KEY_B64"''',
 ]

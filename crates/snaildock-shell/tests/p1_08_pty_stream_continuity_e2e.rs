@@ -748,7 +748,7 @@ fn p1_08_fixed_150_lines_across_live_multi_tier_upgrades_exact_150_of_150_and_4s
         PtyEmissionMode::FixedCount {
             count: 150,
             interval_ms: 18,
-            hold_secs: 8,
+            hold_secs: 25,
         },
     );
     let child_pid_before = pty_harness.child_pid();

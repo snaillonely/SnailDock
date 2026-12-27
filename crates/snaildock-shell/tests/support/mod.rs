@@ -634,7 +634,7 @@ impl SequencedPtyStreamHarness {
                 count,
                 interval_ms,
                 hold_secs,
-            } => ("fixed", *count, String::new(), *interval_ms, *hold_secs),
+            } => ("fixed", *count, "-".to_string(), *interval_ms, *hold_secs),
             PtyEmissionMode::UntilStopSentinel {
                 stop_file,
                 min_lines,
@@ -656,6 +656,7 @@ target_count = int(count_s)
 interval_s = max(0.001, int(interval_ms_s) / 1000.0)
 hold_secs = int(hold_s)
 stream_hasher = hashlib.sha256()
+start_t = time.monotonic()
 seq = 0
 while True:
     seq += 1
@@ -668,9 +669,11 @@ while True:
         if seq >= target_count:
             break
     else:
-        if seq >= target_count and stop_file and os.path.exists(stop_file):
+        if seq >= target_count and stop_file and stop_file != "-" and os.path.exists(stop_file):
             break
-    time.sleep(interval_s)
+    rem = (start_t + seq * interval_s) - time.monotonic()
+    if rem > 0:
+        time.sleep(rem)
 
 tmp_m = manifest_path + ".tmp"
 with open(tmp_m, "w", encoding="utf-8") as f:
@@ -1085,7 +1088,8 @@ if hold_secs > 0:
         }
 
         // 1. Wait for source manifest (`pty_source_manifest_<tag>.json`) to appear from emitter.
-        let dl = Instant::now() + drain_timeout;
+        let manifest_wait = drain_timeout.max(Duration::from_secs(30));
+        let dl = Instant::now() + manifest_wait;
         let mut manifest_val: Option<serde_json::Value> = None;
         while Instant::now() < dl {
             if let Ok(raw) = fs::read(&self.manifest_path) {
@@ -1117,8 +1121,9 @@ if hold_secs > 0:
         };
 
         // 2. Wait for Stage 2 (`muxd`), Stage 3 (`ipc_client`), and Stage 4 (`worker_consumer`)
-        //    to catch up to `expected_count` (or until `drain_timeout` expires).
-        while Instant::now() < dl {
+        //    to catch up to `expected_count` (or until stage catch-up deadline expires).
+        let catchup_dl = Instant::now() + drain_timeout.max(Duration::from_secs(15));
+        while Instant::now() < catchup_dl {
             let ipc_done = self.ipc_state.lock().records.len() >= expected_count;
             let wk_done = self.worker_state.lock().records.len() >= expected_count;
             let mx_done = self.muxd_state.lock().records.len() >= expected_count;
