@@ -1,0 +1,188 @@
+{
+  "id": "rose-pine",
+  "name": "Rosé Pine",
+  "appearance": "dark",
+  "ui": {
+    "window_bg": "#191724",
+    "topbar_bg": "#191724",
+    "capsule_bg": "#26233A",
+    "sidebar_bg": "#1F1D2E",
+    "sidebar_dock_bg": "#191724",
+    "card_bg": "#26233A",
+    "row_active_bg": "#403D52",
+    "row_hover_bg": "#312E45",
+    "drawer_bg": "#1F1D2E",
+    "modal_bg": "#26233A",
+    "border_subtle": "#35324A",
+    "border_active": "#9CCFD8",
+    "text_primary": "#E0DEF4",
+    "text_secondary": "#C4C1DF",
+    "text_muted": "#6E6A86",
+    "scrim": "#06070B"
+  },
+  "semantic": {
+    "accent": "#9CCFD8",
+    "accent_hover": "#B7E0E7",
+    "on_accent": "#191724",
+    "on_solid_dark": "#FFFFFF",
+    "on_solid_light": "#191724",
+    "switch_knob": "#FFFFFF",
+    "running": "#9CCFD8",
+    "ready": "#31748F",
+    "warning": "#F6C177",
+    "danger": "#EB6F92",
+    "purple": "#C4A7E7",
+    "cyan": "#9CCFD8",
+    "info": "#9CCFD8"
+  },
+  "telemetry": {
+    "model": "#9CCFD8",
+    "effort_fg": "#B7E0E7",
+    "effort_bg": "#9CCFD8",
+    "popover_effort": "#9CCFD8",
+    "cost": "#EB6F92",
+    "tokens": "#F6C177",
+    "speed": "#9CCFD8",
+    "speed_kpi": "#9CCFD8",
+    "cache": "#9CCFD8",
+    "prompts": "#C4A7E7",
+    "window": "#EBBCBA",
+    "context_bar": "#C4A7E7",
+    "context_pct": "#B7E0E7",
+    "quota_ok": "#9CCFD8",
+    "progress_track": "#35324A",
+    "progress_marker": "#E0DEF4",
+    "ring_track": "#6E6A86",
+    "capsule_border": "#403D52",
+    "popover_border": "#524F67",
+    "net_down": "#9CCFD8",
+    "net_up": "#EBBCBA",
+    "mem_value": "#E0DEF4",
+    "project_badge": "#9CCFD8"
+  },
+  "dashboard": {
+    "teal": "#9CCFD8",
+    "coral": "#EB6F92",
+    "mint": "#9CCFD8",
+    "sessions": "#F6C177",
+    "heatmap_empty": "#35324A",
+    "heatmap_highlight": "#E0DEF4",
+    "comp_input": "#9CCFD8",
+    "comp_cache_read": "#31748F",
+    "series": [
+      "#F6C177",
+      "#9CCFD8",
+      "#EBBCBA",
+      "#C4A7E7",
+      "#31748F",
+      "#EB6F92"
+    ]
+  },
+  "icons": {
+    "agent_claude": "#EBBCBA",
+    "agent_codex": "#E0DEF4",
+    "agent_codebuddy": "#9CCFD8",
+    "agent_grok": "#E0DEF4",
+    "agent_agy": "#9CCFD8",
+    "agent_shell": "#F6C177",
+    "shell_chevron": "#C4C1DF",
+    "shell_cursor": "#9CCFD8",
+    "action_btn_bg": {
+      "color": "#312E45",
+      "alpha": 0.78
+    },
+    "action_btn_border": {
+      "color": "#403D52",
+      "alpha": 0.9
+    },
+    "action_btn_fg": "#C4C1DF",
+    "action_btn_hover_bg": {
+      "color": "#9CCFD8",
+      "alpha": 0.22
+    },
+    "action_btn_active_bg": {
+      "color": "#9CCFD8",
+      "alpha": 0.28
+    },
+    "action_btn_active_border": {
+      "color": "#9CCFD8",
+      "alpha": 1.0
+    },
+    "action_btn_active_fg": "#E0DEF4",
+    "pin_idle_bg": {
+      "color": "#312E45",
+      "alpha": 0.58
+    },
+    "pin_idle_border": {
+      "color": "#403D52",
+      "alpha": 0.8
+    },
+    "pin_idle_fg": "#6E6A86",
+    "pin_active_bg": {
+      "color": "#9CCFD8",
+      "alpha": 0.24
+    },
+    "pin_active_border": {
+      "color": "#9CCFD8",
+      "alpha": 0.68
+    },
+    "pin_active_fg": "#9CCFD8",
+    "git_branch_fg": "#EB6F92",
+    "git_branch_bg": {
+      "color": "#EB6F92",
+      "alpha": 0.16
+    },
+    "new_project_fg": "#9CCFD8",
+    "dock_icon_fg": "#6E6A86",
+    "project_accents": [
+      "#9CCFD8",
+      "#EB6F92",
+      "#F6C177",
+      "#C4A7E7",
+      "#EBBCBA",
+      "#31748F"
+    ]
+  },
+  "file_icons": {
+    "folder": "#9CCFD8",
+    "root_folder": "#F6C177",
+    "markdown": "#9CCFD8",
+    "json": "#F6C177",
+    "config": "#9CCFD8",
+    "database": "#C4A7E7",
+    "style": "#9CCFD8",
+    "table": "#EBBCBA",
+    "code_warm": "#F6C177",
+    "media_danger": "#EB6F92",
+    "font": "#E0DEF4",
+    "archive": "#C4C1DF"
+  },
+  "lightbox": {
+    "canvas_dark": "#0E1017",
+    "canvas_light": "#F4F6FA",
+    "canvas_checker": "#8A919E"
+  },
+  "terminal": {
+    "bg": "#191724",
+    "fg": "#E0DEF4",
+    "cursor": "#E0DEF4",
+    "ansi": [
+      "#26233A",
+      "#EB6F92",
+      "#31748F",
+      "#F6C177",
+      "#9CCFD8",
+      "#C4A7E7",
+      "#EBBCBA",
+      "#E0DEF4",
+      "#6E6A86",
+      "#EB6F92",
+      "#31748F",
+      "#F6C177",
+      "#9CCFD8",
+      "#C4A7E7",
+      "#EBBCBA",
+      "#E0DEF4"
+    ]
+  }
+}

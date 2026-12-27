@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>{{TITLE}}</title>
+  <script>
+    (() => {
+      const hex = "{{BG}}".trim().replace(/^#/, "");
+      if (/^[0-9a-f]{6}$/i.test(hex)) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        document.documentElement.style.colorScheme = lum > 0.5 ? "light" : "dark";
+      }
+    })();
+  </script>
+  <style>
+    @layer base, layout, components;
+
+    @layer base {
+      :root {
+        --bg: {{BG}};
+        --fg: {{FG}};
+        --card-bg: {{CARD_BG}};
+        --accent: {{ACCENT}};
+        --muted: {{MUTED}};
+        --border: rgba(128, 128, 128, 0.24);
+        --border: color-mix(in oklab, var(--fg) 12%, transparent);
+        --hover-bg: rgba(128, 128, 128, 0.16);
+        --hover-bg: color-mix(in oklab, var(--fg) 10%, transparent);
+        --active-bg: rgba(88, 166, 255, 0.18);
+        --active-bg: color-mix(in oklab, var(--accent) 18%, transparent);
+        --accent-soft: rgba(88, 166, 255, 0.14);
+        --accent-soft: color-mix(in oklab, var(--accent) 14%, transparent);
+        color-scheme: light dark;
+        accent-color: var(--accent);
+      }
+
+      :where(html, body, main, section, div, button, audio, span, h1, p) {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        min-block-size: 100vh;
+        min-block-size: 100dvh;
+        background-color: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        line-height: 1.45;
+      }
+    }
+
+    @layer layout {
+      body {
+        display: grid;
+        place-items: center;
+        padding: 24px;
+      }
+    }
+
+    @layer components {
+      .audio-card {
+        inline-size: min(100%, 460px);
+        padding: 24px;
+        border-radius: 16px;
+        background-color: var(--card-bg);
+        border: 1px solid var(--border);
+        display: grid;
+        gap: 18px;
+      }
+
+      .track-head {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        min-inline-size: 0;
+      }
+
+      .cover-badge {
+        flex-shrink: 0;
+        inline-size: 52px;
+        block-size: 52px;
+        border-radius: 12px;
+        background-color: var(--accent-soft);
+        color: var(--accent);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+      }
+
+      .eq-bar {
+        inline-size: 3px;
+        block-size: 14px;
+        border-radius: 2px;
+        background-color: currentColor;
+        transform-origin: center bottom;
+      }
+
+      .eq-bar:nth-child(1) { block-size: 10px; }
+      .eq-bar:nth-child(2) { block-size: 20px; }
+      .eq-bar:nth-child(3) { block-size: 14px; }
+      .eq-bar:nth-child(4) { block-size: 18px; }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .audio-card.is-playing .eq-bar {
+          animation: eq-pulse 900ms ease-in-out infinite alternate;
+        }
+      }
+
+      .audio-card.is-playing .eq-bar:nth-child(2) { animation-delay: 150ms; }
+      .audio-card.is-playing .eq-bar:nth-child(3) { animation-delay: 300ms; }
+      .audio-card.is-playing .eq-bar:nth-child(4) { animation-delay: 450ms; }
+
+      @keyframes eq-pulse {
+        from { transform: scaleY(0.35); }
+        to { transform: scaleY(1); }
+      }
+
+      .track-info {
+        min-inline-size: 0;
+        flex: 1;
+      }
+
+      h1 {
+        margin: 0 0 4px;
+        font-size: 0.9375rem;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+
+      .meta {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        font-size: 0.75rem;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .badge {
+        padding-block: 1px;
+        padding-inline: 6px;
+        border-radius: 5px;
+        border: 1px solid var(--border);
+        font-size: 0.6875rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      #player {
+        inline-size: 100%;
+        display: block;
+      }
+
+      #player:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .controls-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding-block-start: 12px;
+        border-block-start: 1px solid var(--border);
+      }
+
+      .btn-group {
+        display: inline-flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+
+      .pill-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-inline-size: 30px;
+        min-block-size: 28px;
+        padding-block: 4px;
+        padding-inline: 8px;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--fg);
+        font: inherit;
+        font-size: 0.75rem;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+      }
+
+      .pill-btn:hover:not(:disabled) {
+        background-color: var(--hover-bg);
+      }
+
+      .pill-btn[aria-pressed="true"] {
+        background-color: var(--active-bg);
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      .pill-btn:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .pill-btn svg {
+        inline-size: 14px;
+        block-size: 14px;
+      }
+
+      .error-box {
+        padding-block: 12px;
+        padding-inline: 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        font-size: 0.8125rem;
+        color: var(--muted);
+      }
+
+      @media (pointer: coarse) {
+        .pill-btn {
+          min-inline-size: 36px;
+          min-block-size: 36px;
+        }
+      }
+
+      @media (forced-colors: active) {
+        .audio-card,
+        .badge,
+        .controls-row,
+        .error-box {
+          border-color: CanvasText;
+        }
+
+        .cover-badge {
+          border: 1px solid Highlight;
+        }
+
+        .pill-btn {
+          border-color: ButtonBorder;
+        }
+
+        .pill-btn[aria-pressed="true"] {
+          border-color: Highlight;
+        }
+      }
+    }
+  </style>
+</head>
+<body>
+  <main id="audio-card" class="audio-card">
+    <div class="track-head">
+      <div class="cover-badge" aria-hidden="true">
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+        <span class="eq-bar"></span>
+      </div>
+      <div class="track-info">
+        <h1 title="{{TITLE}}">{{TITLE}}</h1>
+        <div class="meta">
+          <span class="badge">{{EXT}}</span>
+          <span>{{SIZE_STR}}</span>
+          <span id="dur-sep" aria-hidden="true" hidden>·</span>
+          <span id="dur-label" hidden></span>
+        </div>
+      </div>
+    </div>
+
+    <audio id="player" src="{{SRC}}" controls preload="metadata" aria-label="{{TITLE}}"></audio>
+
+    <div id="error-state" class="error-box" role="alert" hidden>
+      Unable to play audio. This file format or codec is not supported.
+    </div>
+
+    <div class="controls-row">
+      <div class="btn-group" role="group" aria-label="Playback speed">
+        <button class="pill-btn rate-btn" type="button" data-rate="0.75" aria-pressed="false">0.75×</button>
+        <button class="pill-btn rate-btn" type="button" data-rate="1" aria-pressed="true">1×</button>
+        <button class="pill-btn rate-btn" type="button" data-rate="1.25" aria-pressed="false">1.25×</button>
+        <button class="pill-btn rate-btn" type="button" data-rate="1.5" aria-pressed="false">1.5×</button>
+        <button class="pill-btn rate-btn" type="button" data-rate="2" aria-pressed="false">2×</button>
+      </div>
+      <div class="btn-group" role="group" aria-label="Playback options">
+        <button id="btn-back" class="pill-btn" type="button" aria-label="-10s, seek backward">-10s</button>
+        <button id="btn-fwd" class="pill-btn" type="button" aria-label="+10s, seek forward">+10s</button>
+        <button id="btn-loop" class="pill-btn" type="button" aria-pressed="false" aria-label="Loop playback">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 12v-3a3 3 0 0 1 3 -3h13m-3 -3l3 3l-3 3"></path>
+            <path d="M20 12v3a3 3 0 0 1 -3 3h-13m3 3l-3 -3l3 -3"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const card = document.getElementById("audio-card");
+      const audio = document.getElementById("player");
+      const errorBox = document.getElementById("error-state");
+      const durLabel = document.getElementById("dur-label");
+      const durSep = document.getElementById("dur-sep");
+      const rateButtons = Array.from(document.querySelectorAll(".rate-btn"));
+      const btnBack = document.getElementById("btn-back");
+      const btnFwd = document.getElementById("btn-fwd");
+      const btnLoop = document.getElementById("btn-loop");
+
+      function formatTime(sec) {
+        if (!Number.isFinite(sec) || sec < 0) return "";
+        const total = Math.floor(sec);
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        const pad = (n) => String(n).padStart(2, "0");
+        return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+      }
+
+      audio.addEventListener("loadedmetadata", () => {
+        const formatted = formatTime(audio.duration);
+        if (formatted) {
+          durLabel.textContent = formatted;
+          durLabel.hidden = false;
+          durSep.hidden = false;
+        }
+      });
+
+      audio.addEventListener("play", () => card.classList.add("is-playing"));
+      audio.addEventListener("pause", () => card.classList.remove("is-playing"));
+      audio.addEventListener("ended", () => card.classList.remove("is-playing"));
+      audio.addEventListener("error", () => {
+        card.classList.remove("is-playing");
+        errorBox.hidden = false;
+      });
+
+      function setRate(rate) {
+        audio.playbackRate = rate;
+        for (const btn of rateButtons) {
+          btn.setAttribute("aria-pressed", String(Number(btn.dataset.rate) === rate));
+        }
+      }
+
+      for (const btn of rateButtons) {
+        btn.addEventListener("click", () => setRate(Number(btn.dataset.rate)));
+      }
+
+      btnBack.addEventListener("click", () => {
+        audio.currentTime = Math.max(0, audio.currentTime - 10);
+      });
+
+      btnFwd.addEventListener("click", () => {
+        const maxT = Number.isFinite(audio.duration) ? audio.duration : audio.currentTime + 10;
+        audio.currentTime = Math.min(maxT, audio.currentTime + 10);
+      });
+
+      btnLoop.addEventListener("click", () => {
+        audio.loop = !audio.loop;
+        btnLoop.setAttribute("aria-pressed", String(audio.loop));
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        const active = document.activeElement;
+        if (active === audio || (active && active.closest("button, input, select"))) return;
+        if (e.key === " ") {
+          e.preventDefault();
+          if (audio.paused) audio.play().catch(() => {});
+          else audio.pause();
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          audio.currentTime = Math.max(0, audio.currentTime - 5);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          const maxT = Number.isFinite(audio.duration) ? audio.duration : audio.currentTime + 5;
+          audio.currentTime = Math.min(maxT, audio.currentTime + 5);
+        } else if (e.key === "m" || e.key === "M") {
+          e.preventDefault();
+          audio.muted = !audio.muted;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

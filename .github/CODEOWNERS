@@ -1,0 +1,6 @@
+# Code ownership & mandatory review boundaries for release, signing, and update trust roots (Doc 10 S02).
+/.github/                           @snaillonely
+/scripts/                           @snaillonely
+/crates/snaildock-update/           @snaillonely
+/crates/snaildock-sys/src/trust.rs  @snaillonely
+/apps/snaildock/                    @snaillonely

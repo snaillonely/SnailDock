@@ -1,0 +1,14 @@
+[package]
+name = "snaildock-hook"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "snaildock-hook"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+snaildock-domain.workspace = true
+snaildock-sys.workspace = true
+serde_json.workspace = true

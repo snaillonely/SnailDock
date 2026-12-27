@@ -1,0 +1,10 @@
+{
+  "_comment": "Manual pricing overrides & custom models (USD per 1M tokens: [input, output, cache_read, cache_write]). Applied LAST by scripts/sync_pricing.py so entries here always take precedence over LiteLLM and models.dev.",
+  "overrides": {
+    "gemini-4-argon": [4, 20, 0.2, 4],
+    "gemini-4-carbon": [4, 20, 0.2, 0],
+    "gemini-4-hydrogen": [1.5, 7.5, 0.075, 1.875],
+    "gemini-4-neon": [3, 15, 0.15, 3.75]
+  },
+  "remove": []
+}

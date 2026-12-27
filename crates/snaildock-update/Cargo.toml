@@ -1,0 +1,23 @@
+[package]
+name = "snaildock-update"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+ring.workspace = true
+rusqlite.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snaildock-domain.workspace = true
+snaildock-sys.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+zed-reqwest.workspace = true

@@ -1,0 +1,188 @@
+{
+  "id": "tokyo-day",
+  "name": "Tokyo Day",
+  "appearance": "light",
+  "ui": {
+    "window_bg": "#E1E2E7",
+    "topbar_bg": "#D8DAE3",
+    "capsule_bg": "#CFD3E0",
+    "sidebar_bg": "#D6D8E2",
+    "sidebar_dock_bg": "#CDD0DC",
+    "card_bg": "#ECEEF3",
+    "row_active_bg": "#CFDDF7",
+    "row_hover_bg": "#DCE0EC",
+    "drawer_bg": "#E9EBF0",
+    "modal_bg": "#F0F2F6",
+    "border_subtle": "#C2C7D6",
+    "border_active": "#2E7DE9",
+    "text_primary": "#27304A",
+    "text_secondary": "#434D6B",
+    "text_muted": "#5E6885",
+    "scrim": "#0F172A"
+  },
+  "semantic": {
+    "accent": "#1D4ED8",
+    "accent_hover": "#1E40AF",
+    "on_accent": "#FFFFFF",
+    "on_solid_dark": "#FFFFFF",
+    "on_solid_light": "#27304A",
+    "switch_knob": "#FFFFFF",
+    "running": "#075985",
+    "ready": "#166534",
+    "warning": "#92400E",
+    "danger": "#9F1239",
+    "purple": "#5B21B6",
+    "cyan": "#115E59",
+    "info": "#075985"
+  },
+  "telemetry": {
+    "model": "#075985",
+    "effort_fg": "#115E59",
+    "effort_bg": "#0F766E",
+    "popover_effort": "#115E59",
+    "cost": "#9F1239",
+    "tokens": "#9A3412",
+    "speed": "#115E59",
+    "speed_kpi": "#075985",
+    "cache": "#166534",
+    "prompts": "#5B21B6",
+    "window": "#1D4ED8",
+    "context_bar": "#5B21B6",
+    "context_pct": "#1D4ED8",
+    "quota_ok": "#166534",
+    "progress_track": "#B4BCD0",
+    "progress_marker": "#1E2538",
+    "ring_track": "#7E88A6",
+    "capsule_border": "#AEB6CA",
+    "popover_border": "#AEB6CA",
+    "net_down": "#166534",
+    "net_up": "#075985",
+    "mem_value": "#27304A",
+    "project_badge": "#166534"
+  },
+  "dashboard": {
+    "teal": "#115E59",
+    "coral": "#9A3412",
+    "mint": "#115E59",
+    "sessions": "#166534",
+    "heatmap_empty": "#B4BCD0",
+    "heatmap_highlight": "#1E2538",
+    "comp_input": "#1D4ED8",
+    "comp_cache_read": "#075985",
+    "series": [
+      "#92400E",
+      "#166534",
+      "#075985",
+      "#5B21B6",
+      "#1D4ED8",
+      "#9F1239"
+    ]
+  },
+  "icons": {
+    "agent_claude": "#9A3412",
+    "agent_codex": "#181E29",
+    "agent_codebuddy": "#065F46",
+    "agent_grok": "#111827",
+    "agent_agy": "#1D4ED8",
+    "agent_shell": "#166534",
+    "shell_chevron": "#334155",
+    "shell_cursor": "#1D4ED8",
+    "action_btn_bg": {
+      "color": "#ECEEF3",
+      "alpha": 0.96
+    },
+    "action_btn_border": {
+      "color": "#C2C7D6",
+      "alpha": 1.0
+    },
+    "action_btn_fg": "#374151",
+    "action_btn_hover_bg": {
+      "color": "#1D4ED8",
+      "alpha": 0.14
+    },
+    "action_btn_active_bg": {
+      "color": "#1D4ED8",
+      "alpha": 0.16
+    },
+    "action_btn_active_border": {
+      "color": "#1D4ED8",
+      "alpha": 0.75
+    },
+    "action_btn_active_fg": "#1E40AF",
+    "pin_idle_bg": {
+      "color": "#ECEEF3",
+      "alpha": 0.96
+    },
+    "pin_idle_border": {
+      "color": "#C2C7D6",
+      "alpha": 1.0
+    },
+    "pin_idle_fg": "#374151",
+    "pin_active_bg": {
+      "color": "#1D4ED8",
+      "alpha": 0.14
+    },
+    "pin_active_border": {
+      "color": "#1D4ED8",
+      "alpha": 0.55
+    },
+    "pin_active_fg": "#1E40AF",
+    "git_branch_fg": "#9D174D",
+    "git_branch_bg": {
+      "color": "#9D174D",
+      "alpha": 0.1
+    },
+    "new_project_fg": "#1E40AF",
+    "dock_icon_fg": "#374151",
+    "project_accents": [
+      "#115E59",
+      "#9D174D",
+      "#166534",
+      "#1D4ED8",
+      "#9A3412",
+      "#5B21B6"
+    ]
+  },
+  "file_icons": {
+    "folder": "#075985",
+    "root_folder": "#166534",
+    "markdown": "#1D4ED8",
+    "json": "#92400E",
+    "config": "#166534",
+    "database": "#5B21B6",
+    "style": "#075985",
+    "table": "#115E59",
+    "code_warm": "#9A3412",
+    "media_danger": "#9F1239",
+    "font": "#334155",
+    "archive": "#334155"
+  },
+  "lightbox": {
+    "canvas_dark": "#0E1017",
+    "canvas_light": "#F4F6FA",
+    "canvas_checker": "#8A919E"
+  },
+  "terminal": {
+    "bg": "#E6E8EE",
+    "fg": "#27304A",
+    "cursor": "#2E7DE9",
+    "ansi": [
+      "#27304A",
+      "#C64343",
+      "#387068",
+      "#8C6C3E",
+      "#2E7DE9",
+      "#7847BD",
+      "#007197",
+      "#565F89",
+      "#6E779A",
+      "#F52A65",
+      "#587539",
+      "#B15C00",
+      "#2E7DE9",
+      "#9854F1",
+      "#007197",
+      "#1A2033"
+    ]
+  }
+}

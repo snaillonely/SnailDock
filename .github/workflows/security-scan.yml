@@ -1,0 +1,73 @@
+name: Secret & Privacy Hygiene Scan
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+# Strictly read-only, credential-free continuous secret & privacy scanning (Doc 10 S09/S10).
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-and-hygiene-scan:
+    name: Full-History Secret & Privacy Guard (Credential-Free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout full git history (read-only, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify script syntax & sensitive .gitignore hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check
+          for script in scripts/*.sh; do bash -n "$script"; done
+          python3 -B -m py_compile scripts/*.py
+          for sample in \
+            "scripts/__pycache__/sync_pricing.cpython-315.pyc" \
+            "AuthKey_SYNTH12345.p8" \
+            "certs/dev.p12" \
+            "snaildock-signing.keychain-db" \
+            "release-ed25519.pkcs8" \
+            ".dev-trust/profile.json" \
+            "release_context.json" \
+            "release_outputs.json" \
+            "notary_submission_dmg.json" \
+            "notary_log_dmg_redacted.json"; do
+            git check-ignore -q --no-index "${sample}"
+          done
+
+      - name: Run SnailDock deterministic working-tree & full-history redacted scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORT_OUT="${RUNNER_TEMP}/snaildock-secret-scan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          python3 -B ./scripts/scan_repo_secrets.py \
+            --scope all \
+            --rev-range all \
+            --ci \
+            --report-out "${REPORT_OUT}"
+
+      - name: Run pinned Gitleaks scan (zero artifact upload on public repository)
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: '8.24.2'
+          GITLEAKS_CONFIG: '.gitleaks.toml'
+          GITLEAKS_ENABLE_COMMENTS: 'false'
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
+          GITLEAKS_ENABLE_SUMMARY: 'true'

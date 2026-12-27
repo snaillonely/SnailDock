@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>{{TITLE}}</title>
+  <script>
+    (() => {
+      const hex = "{{BG}}".trim().replace(/^#/, "");
+      if (/^[0-9a-f]{6}$/i.test(hex)) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        document.documentElement.style.colorScheme = lum > 0.5 ? "light" : "dark";
+        document.documentElement.dataset.theme = lum > 0.5 ? "light" : "dark";
+      }
+    })();
+  </script>
+  <style>
+    @layer base, layout, components;
+
+    @layer base {
+      :root {
+        --bg: {{BG}};
+        --fg: {{FG}};
+        --card-bg: {{CARD_BG}};
+        --accent: {{ACCENT}};
+        --muted: {{MUTED}};
+        --border: rgba(128, 128, 128, 0.24);
+        --border: color-mix(in oklab, var(--fg) 12%, transparent);
+        --hover-bg: rgba(128, 128, 128, 0.16);
+        --hover-bg: color-mix(in oklab, var(--fg) 10%, transparent);
+        --active-bg: rgba(88, 166, 255, 0.18);
+        --active-bg: color-mix(in oklab, var(--accent) 18%, transparent);
+        --checker-a: rgba(128, 128, 128, 0.16);
+        --checker-b: transparent;
+        color-scheme: light dark;
+        accent-color: var(--accent);
+      }
+
+      :where(html, body, header, main, footer, div, button, img, span, h1, p) {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        block-size: 100vh;
+        block-size: 100dvh;
+        overflow: hidden;
+        background-color: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        line-height: 1.4;
+      }
+    }
+
+    @layer layout {
+      body {
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr) auto;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-block: 10px;
+        padding-inline: 14px;
+        background-color: var(--card-bg);
+        border-block-end: 1px solid var(--border);
+        min-inline-size: 0;
+      }
+
+      .stage {
+        position: relative;
+        overflow: hidden;
+        display: grid;
+        place-items: center;
+        min-block-size: 0;
+        user-select: none;
+        -webkit-user-select: none;
+        background-color: var(--bg);
+      }
+
+      .stage.is-checker {
+        background-image: conic-gradient(
+          var(--checker-a) 90deg,
+          var(--checker-b) 90deg 180deg,
+          var(--checker-a) 180deg 270deg,
+          var(--checker-b) 270deg
+        );
+        background-size: 20px 20px;
+      }
+
+      .stage[data-pannable="true"] {
+        cursor: grab;
+        touch-action: none;
+      }
+
+      .stage[data-dragging="true"] {
+        cursor: grabbing;
+      }
+
+      .toolbar-wrap {
+        display: flex;
+        justify-content: center;
+        padding-block: 10px;
+        padding-inline: 14px;
+        background-color: var(--card-bg);
+        border-block-start: 1px solid var(--border);
+      }
+    }
+
+    @layer components {
+      .title-group {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-inline-size: 0;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 0.8125rem;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .badge {
+        flex-shrink: 0;
+        padding-block: 2px;
+        padding-inline: 6px;
+        border-radius: 5px;
+        border: 1px solid var(--border);
+        font-size: 0.6875rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      .meta {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.75rem;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .meta-sep {
+        opacity: 0.45;
+      }
+
+      .canvas-layer {
+        --tx: 0px;
+        --ty: 0px;
+        --scale: 1;
+        --rot: 0deg;
+        transform: translate3d(var(--tx), var(--ty), 0) scale(var(--scale)) rotate(var(--rot));
+        transform-origin: center center;
+        will-change: transform;
+        display: grid;
+        place-items: center;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .canvas-layer.is-animated {
+          transition: transform 140ms cubic-bezier(0.2, 0, 0, 1);
+        }
+      }
+
+      #preview-img {
+        display: block;
+        max-inline-size: none;
+        max-block-size: none;
+        opacity: 0;
+      }
+
+      #preview-img.is-ready {
+        opacity: 1;
+        transition: opacity 120ms ease-out;
+      }
+
+      .toolbar {
+        display: inline-flex;
+        align-items: center;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 4px;
+      }
+
+      .tool-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-inline-size: 28px;
+        min-block-size: 28px;
+        padding-block: 4px;
+        padding-inline: 8px;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--fg);
+        font: inherit;
+        font-size: 0.75rem;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+      }
+
+      .tool-btn:hover:not(:disabled) {
+        background-color: var(--hover-bg);
+      }
+
+      .tool-btn[aria-pressed="true"] {
+        background-color: var(--active-bg);
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      .tool-btn:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .tool-btn svg {
+        inline-size: 15px;
+        block-size: 15px;
+      }
+
+      .zoom-readout {
+        min-inline-size: 56px;
+      }
+
+      .divider {
+        inline-size: 1px;
+        block-size: 16px;
+        margin-inline: 4px;
+        background-color: var(--border);
+      }
+
+      .error-box {
+        max-inline-size: 360px;
+        padding-block: 18px;
+        padding-inline: 22px;
+        border-radius: 12px;
+        background-color: var(--card-bg);
+        border: 1px solid var(--border);
+        text-align: center;
+      }
+
+      .error-box p {
+        margin: 0;
+        font-size: 0.875rem;
+        color: var(--muted);
+      }
+
+      .error-box strong {
+        display: block;
+        margin-block-end: 6px;
+        color: var(--fg);
+        font-size: 0.9375rem;
+      }
+
+      @media (pointer: coarse) {
+        .tool-btn {
+          min-inline-size: 36px;
+          min-block-size: 36px;
+        }
+      }
+
+      @media (forced-colors: active) {
+        .topbar,
+        .toolbar-wrap,
+        .badge,
+        .error-box {
+          border-color: CanvasText;
+        }
+
+        .tool-btn {
+          border-color: ButtonBorder;
+        }
+
+        .tool-btn[aria-pressed="true"] {
+          border-color: Highlight;
+        }
+      }
+    }
+  </style>
+</head>
+<body data-ext="{{EXT}}" data-size="{{SIZE_STR}}">
+  <header class="topbar">
+    <div class="title-group">
+      <h1 title="{{TITLE}}">{{TITLE}}</h1>
+      <span class="badge">{{EXT}}</span>
+    </div>
+    <div class="meta">
+      <span id="dim-label" hidden></span>
+      <span id="dim-sep" class="meta-sep" aria-hidden="true" hidden>·</span>
+      <span>{{SIZE_STR}}</span>
+    </div>
+  </header>
+
+  <main id="stage" class="stage" aria-label="Image preview canvas">
+    <div id="canvas-layer" class="canvas-layer">
+      <img
+        id="preview-img"
+        src="{{SRC}}"
+        alt="{{TITLE}}"
+        fetchpriority="high"
+        decoding="async"
+        draggable="false"
+      >
+    </div>
+    <div id="error-state" class="error-box" role="alert" hidden>
+      <strong>Unable to display image</strong>
+      <p>The file could not be decoded as a supported image format.</p>
+    </div>
+  </main>
+
+  <footer class="toolbar-wrap">
+    <div class="toolbar" role="toolbar" aria-label="Image viewer controls">
+      <button id="btn-zoom-out" class="tool-btn" type="button" aria-label="Zoom out">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 12h14"></path>
+        </svg>
+      </button>
+      <button id="btn-fit" class="tool-btn zoom-readout" type="button" aria-label="Fit, reset zoom to fit" aria-pressed="true">
+        Fit
+      </button>
+      <button id="btn-zoom-in" class="tool-btn" type="button" aria-label="Zoom in">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"></path>
+        </svg>
+      </button>
+      <button id="btn-actual" class="tool-btn" type="button" aria-label="1:1 actual size" aria-pressed="false">
+        1:1
+      </button>
+      <span class="divider" aria-hidden="true"></span>
+      <button id="btn-rotate" class="tool-btn" type="button" aria-label="Rotate 90 degrees clockwise">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0 -2.3 5.6"></path>
+          <path d="M20 5v6h-6"></path>
+        </svg>
+      </button>
+      <button id="btn-checker" class="tool-btn" type="button" aria-label="Toggle transparency grid" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+          <path d="M4 12h16M12 4v16"></path>
+        </svg>
+      </button>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      const stage = document.getElementById("stage");
+      const layer = document.getElementById("canvas-layer");
+      const img = document.getElementById("preview-img");
+      const errorBox = document.getElementById("error-state");
+      const dimLabel = document.getElementById("dim-label");
+      const dimSep = document.getElementById("dim-sep");
+      const btnOut = document.getElementById("btn-zoom-out");
+      const btnFit = document.getElementById("btn-fit");
+      const btnIn = document.getElementById("btn-zoom-in");
+      const btnActual = document.getElementById("btn-actual");
+      const btnRotate = document.getElementById("btn-rotate");
+      const btnChecker = document.getElementById("btn-checker");
+
+      const MIN_SCALE = 0.1;
+      const MAX_SCALE = 16;
+      const PADDING = 32;
+      const ext = (document.body.dataset.ext || "").toUpperCase();
+
+      const state = {
+        natW: 0,
+        natH: 0,
+        scale: 1,
+        tx: 0,
+        ty: 0,
+        rotation: 0,
+        mode: "fit",
+        dragging: false,
+        dragStartX: 0,
+        dragStartY: 0,
+        originTx: 0,
+        originTy: 0,
+        pointerId: null
+      };
+
+      const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+      function rotatedSize() {
+        const swapped = Math.abs(state.rotation) % 180 === 90;
+        return {
+          w: swapped ? state.natH : state.natW,
+          h: swapped ? state.natW : state.natH
+        };
+      }
+
+      function computeFitScale() {
+        const rect = stage.getBoundingClientRect();
+        const { w, h } = rotatedSize();
+        if (!w || !h || rect.width <= 0 || rect.height <= 0) return 1;
+        const availW = Math.max(32, rect.width - PADDING * 2);
+        const availH = Math.max(32, rect.height - PADDING * 2);
+        const raw = Math.min(availW / w, availH / h);
+        if (ext === "SVG") {
+          return clamp(raw, MIN_SCALE, Math.max(1, Math.min(raw, 6)));
+        }
+        return clamp(Math.min(1, raw), MIN_SCALE, MAX_SCALE);
+      }
+
+      function updatePannable() {
+        const rect = stage.getBoundingClientRect();
+        const { w, h } = rotatedSize();
+        const over = w * state.scale > rect.width + 1 || h * state.scale > rect.height + 1;
+        stage.dataset.pannable = over ? "true" : "false";
+      }
+
+      function render(animate) {
+        layer.classList.toggle("is-animated", Boolean(animate));
+        layer.style.setProperty("--tx", `${state.tx.toFixed(2)}px`);
+        layer.style.setProperty("--ty", `${state.ty.toFixed(2)}px`);
+        layer.style.setProperty("--scale", state.scale.toFixed(4));
+        layer.style.setProperty("--rot", `${state.rotation}deg`);
+
+        const pct = Math.round(state.scale * 100);
+        btnFit.textContent = `${pct}%`;
+        btnFit.setAttribute("aria-label", `${pct}%, reset zoom to fit`);
+        btnFit.setAttribute("aria-pressed", String(state.mode === "fit"));
+        btnActual.setAttribute("aria-pressed", String(Math.abs(state.scale - 1) < 0.01 && state.mode !== "fit"));
+        updatePannable();
+      }
+
+      function applyFit(animate) {
+        state.mode = "fit";
+        state.scale = computeFitScale();
+        state.tx = 0;
+        state.ty = 0;
+        render(animate);
+      }
+
+      function applyActual(animate) {
+        state.mode = "actual";
+        state.scale = 1;
+        state.tx = 0;
+        state.ty = 0;
+        render(animate);
+      }
+
+      function zoomAt(nextScale, clientX, clientY, animate) {
+        const clamped = clamp(nextScale, MIN_SCALE, MAX_SCALE);
+        if (Math.abs(clamped - state.scale) < 1e-4) return;
+        const rect = stage.getBoundingClientRect();
+        const cx = (clientX ?? rect.left + rect.width / 2) - (rect.left + rect.width / 2);
+        const cy = (clientY ?? rect.top + rect.height / 2) - (rect.top + rect.height / 2);
+        const ratio = clamped / state.scale;
+        state.tx = cx - (cx - state.tx) * ratio;
+        state.ty = cy - (cy - state.ty) * ratio;
+        state.scale = clamped;
+        state.mode = "custom";
+        render(animate);
+      }
+
+      function toggleChecker() {
+        const next = !stage.classList.contains("is-checker");
+        stage.classList.toggle("is-checker", next);
+        btnChecker.setAttribute("aria-pressed", String(next));
+      }
+
+      function handleLoaded() {
+        state.natW = img.naturalWidth || img.width || 256;
+        state.natH = img.naturalHeight || img.height || 256;
+        img.width = state.natW;
+        img.height = state.natH;
+        dimLabel.textContent = `${state.natW} × ${state.natH}`;
+        dimLabel.hidden = false;
+        dimSep.hidden = false;
+        errorBox.hidden = true;
+        layer.hidden = false;
+        if (ext === "PNG" || ext === "SVG" || ext === "WEBP" || ext === "ICO") {
+          stage.classList.add("is-checker");
+          btnChecker.setAttribute("aria-pressed", "true");
+        }
+        applyFit(false);
+        img.classList.add("is-ready");
+      }
+
+      img.addEventListener("load", handleLoaded);
+      img.addEventListener("error", () => {
+        layer.hidden = true;
+        errorBox.hidden = false;
+      });
+      if (img.complete && img.naturalWidth > 0) {
+        handleLoaded();
+      }
+
+      btnIn.addEventListener("click", () => zoomAt(state.scale * 1.25, null, null, true));
+      btnOut.addEventListener("click", () => zoomAt(state.scale / 1.25, null, null, true));
+      btnFit.addEventListener("click", () => applyFit(true));
+      btnActual.addEventListener("click", () => applyActual(true));
+      btnRotate.addEventListener("click", () => {
+        state.rotation = (state.rotation + 90) % 360;
+        if (state.mode === "fit") {
+          applyFit(true);
+        } else {
+          render(true);
+        }
+      });
+      btnChecker.addEventListener("click", toggleChecker);
+
+      stage.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0025));
+        zoomAt(state.scale * factor, e.clientX, e.clientY, false);
+      }, { passive: false });
+
+      stage.addEventListener("dblclick", (e) => {
+        if (state.mode === "fit") {
+          const target = Math.abs(state.scale - 1) < 0.05 ? 2 : 1;
+          zoomAt(target, e.clientX, e.clientY, true);
+        } else {
+          applyFit(true);
+        }
+      });
+
+      stage.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || stage.dataset.pannable !== "true") return;
+        state.dragging = true;
+        state.pointerId = e.pointerId;
+        state.dragStartX = e.clientX;
+        state.dragStartY = e.clientY;
+        state.originTx = state.tx;
+        state.originTy = state.ty;
+        stage.dataset.dragging = "true";
+        stage.setPointerCapture(e.pointerId);
+      });
+
+      stage.addEventListener("pointermove", (e) => {
+        if (!state.dragging || e.pointerId !== state.pointerId) return;
+        state.tx = state.originTx + (e.clientX - state.dragStartX);
+        state.ty = state.originTy + (e.clientY - state.dragStartY);
+        render(false);
+      });
+
+      const endDrag = (e) => {
+        if (!state.dragging || e.pointerId !== state.pointerId) return;
+        state.dragging = false;
+        state.pointerId = null;
+        delete stage.dataset.dragging;
+      };
+      stage.addEventListener("pointerup", endDrag);
+      stage.addEventListener("pointercancel", endDrag);
+
+      document.addEventListener("keydown", (e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          zoomAt(state.scale * 1.25, null, null, true);
+        } else if (e.key === "-") {
+          e.preventDefault();
+          zoomAt(state.scale / 1.25, null, null, true);
+        } else if (e.key === "0") {
+          e.preventDefault();
+          applyFit(true);
+        } else if (e.key === "1") {
+          e.preventDefault();
+          applyActual(true);
+        } else if (e.key === "r" || e.key === "R") {
+          e.preventDefault();
+          state.rotation = (state.rotation + 90) % 360;
+          if (state.mode === "fit") applyFit(true);
+          else render(true);
+        } else if (e.key === "b" || e.key === "B") {
+          e.preventDefault();
+          toggleChecker();
+        }
+      });
+
+      if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(() => {
+          if (state.natW > 0 && state.mode === "fit") {
+            applyFit(false);
+          } else {
+            updatePannable();
+          }
+        }).observe(stage);
+      } else {
+        window.addEventListener("resize", () => {
+          if (state.natW > 0 && state.mode === "fit") applyFit(false);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

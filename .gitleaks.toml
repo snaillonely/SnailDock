@@ -1,0 +1,36 @@
+# Pinned Gitleaks configuration for SnailDock pre-open-source & continuous CI scanning (Doc 10 S09/S10).
+title = "SnailDock Secret & Signing Credential Policy"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "snaildock-ed25519-or-apple-signing-b64"
+description = "Hardcoded SnailDock Ed25519 or Apple P12/P8 base64 signing secret assignment"
+regex = '''(?:SNAILDOCK_ED25519_PRIVATE_KEY_B64|APPLE_CERTIFICATE_P12_BASE64|APPLE_NOTARY_KEY_BASE64|APPLE_CERTIFICATE_PASSWORD)\s*[:=]\s*["']?[A-Za-z0-9+/=]{24,}'''
+tags = ["signing", "release", "snaildock"]
+
+[[rules]]
+id = "snaildock-apple-authkey-p8"
+description = "Apple App Store Connect Notary AuthKey .p8 filename or PEM block"
+regex = '''\bAuthKey_[A-Z0-9]{10}\.p8\b'''
+tags = ["apple", "notary", "snaildock"]
+
+[allowlist]
+description = "Allow synthetic redaction/isolation test markers in SnailDock security e2e suites and vendored upstream GPUI test fixtures"
+paths = [
+    '''^vendor/gpui/''',
+    '''^scripts/scan_repo_secrets\.py$''',
+    '''^crates/snaildock-update/tests/s06_log_redaction_e2e\.rs$''',
+]
+regexTarget = "line"
+regexes = [
+    '''SYNTH_''',
+    '''AuthKey_SYNTH''',
+    '''TOPSECRET111''',
+    '''SECRET_WAIT_TOK''',
+    '''SUPER_SECRET_AWS_TOKEN''',
+    '''BEARER_SECRET_999''',
+    '''https?://user:pass@example\.com/''',
+    '''\$\{\{\s*secrets\.''',
+]

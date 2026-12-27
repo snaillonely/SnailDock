@@ -1,0 +1,617 @@
+name: Build & Publish macOS Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      bump_version:
+        description: '编译前自动将补丁版本号 +1 并提交回 main'
+        required: false
+        default: true
+        type: boolean
+
+# Default read-only token permissions across the entire workflow (Doc 10 S02).
+permissions:
+  contents: read
+
+# Unified workflow-wide serial constraint across version allocation, build, signing, verification,
+# and publish so two release runs can NEVER interleave or allow a delayed older run to overwrite
+# `latest` (Doc 07 §4.1 / R12).
+concurrency:
+  group: macos-unified-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GIT_DEFAULT_HASH: sha256
+  PINNED_RUST_TOOLCHAIN: '1.96.0'
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+  EXPECTED_RELEASE_REPOSITORY: 'snaillonely/SnailDock'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Minimal version/build allocation & protected-branch preflight.
+  # Runs ONLY audited shell/Python version scripts (NEVER `cargo build`, proc-macros,
+  # or dependency `build.rs`) and holds zero Apple/Ed25519 secrets (S01, S02).
+  # ---------------------------------------------------------------------------
+  allocate-version:
+    name: 1 · Authorize Ref & Allocate Monotonic Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    if: >-
+      github.repository == 'snaillonely/SnailDock' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' &&
+        github.actor != 'github-actions[bot]' &&
+        !contains(github.event.head_commit.message, '[skip ci]') &&
+        !contains(github.event.head_commit.message, '[ci skip]')))
+    outputs:
+      should_build: ${{ steps.alloc.outputs.should_build }}
+      version: ${{ steps.alloc.outputs.version }}
+      build_number: ${{ steps.alloc.outputs.build_number }}
+      tag: ${{ steps.alloc.outputs.tag }}
+      release_sha: ${{ steps.alloc.outputs.release_sha }}
+      short_sha: ${{ steps.alloc.outputs.short_sha }}
+
+    steps:
+      - name: Checkout protected main branch for version allocation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+
+      - name: Verify repository, event, ref & origin/main commit ancestry
+        shell: bash
+        env:
+          ACTUAL_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/release_gate_macos.sh scripts/bump_patch_version.sh
+          ./scripts/release_gate_macos.sh verify-release-authorization \
+            --expected-repo "${EXPECTED_RELEASE_REPOSITORY}" \
+            --actual-repo "${ACTUAL_REPO}" \
+            --event-name "${EVENT_NAME}" \
+            --ref "${GIT_REF}" \
+            --actor "${ACTOR}" \
+            --protected-branch "main" \
+            --verify-origin-ancestry
+
+      - name: Allocate monotonic version/build & verify tag immutability
+        id: alloc
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_BUMP_VERSION: ${{ inputs.bump_version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          ALLOC_DIR="${RUNNER_TEMP}/alloc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "${ALLOC_DIR}"
+          mkdir -p "${ALLOC_DIR}"
+          ./scripts/release_gate_macos.sh allocate-and-bump \
+            --protected-branch "main" \
+            --event-name "${EVENT_NAME}" \
+            --before-sha "${BEFORE_SHA:-}" \
+            --bump-version "${INPUT_BUMP_VERSION:-true}" \
+            --run-number "${RUN_NUMBER}" \
+            --context-out "${ALLOC_DIR}/release_context.json" \
+            --github-output "${GITHUB_OUTPUT}"
+          if [[ -f "${ALLOC_DIR}/release_context.json" ]]; then
+            echo "ALLOC_DIR=${ALLOC_DIR}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Upload allocated release_context for isolated build job
+        if: steps.alloc.outputs.should_build == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-context-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: ${{ env.ALLOC_DIR }}/release_context.json
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Read-only, credential-free Section 5 regression gate & release build.
+  # Holds `contents: read`, `persist-credentials: false`, and ZERO signing or
+  # repository write tokens, so Cargo build scripts and rust-cache are 100%
+  # isolated from both signing keys and repository write permissions (S01, S02).
+  # ---------------------------------------------------------------------------
+  build-and-test:
+    name: 2 · Test & Compile arm64 Binaries (Read-Only, Credential-Free)
+    needs: allocate-version
+    if: needs.allocate-version.outputs.should_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX: ${{ vars.SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX }}
+      SNAILDOCK_APPLE_TEAM_ID: ${{ vars.SNAILDOCK_APPLE_TEAM_ID }}
+
+    steps:
+      - name: Checkout exact allocated release commit (read-only, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.allocate-version.outputs.release_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Allocate job-isolated absolute Cargo target & handoff directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOB_TARGET_DIR="${RUNNER_TEMP}/cargo-target-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          JOB_HANDOFF_DIR="${RUNNER_TEMP}/build-handoff-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "${JOB_HANDOFF_DIR}"
+          mkdir -p "${JOB_TARGET_DIR}" "${JOB_HANDOFF_DIR}/bin"
+          echo "CARGO_TARGET_DIR=${JOB_TARGET_DIR}" >> "${GITHUB_ENV}"
+          echo "JOB_HANDOFF_DIR=${JOB_HANDOFF_DIR}" >> "${GITHUB_ENV}"
+          echo "RELEASE_CONTEXT_PATH=${JOB_HANDOFF_DIR}/release_context.json" >> "${GITHUB_ENV}"
+          echo "BUILD_MANIFEST_PATH=${JOB_HANDOFF_DIR}/build_manifest.json" >> "${GITHUB_ENV}"
+
+      - name: Download allocated release_context
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-context-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.JOB_HANDOFF_DIR }}
+
+      - name: Install pinned Rust toolchain (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.PINNED_RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies (strictly in read-only credential-free build job)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: macos-arm64-release-v2
+          cache-Directories: ${{ env.CARGO_TARGET_DIR }}
+
+      - name: Run mandatory Section 5 regression test gate (credential-free)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          gh --version
+          sw_vers
+          uname -m
+          git diff --check
+          for script in scripts/*.sh; do bash -n "$script"; done
+          python3 -B -m py_compile scripts/sign_release_envelope.py
+          cargo build --locked -p snaildock -p snaildock-muxd -p snaildock-cored -p snaildock-hook
+          cargo test --locked --no-fail-fast -p snaildock-update -p snaildock-shell -p snaildock-muxd -p snaildock-cored -p snaildock -p snaildock-domain -p snaildock-sys -- --test-threads=1
+          cargo test --locked -p snaildock-ui --lib -- r06_ r10_ --test-threads=1
+          cargo check --locked --workspace
+
+      - name: Compile arm64 release binaries & seal SHA-256 build manifest (credential-free)
+        shell: bash
+        env:
+          SNAILDOCK_BUILD_NUMBER: ${{ needs.allocate-version.outputs.build_number }}
+          SNAILDOCK_COMMIT_SHA: ${{ needs.allocate-version.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/release_gate_macos.sh
+          cargo build --locked --workspace --release --target aarch64-apple-darwin
+          BIN_SRC="${CARGO_TARGET_DIR}/aarch64-apple-darwin/release"
+          ./scripts/release_gate_macos.sh record-build-manifest \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --bin-dir "${BIN_SRC}" \
+            --out "${BUILD_MANIFEST_PATH}"
+          for bin_name in snaildock snaildock-ui-worker snaildock-muxd snaildock-cored snaildock-hook; do
+            cp "${BIN_SRC}/${bin_name}" "${JOB_HANDOFF_DIR}/bin/${bin_name}"
+          done
+
+      - name: Upload unsigned compiled binaries & SHA-256 build manifest for signing job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ env.JOB_HANDOFF_DIR }}/release_context.json
+            ${{ env.JOB_HANDOFF_DIR }}/build_manifest.json
+            ${{ env.JOB_HANDOFF_DIR }}/bin/*
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Protected `release` Environment signing & notarization (`contents: read`).
+  # Verifies release authorization & binary SHA-256 provenance BEFORE importing
+  # Apple credentials, NEVER runs Cargo, scrubs Apple keychain before Ed25519
+  # envelope signing, and signs via standalone `sign_release_envelope.py` (S01, S02).
+  # ---------------------------------------------------------------------------
+  sign-and-notarize:
+    name: 3 · Apple Sign/Notarize & Seal Ed25519 Envelope (Protected Release Env)
+    needs:
+      - allocate-version
+      - build-and-test
+    if: >-
+      github.repository == 'snaillonely/SnailDock' &&
+      github.ref == 'refs/heads/main' &&
+      needs.allocate-version.outputs.should_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+    env:
+      SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX: ${{ vars.SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX }}
+      SNAILDOCK_APPLE_TEAM_ID: ${{ vars.SNAILDOCK_APPLE_TEAM_ID }}
+
+    steps:
+      - name: Checkout exact allocated release commit (read-only, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.allocate-version.outputs.release_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare isolated signing directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGN_INPUT_DIR="${RUNNER_TEMP}/sign-input-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          SIGN_TARGET_DIR="${RUNNER_TEMP}/prebuilt-target-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          SIGN_TEMP_CREDS="${RUNNER_TEMP}/apple-creds-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          JOB_OUT_DIR="${RUNNER_TEMP}/release-out-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          PUBLIC_HANDOFF_DIR="${RUNNER_TEMP}/public-handoff-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          PUBLIC_SIGN_AUDIT_DIR="${RUNNER_TEMP}/public-sign-audit-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "${SIGN_INPUT_DIR}" "${SIGN_TARGET_DIR}" "${SIGN_TEMP_CREDS}" "${JOB_OUT_DIR}" "${PUBLIC_HANDOFF_DIR}" "${PUBLIC_SIGN_AUDIT_DIR}"
+          mkdir -p "${SIGN_INPUT_DIR}" "${SIGN_TARGET_DIR}/aarch64-apple-darwin/release" "${SIGN_TEMP_CREDS}" "${JOB_OUT_DIR}" "${PUBLIC_HANDOFF_DIR}" "${PUBLIC_SIGN_AUDIT_DIR}"
+          chmod 700 "${SIGN_TEMP_CREDS}" "${JOB_OUT_DIR}"
+          echo "SIGN_INPUT_DIR=${SIGN_INPUT_DIR}" >> "${GITHUB_ENV}"
+          echo "SIGN_TARGET_DIR=${SIGN_TARGET_DIR}" >> "${GITHUB_ENV}"
+          echo "SIGN_TEMP_CREDS=${SIGN_TEMP_CREDS}" >> "${GITHUB_ENV}"
+          echo "JOB_OUT_DIR=${JOB_OUT_DIR}" >> "${GITHUB_ENV}"
+          echo "PUBLIC_HANDOFF_DIR=${PUBLIC_HANDOFF_DIR}" >> "${GITHUB_ENV}"
+          echo "PUBLIC_SIGN_AUDIT_DIR=${PUBLIC_SIGN_AUDIT_DIR}" >> "${GITHUB_ENV}"
+          echo "RELEASE_CONTEXT_PATH=${JOB_OUT_DIR}/release_context.json" >> "${GITHUB_ENV}"
+
+      - name: Download unsigned build artifacts from Job 2
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.SIGN_INPUT_DIR }}
+
+      - name: Verify release authorization, commit ancestry & all 5 binary SHA-256 digests before credential import
+        shell: bash
+        env:
+          ACTUAL_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+          EXPECTED_SHA: ${{ needs.allocate-version.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/release_gate_macos.sh scripts/bundle_macos_app.sh scripts/sign_release_envelope.py
+          ./scripts/release_gate_macos.sh verify-release-authorization \
+            --expected-repo "${EXPECTED_RELEASE_REPOSITORY}" \
+            --actual-repo "${ACTUAL_REPO}" \
+            --event-name "${EVENT_NAME}" \
+            --ref "${GIT_REF}" \
+            --actor "${ACTOR}" \
+            --protected-branch "main" \
+            --expected-commit "${EXPECTED_SHA}" \
+            --verify-origin-ancestry
+          cp "${SIGN_INPUT_DIR}/release_context.json" "${RELEASE_CONTEXT_PATH}"
+          for bin_name in snaildock snaildock-ui-worker snaildock-muxd snaildock-cored snaildock-hook; do
+            cp "${SIGN_INPUT_DIR}/bin/${bin_name}" "${SIGN_TARGET_DIR}/aarch64-apple-darwin/release/${bin_name}"
+            chmod 755 "${SIGN_TARGET_DIR}/aarch64-apple-darwin/release/${bin_name}"
+          done
+          ./scripts/release_gate_macos.sh verify-build-provenance \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --manifest "${SIGN_INPUT_DIR}/build_manifest.json" \
+            --bin-dir "${SIGN_TARGET_DIR}/aarch64-apple-darwin/release" \
+            --expected-commit "${EXPECTED_SHA}"
+
+      - name: Import Apple Developer ID certificate & notary key (fail-closed, NO Ed25519 key)
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh import-apple-signing-credentials \
+            --temp-dir "${SIGN_TEMP_CREDS}" \
+            --github-env "${GITHUB_ENV}"
+
+      - name: Assemble, Apple-sign & notarize (.app + .dmg) without Cargo or Ed25519 private key
+        shell: bash
+        env:
+          BUILD_NUMBER: ${{ needs.allocate-version.outputs.build_number }}
+          RELEASE_TAG: ${{ needs.allocate-version.outputs.tag }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          ./scripts/bundle_macos_app.sh release \
+            --channel stable \
+            --build "${BUILD_NUMBER}" \
+            --release-tag "${RELEASE_TAG}" \
+            --notarize \
+            --skip-build \
+            --defer-envelope-signing \
+            --expected-build-manifest "${SIGN_INPUT_DIR}/build_manifest.json" \
+            --target-dir "${SIGN_TARGET_DIR}" \
+            --out-dir "${JOB_OUT_DIR}"
+
+      - name: Scrub temporary Apple signing keychain and notary key immediately after notarization
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh cleanup-apple-signing-credentials \
+            --temp-dir "${SIGN_TEMP_CREDS}"
+
+      - name: Sign snaildock-release.json envelope via standalone trusted Ed25519 signer (sole Ed25519 key step)
+        shell: bash
+        env:
+          SNAILDOCK_ED25519_PRIVATE_KEY_B64: ${{ secrets.SNAILDOCK_ED25519_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          DMG_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dmg_path"])' "${RELEASE_CONTEXT_PATH}")"
+          UNSIGNED_PAYLOAD="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["unsigned_payload_path"])' "${RELEASE_CONTEXT_PATH}")"
+          ENVELOPE_PATH="${JOB_OUT_DIR}/snaildock-release.json"
+          python3 -B ./scripts/sign_release_envelope.py \
+            --unsigned-payload "${UNSIGNED_PAYLOAD}" \
+            --dmg "${DMG_PATH}" \
+            --out "${ENVELOPE_PATH}" \
+            --key-id "release-2026" \
+            --private-key-env "SNAILDOCK_ED25519_PRIVATE_KEY_B64" \
+            --release-context "${RELEASE_CONTEXT_PATH}"
+          ./scripts/release_gate_macos.sh finalize-signed-envelope \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --outputs "${JOB_OUT_DIR}/release_outputs.json" \
+            --envelope "${ENVELOPE_PATH}"
+
+      - name: Verify signed DMG + snaildock-release.json with production TrustRoot & stage whitelisted handoff (zero secrets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dmg_path"])' "${RELEASE_CONTEXT_PATH}")"
+          ENVELOPE_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["envelope_path"])' "${RELEASE_CONTEXT_PATH}")"
+          APP_BUNDLE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app_bundle"])' "${RELEASE_CONTEXT_PATH}")"
+          "${APP_BUNDLE}/Contents/MacOS/snaildock" update verify-local "${DMG_PATH}" "${ENVELOPE_PATH}" --json
+          ./scripts/release_gate_macos.sh export-public-release-audit \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --notary-dir "${JOB_OUT_DIR}" \
+            --mode handoff \
+            --outcome succeeded \
+            --out-dir "${PUBLIC_HANDOFF_DIR}"
+          cp "${DMG_PATH}" "${PUBLIC_HANDOFF_DIR}/$(basename "${DMG_PATH}")"
+          cp "${ENVELOPE_PATH}" "${PUBLIC_HANDOFF_DIR}/snaildock-release.json"
+
+      - name: Upload verified DMG, signed envelope & whitelisted handoff summary for publish job
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-release-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ env.PUBLIC_HANDOFF_DIR }}/*.dmg
+            ${{ env.PUBLIC_HANDOFF_DIR }}/snaildock-release.json
+            ${{ env.PUBLIC_HANDOFF_DIR }}/public_release_handoff.json
+
+      - name: Export whitelisted signing failure audit summary (no paths, notary IDs, or unverified binaries)
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh export-public-release-audit \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --notary-dir "${JOB_OUT_DIR}" \
+            --mode public-audit \
+            --outcome failed \
+            --out-dir "${PUBLIC_SIGN_AUDIT_DIR}"
+
+      - name: Archive whitelisted signing failure audit summary
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-signing-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: ${{ env.PUBLIC_SIGN_AUDIT_DIR }}/public_release_audit.json
+
+      - name: Final safety sweep for temporary Apple keychain & credential files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh cleanup-apple-signing-credentials \
+            --temp-dir "${SIGN_TEMP_CREDS:-${RUNNER_TEMP}}"
+
+  # ---------------------------------------------------------------------------
+  # Job 4: Draft upload, asset read-back verification, isolated archived
+  # old->new upgrade rehearsal, and atomic release publication (`environment: release`,
+  # `persist-credentials: false`, ZERO Apple or Ed25519 private keys; S01, S02).
+  # ---------------------------------------------------------------------------
+  verify-and-publish:
+    name: 4 · Draft Read-Back, Archived Upgrade Gate & Atomic Publish
+    needs:
+      - allocate-version
+      - sign-and-notarize
+    if: >-
+      github.repository == 'snaillonely/SnailDock' &&
+      github.ref == 'refs/heads/main' &&
+      needs.allocate-version.outputs.should_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+    env:
+      SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX: ${{ vars.SNAILDOCK_RELEASE_ED25519_PUBKEY_HEX }}
+      SNAILDOCK_APPLE_TEAM_ID: ${{ vars.SNAILDOCK_APPLE_TEAM_ID }}
+
+    steps:
+      - name: Checkout exact allocated release commit (no persisted git credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.allocate-version.outputs.release_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release authorization & protected branch ancestry before publishing
+        shell: bash
+        env:
+          ACTUAL_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+          EXPECTED_SHA: ${{ needs.allocate-version.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/release_gate_macos.sh
+          ./scripts/release_gate_macos.sh verify-release-authorization \
+            --expected-repo "${EXPECTED_RELEASE_REPOSITORY}" \
+            --actual-repo "${ACTUAL_REPO}" \
+            --event-name "${EVENT_NAME}" \
+            --ref "${GIT_REF}" \
+            --actor "${ACTOR}" \
+            --protected-branch "main" \
+            --expected-commit "${EXPECTED_SHA}" \
+            --verify-origin-ancestry
+
+      - name: Prepare publish verification directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOB_OUT_DIR="${RUNNER_TEMP}/signed-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          JOB_DOWNLOAD_DIR="${RUNNER_TEMP}/draft-readback-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          PUBLIC_AUDIT_DIR="${RUNNER_TEMP}/public-release-audit-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "${JOB_OUT_DIR}" "${JOB_DOWNLOAD_DIR}" "${PUBLIC_AUDIT_DIR}"
+          mkdir -p "${JOB_OUT_DIR}" "${JOB_DOWNLOAD_DIR}" "${PUBLIC_AUDIT_DIR}"
+          chmod 700 "${JOB_OUT_DIR}"
+          echo "JOB_OUT_DIR=${JOB_OUT_DIR}" >> "${GITHUB_ENV}"
+          echo "JOB_DOWNLOAD_DIR=${JOB_DOWNLOAD_DIR}" >> "${GITHUB_ENV}"
+          echo "PUBLIC_AUDIT_DIR=${PUBLIC_AUDIT_DIR}" >> "${GITHUB_ENV}"
+          echo "HANDOFF_MANIFEST_PATH=${JOB_OUT_DIR}/public_release_handoff.json" >> "${GITHUB_ENV}"
+          echo "RELEASE_CONTEXT_PATH=${JOB_OUT_DIR}/release_context.json" >> "${GITHUB_ENV}"
+          echo "UPGRADE_GATE_REPORT_PATH=${JOB_OUT_DIR}/upgrade_gate_report.json" >> "${GITHUB_ENV}"
+
+      - name: Fetch signed-release artifact bundle from Job 3
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signed-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.JOB_OUT_DIR }}
+
+      - name: Reconstruct runner-local release_context from whitelisted handoff & extract verifier binary
+        id: rebind
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "${HANDOFF_MANIFEST_PATH}" "${RELEASE_CONTEXT_PATH}" "${JOB_OUT_DIR}" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          handoff_p, ctx_p, out_dir = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+          handoff = json.load(open(handoff_p, encoding="utf-8"))
+          dmg_name = os.path.basename(handoff["archive_name"])
+          if not dmg_name or dmg_name != handoff["archive_name"]:
+              sys.exit("Error: invalid archive_name in public_release_handoff.json")
+          dmg_p = out_dir / dmg_name
+          env_p = out_dir / "snaildock-release.json"
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for ch in iter(lambda: f.read(65536), b""):
+                      h.update(ch)
+              return h.hexdigest()
+          if sha(dmg_p) != handoff["archive_sha256"]:
+              sys.exit("Error: downloaded DMG SHA-256 does not match signed handoff manifest")
+          if sha(env_p) != handoff["envelope_sha256"]:
+              sys.exit("Error: downloaded snaildock-release.json SHA-256 does not match signed handoff manifest")
+          ctx = dict(handoff)
+          ctx["dmg_sha256"] = handoff["archive_sha256"]
+          ctx["out_dir"] = str(out_dir)
+          ctx["dmg_path"] = str(dmg_p)
+          ctx["envelope_path"] = str(env_p)
+          ctx["app_bundle"] = ""
+          with open(ctx_p, "w", encoding="utf-8") as f:
+              json.dump(ctx, f, indent=2)
+              f.write("\n")
+          os.chmod(ctx_p, 0o600)
+          PY
+          VERIFY_EXTRACT="${RUNNER_TEMP}/verify-app-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          VERIFY_MNT="${RUNNER_TEMP}/verify-mnt-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "${VERIFY_EXTRACT}" "${VERIFY_MNT}"
+          mkdir -p "${VERIFY_EXTRACT}" "${VERIFY_MNT}"
+          DMG_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dmg_path"])' "${RELEASE_CONTEXT_PATH}")"
+          ATTACH_PLIST="$(/usr/bin/hdiutil attach "${DMG_PATH}" -readonly -nobrowse -noautoopen -mountpoint "${VERIFY_MNT}" -plist)"
+          DEV_NODE="$(python3 -c 'import plistlib,sys; pl=plistlib.loads(sys.argv[1].encode()); print(next(e["dev-entry"] for e in pl.get("system-entities",[]) if e.get("dev-entry")))' "${ATTACH_PLIST}")"
+          /usr/bin/ditto --noqtn "${VERIFY_MNT}/SnailDock.app" "${VERIFY_EXTRACT}/SnailDock.app"
+          /usr/bin/hdiutil detach "${DEV_NODE}" -quiet || /usr/bin/hdiutil detach "${DEV_NODE}" -force -quiet
+          /usr/bin/codesign --verify --deep --strict "${VERIFY_EXTRACT}/SnailDock.app"
+          echo "verify_bin=${VERIFY_EXTRACT}/SnailDock.app/Contents/MacOS/snaildock" >> "${GITHUB_OUTPUT}"
+
+      - name: Compare/Upload Draft Release & Re-Download Both Assets for Full Verification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFY_BIN: ${{ steps.rebind.outputs.verify_bin }}
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh stage-and-verify-draft \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --verify-bin "${VERIFY_BIN}" \
+            --download-dir "${JOB_DOWNLOAD_DIR}"
+
+      - name: Execute Real Archived Old-Version -> New-Version Upgrade Gate (or Explicit Bootstrap Record)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFY_BIN: ${{ steps.rebind.outputs.verify_bin }}
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh verify-archived-upgrade \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --downloaded-dir "${JOB_DOWNLOAD_DIR}" \
+            --verify-bin "${VERIFY_BIN}" \
+            --report-out "${UPGRADE_GATE_REPORT_PATH}"
+
+      - name: Re-Verify Protected Branch Ordering & Highest Published Build, Then Publish Atomically
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh publish-atomic \
+            --context "${RELEASE_CONTEXT_PATH}"
+
+      - name: Export whitelisted public release audit summary (no paths, identities, or notary IDs)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/release_gate_macos.sh export-public-release-audit \
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --upgrade-report "${UPGRADE_GATE_REPORT_PATH}" \
+            --mode public-audit \
+            --out-dir "${PUBLIC_AUDIT_DIR}"
+
+      - name: Archive whitelisted public release audit summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-release-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: ${{ env.PUBLIC_AUDIT_DIR }}/public_release_audit.json

@@ -1,0 +1,12 @@
+[package]
+name = "snaildock-markdown-gpui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui.workspace = true
+image.workspace = true
+snaildock-code.workspace = true
+snaildock-code-gpui.workspace = true
+snaildock-document.workspace = true
+snaildock-markdown.workspace = true

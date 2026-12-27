@@ -1,0 +1,11 @@
+[package]
+name = "snaildock-code-gpui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui.workspace = true
+snaildock-code.workspace = true
+snaildock-document.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true

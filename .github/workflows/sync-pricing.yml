@@ -1,0 +1,148 @@
+name: Sync Model Pricing Catalog
+
+on:
+  schedule:
+    # Every Monday at 02:00 UTC (10:00 CST)
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      prune_removed:
+        description: '移除上游已下线的历史模型键（默认 false 以保护旧账单记录）'
+        required: false
+        default: false
+        type: boolean
+
+# Default read-only permissions across the workflow (Doc 10 S02).
+permissions:
+  contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+concurrency:
+  group: sync-pricing
+  cancel-in-progress: true
+
+jobs:
+  compute-and-test:
+    name: 1 · Fetch & Validate Pricing Catalog (Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.repository == 'snaillonely/SnailDock'
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+
+    steps:
+      - name: Checkout repository (read-only, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run pricing sync script
+        env:
+          PRUNE_REMOVED: ${{ inputs.prune_removed || 'false' }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${PRUNE_REMOVED}" == "true" ]]; then
+            EXTRA_ARGS+=(--prune-removed)
+          fi
+          OUT_STAGE="${RUNNER_TEMP}/pricing-stage"
+          rm -rf "${OUT_STAGE}"
+          mkdir -p "${OUT_STAGE}"
+          python3 -B scripts/sync_pricing.py --summary-file "${OUT_STAGE}/pricing-sync-summary.md" "${EXTRA_ARGS[@]}"
+          echo "OUT_STAGE=${OUT_STAGE}" >> "${GITHUB_ENV}"
+
+      - name: Detect changes
+        id: diff
+        run: |
+          if git diff --quiet assets/pricing.json; then
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            echo "No pricing changes detected."
+          else
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+            cp assets/pricing.json "${OUT_STAGE}/pricing.json"
+            git diff --stat assets/pricing.json
+          fi
+
+      - name: Install Rust toolchain & validate PricingCatalog tests
+        if: steps.diff.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Run snaildock-domain pricing tests
+        if: steps.diff.outputs.changed == 'true'
+        run: cargo test --locked -p snaildock-domain pricing
+
+      - name: Upload validated pricing catalog artifact
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validated-pricing-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ env.OUT_STAGE }}/pricing.json
+            ${{ env.OUT_STAGE }}/pricing-sync-summary.md
+
+  open-pricing-pr:
+    name: 2 · Open or Update Pricing Pull Request
+    needs: compute-and-test
+    if: >-
+      github.repository == 'snaillonely/SnailDock' &&
+      needs.compute-and-test.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository for PR branch push
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+
+      - name: Download validated pricing catalog
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: validated-pricing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validated-pricing
+
+      - name: Create or update Pull Request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/validated-pricing"
+          cp "${STAGE}/pricing.json" assets/pricing.json
+          BRANCH="chore/sync-pricing"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "${BRANCH}"
+          git add assets/pricing.json
+          git commit -m "chore(pricing): sync model pricing catalog from LiteLLM & models.dev"
+          git push --force-with-lease origin "${BRANCH}"
+
+          BODY_FILE="${RUNNER_TEMP}/pricing-pr-body.md"
+          {
+            echo "Automated weekly model pricing catalog update via \`scripts/sync_pricing.py\`."
+            echo ""
+            cat "${STAGE}/pricing-sync-summary.md"
+            echo ""
+            echo "Verified with \`cargo test --locked -p snaildock-domain pricing\`."
+          } > "${BODY_FILE}"
+
+          EXISTING_PR="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // ""')"
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr edit "${EXISTING_PR}" --title "chore(pricing): sync model pricing catalog" --body-file "${BODY_FILE}"
+          else
+            gh pr create --base main --head "${BRANCH}" --title "chore(pricing): sync model pricing catalog" --body-file "${BODY_FILE}"
+          fi

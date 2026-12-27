@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>{{TITLE}}</title>
+  <script>
+    (() => {
+      const hex = "{{BG}}".trim().replace(/^#/, "");
+      if (/^[0-9a-f]{6}$/i.test(hex)) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        document.documentElement.style.colorScheme = lum > 0.5 ? "light" : "dark";
+      }
+    })();
+  </script>
+  <style>
+    @layer base, layout, components;
+
+    @layer base {
+      :root {
+        --bg: {{BG}};
+        --fg: {{FG}};
+        --card-bg: {{CARD_BG}};
+        --accent: {{ACCENT}};
+        --muted: {{MUTED}};
+        --border: rgba(128, 128, 128, 0.24);
+        --border: color-mix(in oklab, var(--fg) 12%, transparent);
+        --surface-tint: rgba(128, 128, 128, 0.12);
+        --surface-tint: color-mix(in oklab, var(--accent) 14%, transparent);
+        color-scheme: light dark;
+        accent-color: var(--accent);
+      }
+
+      :where(html, body, main, section, h1, p) {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        min-block-size: 100vh;
+        min-block-size: 100dvh;
+        background-color: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        line-height: 1.5;
+      }
+    }
+
+    @layer layout {
+      body {
+        display: grid;
+        place-items: center;
+        padding: 24px;
+      }
+    }
+
+    @layer components {
+      .status-card {
+        inline-size: min(100%, 420px);
+        padding-block: 28px;
+        padding-inline: 28px;
+        border-radius: 14px;
+        background-color: var(--card-bg);
+        border: 1px solid var(--border);
+        text-align: center;
+      }
+
+      .status-icon {
+        display: inline-grid;
+        place-items: center;
+        inline-size: 44px;
+        block-size: 44px;
+        margin-block-end: 14px;
+        border-radius: 12px;
+        background-color: var(--surface-tint);
+        color: var(--accent);
+      }
+
+      .status-icon svg {
+        inline-size: 22px;
+        block-size: 22px;
+      }
+
+      h1 {
+        margin-block: 0 8px;
+        font-size: 1rem;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        overflow-wrap: anywhere;
+      }
+
+      .detail {
+        margin: 0;
+        font-size: 0.875rem;
+        color: var(--muted);
+        overflow-wrap: anywhere;
+      }
+
+      @media (forced-colors: active) {
+        .status-card {
+          border-color: CanvasText;
+        }
+
+        .status-icon {
+          border: 1px solid Highlight;
+        }
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="status-card" role="status">
+    <div class="status-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"></circle>
+        <path d="M12 8v4"></path>
+        <path d="M12 16h.01"></path>
+      </svg>
+    </div>
+    <h1>{{TITLE}}</h1>
+    <p class="detail">{{DETAIL}}</p>
+  </main>
+</body>
+</html>
