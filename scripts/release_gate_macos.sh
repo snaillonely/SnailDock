@@ -785,7 +785,7 @@ PY
         echo "[notary] Found existing submission for kind=${KIND} (sha256=${ART_SHA}); querying status before resubmitting..."
         SUBMISSION_ID="${PREV_ID}"
         set +e
-        INFO_RAW="$("${XCRUN_BIN}" notarytool info "${SUBMISSION_ID}" "${AUTH_ARGS[@]}" --output-format json 2>&1)"
+        INFO_RAW="$("${XCRUN_BIN}" notarytool info "${SUBMISSION_ID}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --output-format json 2>&1)"
         INFO_RC=$?
         set -e
         if [[ "${INFO_RC}" -eq 0 ]]; then
@@ -802,7 +802,7 @@ PY
     if [[ -z "${SUBMISSION_ID}" ]]; then
       echo "[notary] Submitting ${KIND} (${ART_SHA}) with --no-wait to persist recoverable submission..."
       set +e
-      SUBMIT_RAW="$("${XCRUN_BIN}" notarytool submit "${TARGET_FILE}" "${AUTH_ARGS[@]}" --no-wait --output-format json 2>&1)"
+      SUBMIT_RAW="$("${XCRUN_BIN}" notarytool submit "${TARGET_FILE}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --no-wait --output-format json 2>&1)"
       SUBMIT_RC=$?
       set -e
       if [[ -n "${SUBMIT_RAW}" ]]; then
@@ -830,7 +830,7 @@ PY
     if [[ "${STATUS}" == "In Progress" || -z "${STATUS}" ]]; then
       echo "[notary] Waiting on notarization for kind=${KIND} (timeout=${WAIT_TIMEOUT})..."
       set +e
-      WAIT_RAW="$("${XCRUN_BIN}" notarytool wait "${SUBMISSION_ID}" "${AUTH_ARGS[@]}" --timeout "${WAIT_TIMEOUT}" --output-format json 2>&1)"
+      WAIT_RAW="$("${XCRUN_BIN}" notarytool wait "${SUBMISSION_ID}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --timeout "${WAIT_TIMEOUT}" --output-format json 2>&1)"
       WAIT_RC=$?
       set -e
       if [[ -n "${WAIT_RAW}" ]]; then
@@ -838,7 +838,7 @@ PY
       fi
       if [[ "${WAIT_RC}" -ne 0 ]]; then
         # Query latest status before exiting so retry can resume cleanly without resubmitting.
-        INFO_AFTER="$("${XCRUN_BIN}" notarytool info "${SUBMISSION_ID}" "${AUTH_ARGS[@]}" --output-format json 2>&1 || true)"
+        INFO_AFTER="$("${XCRUN_BIN}" notarytool info "${SUBMISSION_ID}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --output-format json 2>&1 || true)"
         CUR_ST="$(parse_notary_json_field "${INFO_AFTER}" "status" 2>/dev/null || echo "TimeoutInProgress")"
         CUR_ST="${CUR_ST:-TimeoutInProgress}"
         save_notary_state "${SUBMISSION_ID}" "${CUR_ST}"
@@ -862,7 +862,7 @@ PY
     if [[ "${STATUS}" != "Accepted" ]]; then
       emit_notary_step_summary "evaluate" "rejected_${STATUS}" "ERR_NOTARY_REJECTED"
       echo "Error: Apple notarization rejected kind=${KIND} (status='${STATUS}', code=ERR_NOTARY_REJECTED)." >&2
-      RAW_LOG="$("${XCRUN_BIN}" notarytool log "${SUBMISSION_ID}" "${AUTH_ARGS[@]}" 2>&1 || true)"
+      RAW_LOG="$("${XCRUN_BIN}" notarytool log "${SUBMISSION_ID}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} 2>&1 || true)"
       printf '%s\n' "${RAW_LOG}" | redact_sensitive_text > "${LOG_FILE}"
       chmod 600 "${LOG_FILE}"
       cat "${LOG_FILE}" >&2

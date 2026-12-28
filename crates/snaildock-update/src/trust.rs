@@ -618,6 +618,227 @@ pub fn load_dev_trust_root(dev_data_dir: &Path) -> UpdateResult<Option<TrustRoot
     )?))
 }
 
+pub const LOCAL_UPGRADE_KEY_ID_PREFIX: &str = "local-";
+pub const DEFAULT_LOCAL_UPGRADE_KEY_ID: &str = "local-upgrade-1";
+
+pub fn is_local_upgrade_key_id(key_id: &str) -> bool {
+    key_id.starts_with(LOCAL_UPGRADE_KEY_ID_PREFIX)
+}
+
+/// Persistent per-machine local upgrade trust profile for directly upgrading `SnailDock.app`
+/// (`com.isnailbook.snaildock`) via `snaildock update import-local` / `hot_upgrade_macos.sh`.
+/// Stored strictly inside `<data_dir>/local-trust/` (`0700` dir) and never accepted for remote
+/// GitHub feeds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalTrustProfileFile {
+    pub bundle_id: String,
+    pub key_id: String,
+    pub public_key_hex: String,
+    pub apple_team_id: Option<String>,
+    pub apple_signature_policy: AppleSignaturePolicy,
+}
+
+/// Initialize or load a per-machine local upgrade trust profile & private signing key (`0600`)
+/// targeting `STABLE_BUNDLE_ID` (`SnailDock.app`), requiring real Apple Developer ID signing.
+pub fn init_or_load_local_trust_profile(
+    data_dir: &Path,
+    apple_team_id: Option<String>,
+    apple_signature_policy: AppleSignaturePolicy,
+) -> UpdateResult<(LocalTrustProfileFile, Vec<u8>)> {
+    if apple_signature_policy == AppleSignaturePolicy::IsolatedDevAdHoc {
+        return Err(UpdateError::new(
+            ErrorStage::Trust,
+            UpdateErrorCode::InvalidCodeSignature,
+            "local upgrade trust for SnailDock.app requires Apple Developer ID signing (ad-hoc forbidden)",
+        ));
+    }
+    let dir = data_dir.join("local-trust");
+    fs::create_dir_all(&dir).map_err(|e| {
+        UpdateError::with_source(
+            ErrorStage::Trust,
+            UpdateErrorCode::PermissionDenied,
+            format!("create local-trust dir {}", dir.display()),
+            e,
+        )
+    })?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let key_path = dir.join("local-ed25519.pkcs8");
+    let prof_path = dir.join("profile.json");
+
+    if prof_path.is_file() != key_path.is_file() {
+        return Err(UpdateError::new(
+            ErrorStage::Trust,
+            UpdateErrorCode::InvalidSignature,
+            format!(
+                "incomplete pre-established local trust profile under {} (profile={} key={}); refusing to regenerate over existing trust root",
+                dir.display(),
+                prof_path.is_file(),
+                key_path.is_file()
+            ),
+        ));
+    }
+
+    if key_path.is_file() && prof_path.is_file() {
+        let priv_bytes = fs::read(&key_path).map_err(|e| {
+            UpdateError::with_source(
+                ErrorStage::Trust,
+                UpdateErrorCode::PermissionDenied,
+                format!("read local key {}", key_path.display()),
+                e,
+            )
+        })?;
+        let prof_bytes = fs::read(&prof_path).map_err(|e| {
+            UpdateError::with_source(
+                ErrorStage::Trust,
+                UpdateErrorCode::PermissionDenied,
+                format!("read local profile {}", prof_path.display()),
+                e,
+            )
+        })?;
+        let prof: LocalTrustProfileFile =
+            parse_json_strict_no_duplicate_keys(&prof_bytes, 64 * 1024)?;
+        if prof.bundle_id != STABLE_BUNDLE_ID {
+            return Err(UpdateError::new(
+                ErrorStage::Trust,
+                UpdateErrorCode::ChannelMismatch,
+                format!(
+                    "pre-established local trust bundle_id '{}' != '{}'",
+                    prof.bundle_id, STABLE_BUNDLE_ID
+                ),
+            ));
+        }
+        if !is_local_upgrade_key_id(&prof.key_id) {
+            return Err(UpdateError::new(
+                ErrorStage::Trust,
+                UpdateErrorCode::UntrustedKey,
+                format!(
+                    "local trust key_id '{}' must start with '{}'",
+                    prof.key_id, LOCAL_UPGRADE_KEY_ID_PREFIX
+                ),
+            ));
+        }
+        if prof.apple_signature_policy == AppleSignaturePolicy::IsolatedDevAdHoc {
+            return Err(UpdateError::new(
+                ErrorStage::Trust,
+                UpdateErrorCode::InvalidCodeSignature,
+                "local trust profile must not use IsolatedDevAdHoc policy",
+            ));
+        }
+        let policy_rank = |p: AppleSignaturePolicy| match p {
+            AppleSignaturePolicy::IsolatedDevAdHoc => 1u8,
+            AppleSignaturePolicy::DeveloperIdLocal => 2u8,
+            AppleSignaturePolicy::DeveloperIdNotarized => 3u8,
+        };
+        if policy_rank(apple_signature_policy) < policy_rank(prof.apple_signature_policy) {
+            return Err(UpdateError::new(
+                ErrorStage::Trust,
+                UpdateErrorCode::InvalidSignature,
+                format!(
+                    "refusing to weaken pre-established local trust policy ({:?} -> {:?})",
+                    prof.apple_signature_policy, apple_signature_policy
+                ),
+            ));
+        }
+        if let (Some(existing_team), Some(req_team)) =
+            (prof.apple_team_id.as_deref(), apple_team_id.as_deref())
+        {
+            if existing_team != req_team {
+                return Err(UpdateError::new(
+                    ErrorStage::Trust,
+                    UpdateErrorCode::WrongTeam,
+                    format!(
+                        "pre-established local trust apple_team_id '{existing_team}' conflicts with requested '{req_team}'"
+                    ),
+                ));
+            }
+        }
+        return Ok((prof, priv_bytes));
+    }
+
+    let (priv_bytes, pub_bytes) = generate_ed25519_keypair()?;
+    let prof = LocalTrustProfileFile {
+        bundle_id: STABLE_BUNDLE_ID.to_string(),
+        key_id: DEFAULT_LOCAL_UPGRADE_KEY_ID.to_string(),
+        public_key_hex: encode_hex_lower(&pub_bytes),
+        apple_team_id,
+        apple_signature_policy,
+    };
+    snaildock_sys::write_atomic_durable(&key_path, &priv_bytes).map_err(|e| {
+        UpdateError::with_source(
+            ErrorStage::Trust,
+            UpdateErrorCode::PermissionDenied,
+            "write local key",
+            e,
+        )
+    })?;
+    let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    let prof_json = serde_json::to_vec_pretty(&prof).map_err(|e| {
+        UpdateError::with_source(
+            ErrorStage::Trust,
+            UpdateErrorCode::Internal,
+            "serialize local profile",
+            e,
+        )
+    })?;
+    snaildock_sys::write_atomic_durable(&prof_path, &prof_json).map_err(|e| {
+        UpdateError::with_source(
+            ErrorStage::Trust,
+            UpdateErrorCode::PermissionDenied,
+            "write local profile",
+            e,
+        )
+    })?;
+    Ok((prof, priv_bytes))
+}
+
+/// Load the read-only local upgrade public key from `<data_dir>/local-trust/profile.json` if configured.
+pub fn load_local_trust_key(
+    data_dir: &Path,
+) -> UpdateResult<Option<(TrustedPublicKey, LocalTrustProfileFile)>> {
+    let prof_path = data_dir.join("local-trust/profile.json");
+    if !prof_path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read(&prof_path).map_err(|e| {
+        UpdateError::with_source(
+            ErrorStage::Trust,
+            UpdateErrorCode::PermissionDenied,
+            format!("read {}", prof_path.display()),
+            e,
+        )
+    })?;
+    let prof: LocalTrustProfileFile = parse_json_strict_no_duplicate_keys(&raw, 64 * 1024)?;
+    if prof.bundle_id != STABLE_BUNDLE_ID {
+        return Err(UpdateError::new(
+            ErrorStage::Trust,
+            UpdateErrorCode::ChannelMismatch,
+            format!(
+                "local trust bundle_id '{}' != '{}'",
+                prof.bundle_id, STABLE_BUNDLE_ID
+            ),
+        ));
+    }
+    if !is_local_upgrade_key_id(&prof.key_id) {
+        return Err(UpdateError::new(
+            ErrorStage::Trust,
+            UpdateErrorCode::UntrustedKey,
+            format!(
+                "local trust key_id '{}' must start with '{}'",
+                prof.key_id, LOCAL_UPGRADE_KEY_ID_PREFIX
+            ),
+        ));
+    }
+    if prof.apple_signature_policy == AppleSignaturePolicy::IsolatedDevAdHoc {
+        return Err(UpdateError::new(
+            ErrorStage::Trust,
+            UpdateErrorCode::InvalidCodeSignature,
+            "local trust profile must not use IsolatedDevAdHoc policy",
+        ));
+    }
+    let key = TrustedPublicKey::new(&prof.key_id, &prof.public_key_hex)?;
+    Ok(Some((key, prof)))
+}
+
 /// Parse either `<hex>` (defaults to `DEFAULT_RELEASE_KEY_ID`) or comma-separated `key_id=hex` pairs.
 pub fn parse_trusted_key_spec(spec: &str) -> UpdateResult<Vec<TrustedPublicKey>> {
     let mut out = Vec::new();
@@ -630,6 +851,13 @@ pub fn parse_trusted_key_spec(spec: &str) -> UpdateResult<Vec<TrustedPublicKey>>
             Some((id, h)) => (id.trim(), h.trim()),
             None => (DEFAULT_RELEASE_KEY_ID, part),
         };
+        if is_local_upgrade_key_id(key_id) {
+            return Err(UpdateError::new(
+                ErrorStage::Trust,
+                UpdateErrorCode::UntrustedKey,
+                format!("official release key_id '{key_id}' must not use reserved 'local-' prefix"),
+            ));
+        }
         let key = TrustedPublicKey::new(key_id, hex)?;
         if !out.iter().any(|k: &TrustedPublicKey| k.key_id == key.key_id) {
             out.push(key);

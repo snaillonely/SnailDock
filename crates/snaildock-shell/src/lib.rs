@@ -324,7 +324,24 @@ pub fn resolve_trust_root_for_data_dir_for_channel(
         }
     }
     let team_id = snaildock_platform::expected_publisher_team_identifier();
-    Ok(TrustRoot::production(team_id)?)
+    let mut prod = TrustRoot::production(team_id)?;
+    if let Some((local_key, local_prof)) = snaildock_update::load_local_trust_key(data_dir)? {
+        if let (Some(ref prod_team), Some(ref prof_team)) =
+            (&prod.apple_team_id, &local_prof.apple_team_id)
+        {
+            if prod_team != prof_team {
+                anyhow::bail!(
+                    "local-trust apple_team_id '{prof_team}' conflicts with production bundle Team ID '{prod_team}'"
+                );
+            }
+        } else if prod.apple_team_id.is_none() && local_prof.apple_team_id.is_some() {
+            prod.apple_team_id = local_prof.apple_team_id;
+        }
+        if !prod.trusted_keys.iter().any(|k| k.key_id == local_key.key_id) {
+            prod.trusted_keys.push(local_key);
+        }
+    }
+    Ok(prod)
 }
 
 /// Verified startup resolution for one component role (`UiWorker`, `Muxd`, or `Cored`) (R07).

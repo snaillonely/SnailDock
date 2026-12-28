@@ -16,12 +16,12 @@ use snaildock_domain::{
 use snaildock_sys::{app_data_dir, shell_control_socket_path};
 use snaildock_update::{
     compute_bundle_tree_seal, encode_hex_lower, execute_install_request, generate_ed25519_keypair,
-    has_verified_boot_receipt, init_or_load_dev_trust_profile, parse_release_envelope,
-    read_bundle_plist_meta, sha256_file_hex, sign_release_payload, AppleSignaturePolicy,
-    ArchiveSpec, BundleSpec, Cancellation, ComponentId, ComponentSpec, InstallMode, InstallRequest,
-    LocalFileSource, MacOsBundleAdapter, ProtocolRange, ReleaseChannel, ReleasePayload, TrustRoot,
-    UpdateEngine, UpdateError, UpdateProxy, ENVELOPE_FORMAT_V1, PRODUCT_NAME, STABLE_BUNDLE_ID,
-    UPDATE_ENGINE_SCHEMA_V1,
+    has_verified_boot_receipt, init_or_load_dev_trust_profile, init_or_load_local_trust_profile,
+    parse_release_envelope, read_bundle_plist_meta, sha256_file_hex, sign_release_payload,
+    AppleSignaturePolicy, ArchiveSpec, BundleSpec, Cancellation, ComponentId, ComponentSpec,
+    InstallMode, InstallRequest, LocalFileSource, MacOsBundleAdapter, ProtocolRange,
+    ReleaseChannel, ReleasePayload, TrustRoot, UpdateEngine, UpdateError, UpdateProxy,
+    ENVELOPE_FORMAT_V1, PRODUCT_NAME, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
 };
 
 fn flag_val(args: &[String], flag: &str) -> Option<String> {
@@ -258,6 +258,17 @@ fn resolve_trusted_bootstrap_target_app(
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         return home.join("Applications").join(bundle_name);
     }
+    let local_prof_path = data_dir.join("local-trust/profile.json");
+    if let Ok(raw) = fs::read_to_string(&local_prof_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(p) = v.get("target_app").and_then(|x| x.as_str()) {
+                let pb = PathBuf::from(p);
+                if pb.extension().and_then(|e| e.to_str()) == Some("app") {
+                    return pb;
+                }
+            }
+        }
+    }
     PathBuf::from("/Applications").join("SnailDock.app")
 }
 
@@ -268,6 +279,7 @@ fn run_offline_local_import_bootstrap(
     data_dir: &Path,
     sock: &Path,
     stage_only: bool,
+    no_launch: bool,
     wait: bool,
     wait_timeout_secs: u64,
     as_json: bool,
@@ -440,6 +452,24 @@ fn run_offline_local_import_bootstrap(
     // Release lock BEFORE launching the newly installed Shell so it can claim ownership cleanly!
     drop(owner_lock);
 
+    if no_launch {
+        let mut snap = engine
+            .snapshot_from_journal(0, false)
+            .unwrap_or_else(|_| UpdateSnapshotDto::default());
+        snap.schema_version = UPDATE_ENGINE_SCHEMA_V1;
+        snap.live_probed = false;
+        snap.tx_id = Some(tx_id);
+        snap.operation = Some(UpdateOperation::ImportLocal);
+        snap.phase = UpdatePhase::AwaitingShellRestart;
+        snap.result = "installed_awaiting_shell_restart".into();
+        snap.shell_restart_required = true;
+        snap.installed_release = Some(rel_summary.clone());
+        snap.desired_release = Some(rel_summary);
+        snap.next_action = "restart_shell".into();
+        print_snapshot(&snap, as_json);
+        std::process::exit(2);
+    }
+
     if let Err(e) = snaildock_platform::spawn_detached_app_relaunch_after_pid_with_options(
         &outcome.target_path,
         0,
@@ -552,6 +582,7 @@ fn run_update_subcommand(args: &[String]) -> ! {
             let dmg = fs::canonicalize(pos[0]).unwrap_or_else(|_| PathBuf::from(pos[0]));
             let env_path = fs::canonicalize(pos[1]).unwrap_or_else(|_| PathBuf::from(pos[1]));
             let stage_only = has_flag(args, "--stage-only");
+            let no_launch = has_flag(args, "--no-launch");
             let explicit_shell_restart = has_flag(args, "--restart-shell");
 
             let req = ShellControlRequest::UpdateImportLocal {
@@ -617,6 +648,7 @@ fn run_update_subcommand(args: &[String]) -> ! {
                         &data_dir,
                         &sock,
                         stage_only,
+                        no_launch,
                         wait,
                         wait_timeout_secs,
                         as_json,
@@ -1193,6 +1225,71 @@ fn run_release_subcommand(args: &[String]) -> ! {
                 }
             }
         }
+        Some("init-local-trust") => {
+            let data_dir = data_dir_from_args(args);
+            let team_id = flag_val(args, "--team-id").filter(|s| !s.is_empty());
+            let require_notarize = has_flag(args, "--notarize");
+            let target_app = flag_val(args, "--target-app");
+            let policy = if require_notarize {
+                AppleSignaturePolicy::DeveloperIdNotarized
+            } else {
+                AppleSignaturePolicy::DeveloperIdLocal
+            };
+            match init_or_load_local_trust_profile(&data_dir, team_id, policy) {
+                Ok((prof, _priv)) => {
+                    let prof_path = data_dir.join("local-trust/profile.json");
+                    let mut effective_target_app = target_app.clone();
+                    if let Some(ref target) = target_app {
+                        if let Ok(mut v) = fs::read_to_string(&prof_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .ok_or(())
+                        {
+                            if let Some(existing_target) =
+                                v.get("target_app").and_then(|x| x.as_str())
+                            {
+                                if existing_target != target {
+                                    eprintln!(
+                                        "init-local-trust refused: pre-established target_app '{existing_target}' cannot be overwritten with '{target}'"
+                                    );
+                                    std::process::exit(1);
+                                }
+                                effective_target_app = Some(existing_target.to_string());
+                            } else if let Some(obj) = v.as_object_mut() {
+                                obj.insert(
+                                    "target_app".into(),
+                                    serde_json::Value::String(target.clone()),
+                                );
+                                if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+                                    let _ =
+                                        snaildock_sys::write_atomic_durable(&prof_path, &bytes);
+                                }
+                            }
+                        }
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "bundle_id": prof.bundle_id,
+                            "key_id": prof.key_id,
+                            "public_key_hex": prof.public_key_hex,
+                            "apple_team_id": prof.apple_team_id,
+                            "apple_signature_policy": prof.apple_signature_policy,
+                            "private_key_path": data_dir.join("local-trust/local-ed25519.pkcs8"),
+                            "profile_path": prof_path,
+                            "target_app": effective_target_app,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("init-local-trust failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("pack-envelope") => {
             let req_flag = |k: &str| -> String {
                 flag_val(args, k).unwrap_or_else(|| {
@@ -1530,7 +1627,9 @@ fn run_release_subcommand(args: &[String]) -> ! {
             std::process::exit(0);
         }
         _ => {
-            eprintln!("usage: snaildock release <keygen|init-dev-trust|pack-envelope> [options]");
+            eprintln!(
+                "usage: snaildock release <keygen|init-local-trust|init-dev-trust|pack-envelope> [options]"
+            );
             std::process::exit(1);
         }
     }
@@ -1631,6 +1730,7 @@ fn main() {
                  \n\
                  Release Packaging Helpers:\n\
                  \x20 snaildock release keygen\n\
+                 \x20 snaildock release init-local-trust --data-dir <DIR> [--team-id <TEAM>] [--target-app <APP>] [--notarize]\n\
                  \x20 snaildock release init-dev-trust --data-dir <DIR> [--bundle-id <ID>] [--team-id <TEAM>] [--allow-adhoc-dev]\n\
                  \x20 snaildock release pack-envelope --dmg <DMG> --app <APP> --out <JSON> ...\n\
                  \n\

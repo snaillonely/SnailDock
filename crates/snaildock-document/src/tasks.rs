@@ -150,13 +150,13 @@ impl CacheBudgetTracker {
     pub fn record_free(&self, bytes: usize, is_markdown: bool) {
         let _ = self
             .total_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(bytes))
             });
         if is_markdown {
             let _ = self
                 .markdown_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                     Some(cur.saturating_sub(bytes))
                 });
         }

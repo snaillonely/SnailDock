@@ -77,10 +77,12 @@ pub use transport::{
 };
 pub use trust::{
     build_signing_input, check_high_water_monotonic, generate_ed25519_keypair,
-    init_or_load_dev_trust_profile, load_dev_trust_root, parse_trusted_key_spec,
-    sign_release_payload, sign_release_payload_b64_key, verify_ed25519_release_signature,
-    AppleSignaturePolicy, DevTrustProfileFile, TrustRoot, TrustedPublicKey, VerifiedEnvelope,
-    DEFAULT_GITHUB_REPO, DEFAULT_RELEASE_ED25519_PUBKEY_HEX, DEFAULT_RELEASE_KEY_ID,
+    init_or_load_dev_trust_profile, init_or_load_local_trust_profile, is_local_upgrade_key_id,
+    load_dev_trust_root, load_local_trust_key, parse_trusted_key_spec, sign_release_payload,
+    sign_release_payload_b64_key, verify_ed25519_release_signature, AppleSignaturePolicy,
+    DevTrustProfileFile, LocalTrustProfileFile, TrustRoot, TrustedPublicKey, VerifiedEnvelope,
+    DEFAULT_GITHUB_REPO, DEFAULT_LOCAL_UPGRADE_KEY_ID, DEFAULT_RELEASE_ED25519_PUBKEY_HEX,
+    DEFAULT_RELEASE_KEY_ID, LOCAL_UPGRADE_KEY_ID_PREFIX,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1769,6 +1771,25 @@ impl UpdateEngine {
                 ));
             }
         }
+        if is_local_upgrade_key_id(&candidate.payload().key_id) {
+            for existing in self.journal.list_verified_releases()? {
+                if existing.build == candidate.payload().build
+                    && existing.release_id != candidate.release_id
+                {
+                    return Err(UpdateError::new(
+                        ErrorStage::Trust,
+                        UpdateErrorCode::BuildEquivocation,
+                        format!(
+                            "refusing local build reuse: build {} already bound to {}, got {}",
+                            candidate.payload().build,
+                            existing.release_id.to_hex(),
+                            candidate.release_id.to_hex()
+                        ),
+                    ));
+                }
+            }
+            return Ok(());
+        }
         let dep = self.journal.load_deployment()?;
         check_high_water_monotonic(
             dep.high_water_build,
@@ -1781,7 +1802,9 @@ impl UpdateEngine {
     fn advance_high_water_after_verified(&self, release: &VerifiedRelease) -> UpdateResult<()> {
         let mut dep = self.journal.load_deployment()?;
         let mut changed = false;
-        if release.build() > dep.high_water_build {
+        if !is_local_upgrade_key_id(&release.payload().key_id)
+            && release.build() > dep.high_water_build
+        {
             dep.high_water_build = release.build();
             dep.high_water_release_id = Some(release.id());
             changed = true;

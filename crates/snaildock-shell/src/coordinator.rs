@@ -849,7 +849,13 @@ impl UpgradeCoordinator {
                     .open_verified(candidate.release_id)
                     .is_ok();
                 let inv = self.collect_runtime_inventory();
-                let already_current = inv.shell.build >= candidate.payload().build
+                let semver_ge = snaildock_update::compare_dotted_version(
+                    &inv.shell.version,
+                    &candidate.payload().version,
+                )
+                .is_ge();
+                let already_current = semver_ge
+                    && inv.shell.build >= candidate.payload().build
                     && inv
                         .worker
                         .as_ref()

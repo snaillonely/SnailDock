@@ -13,7 +13,8 @@ use snaildock_domain::{build_component_release_info, ComponentReleaseInfo, Proxy
 use snaildock_update::{
     check_high_water_monotonic, compute_bundle_tree_seal, current_pid_start_identity,
     download_verified_archive, encode_hex_lower, execute_install_request, generate_ed25519_keypair,
-    init_or_load_dev_trust_profile, is_strong_etag, load_dev_trust_root, parse_content_range,
+    init_or_load_dev_trust_profile, init_or_load_local_trust_profile, is_strong_etag,
+    load_dev_trust_root, load_local_trust_key, parse_content_range,
     parse_json_strict_no_duplicate_keys, plan_activation, reconcile_interrupted_install,
     rollback_installed_bundle_to_backup, sha256_file_hex, sign_release_payload,
     verify_and_confirm_boot_ready, ActivationPlan, ActivationStep, ActivityInventory,
@@ -1587,6 +1588,191 @@ fn local_01_and_02_dev_trust_isolation_and_verify_local() {
 
     // Verify encode_hex_lower roundtrip sanity.
     assert_eq!(encode_hex_lower(&[0x0a, 0xff]), "0aff");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_03_direct_stable_local_upgrade_trust_preserves_remote_high_water_and_blocks_remote_feed() {
+    let dir = tmp_dir("local03");
+    let data_dir = dir.join("SnailDock");
+
+    // 1. Ad-hoc policy MUST be rejected for direct `SnailDock.app` local upgrade trust!
+    assert_eq!(
+        init_or_load_local_trust_profile(&data_dir, None, AppleSignaturePolicy::IsolatedDevAdHoc)
+            .unwrap_err()
+            .code,
+        UpdateErrorCode::InvalidCodeSignature
+    );
+
+    // 2. Bootstrap local Developer ID trust (`local-upgrade-1`) for `com.isnailbook.snaildock`.
+    let (local_prof, local_priv) = init_or_load_local_trust_profile(
+        &data_dir,
+        Some("TEAM123456".into()),
+        AppleSignaturePolicy::DeveloperIdLocal,
+    )
+    .unwrap();
+    assert_eq!(local_prof.bundle_id, STABLE_BUNDLE_ID);
+    assert!(local_prof.key_id.starts_with("local-"));
+    let (local_key, _) = load_local_trust_key(&data_dir).unwrap().unwrap();
+
+    // 3. Build combined production + local trust root (matching `resolve_trust_root_for_data_dir`).
+    let (remote_priv, remote_pub) = generate_ed25519_keypair().unwrap();
+    let trust = TrustRoot::custom_for_channel(
+        ReleaseChannel::Stable,
+        STABLE_BUNDLE_ID,
+        vec![
+            TrustedPublicKey::from_bytes("release-2026", remote_pub),
+            local_key,
+        ],
+        Some("TEAM123456".into()),
+        AppleSignaturePolicy::DeveloperIdNotarized,
+        "owner/repo",
+    )
+    .unwrap();
+
+    let adapter = FixtureBundleAdapter::new(Some("TEAM123456"), false);
+    let engine = UpdateEngine::open(&data_dir, trust.clone(), adapter.clone()).unwrap();
+    let cancel = Cancellation::new();
+
+    // 4. First apply an official remote release (v0.1.7 build 7) -> advances remote high_water_build = 7.
+    let remote_v7 = create_fixture_app_and_envelope(
+        &dir,
+        "remote-v7",
+        ReleaseChannel::Stable,
+        STABLE_BUNDLE_ID,
+        "TEAM123456",
+        "release-2026",
+        &remote_priv,
+        "0.1.7",
+        7,
+        "remote-b7",
+        1,
+    );
+    adapter.register_dmg(&remote_v7.payload.archive.sha256, remote_v7.app_dir.clone());
+    let src_r7 = LocalFileSource::new(&remote_v7.dmg_path, &remote_v7.envelope_path);
+    let cand_r7 = engine.discover(&src_r7, &cancel).unwrap().unwrap();
+    engine
+        .prepare(&src_r7, &cand_r7, "tx-r7", &cancel, |_| {})
+        .unwrap();
+    assert_eq!(
+        engine.journal().load_deployment().unwrap().high_water_build,
+        7
+    );
+
+    // 5. Perform local `hot_upgrade_macos.sh` builds (v0.1.7 build 25) signed by `local-upgrade-1`:
+    //    succeeds via `LocalFileSource`, AND does NOT pollute remote `high_water_build` (stays 7)!
+    let local_b25 = create_fixture_app_and_envelope(
+        &dir,
+        "local-b25",
+        ReleaseChannel::Stable,
+        STABLE_BUNDLE_ID,
+        "TEAM123456",
+        &local_prof.key_id,
+        &local_priv,
+        "0.1.7",
+        25,
+        "local-b25",
+        1,
+    );
+    adapter.register_dmg(&local_b25.payload.archive.sha256, local_b25.app_dir.clone());
+    let src_l25 = LocalFileSource::new(&local_b25.dmg_path, &local_b25.envelope_path);
+    let cand_l25 = engine.discover(&src_l25, &cancel).unwrap().unwrap();
+    let staged_l25 = engine
+        .prepare(&src_l25, &cand_l25, "tx-l25", &cancel, |_| {})
+        .unwrap();
+    assert_eq!(staged_l25.build(), 25);
+    assert_eq!(
+        engine.journal().load_deployment().unwrap().high_water_build,
+        7,
+        "local upgrade builds must NOT inflate remote high_water_build"
+    );
+
+    // 6. Remote `GitHubReleaseSource` MUST REJECT any envelope signed with `local-upgrade-1`!
+    let gh_json = serde_json::to_vec(&serde_json::json!({
+        "tag_name": local_b25.payload.release_tag,
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {
+                "name": "snaildock-release.json",
+                "url": "https://api.github.com/repos/owner/repo/releases/assets/1",
+                "size": local_b25.raw_envelope.len(),
+                "state": "uploaded"
+            },
+            {
+                "name": local_b25.payload.archive.asset_name,
+                "url": "https://api.github.com/repos/owner/repo/releases/assets/2",
+                "size": local_b25.payload.archive.size,
+                "state": "uploaded"
+            }
+        ]
+    }))
+    .unwrap();
+    let bad_gh_tx = MockTransport::new(vec![
+        MockHttpStep {
+            expect_url_contains: "/repos/owner/repo/releases/latest".into(),
+            expect_auth: None,
+            expect_range_start: None,
+            status: 200,
+            etag: None,
+            location: None,
+            content_range: None,
+            retry_after: None,
+            body: gh_json,
+            interrupt_after: None,
+        },
+        MockHttpStep {
+            expect_url_contains: "/releases/assets/1".into(),
+            expect_auth: None,
+            expect_range_start: None,
+            status: 200,
+            etag: None,
+            location: None,
+            content_range: None,
+            retry_after: None,
+            body: local_b25.raw_envelope.clone(),
+            interrupt_after: None,
+        },
+    ]);
+    let gh_src = GitHubReleaseSource::new(
+        "owner/repo",
+        bad_gh_tx,
+        Arc::new(StaticTokenProvider(None)),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.discover(&gh_src, &cancel).unwrap_err().code,
+        UpdateErrorCode::UntrustedKey,
+        "remote GitHub feed must never accept local-upgrade-* key"
+    );
+
+    // 7. Subsequent official remote release (v0.1.8 build 8, where 7 < 8 < 25) STILL succeeds cleanly!
+    let remote_v8 = create_fixture_app_and_envelope(
+        &dir,
+        "remote-v8",
+        ReleaseChannel::Stable,
+        STABLE_BUNDLE_ID,
+        "TEAM123456",
+        "release-2026",
+        &remote_priv,
+        "0.1.8",
+        8,
+        "remote-b8",
+        1,
+    );
+    adapter.register_dmg(&remote_v8.payload.archive.sha256, remote_v8.app_dir.clone());
+    let src_r8 = LocalFileSource::new(&remote_v8.dmg_path, &remote_v8.envelope_path);
+    let cand_r8 = engine.discover(&src_r8, &cancel).unwrap().unwrap();
+    let staged_r8 = engine
+        .prepare(&src_r8, &cand_r8, "tx-r8", &cancel, |_| {})
+        .unwrap();
+    assert_eq!(staged_r8.version(), "0.1.8");
+    assert_eq!(staged_r8.build(), 8);
+    assert_eq!(
+        engine.journal().load_deployment().unwrap().high_water_build,
+        8
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

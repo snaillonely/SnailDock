@@ -341,6 +341,7 @@ impl BundleAdapter for MacOsBundleAdapter {
             ));
         }
 
+        let effective_policy = effective_apple_signature_policy(trust, payload);
         let (team_id, notarization_status) =
             verify_macos_codesign_and_arch(app_bundle, payload, trust)?;
 
@@ -350,7 +351,7 @@ impl BundleAdapter for MacOsBundleAdapter {
             version: payload.version.clone(),
             build: payload.build,
             team_id,
-            signature_policy: trust.apple_signature_policy,
+            signature_policy: effective_policy,
             notarization_status,
             tree_seal,
         })
@@ -707,6 +708,19 @@ pub fn verify_bundle_structure_and_components(
     Ok(())
 }
 
+fn effective_apple_signature_policy(
+    trust: &TrustRoot,
+    payload: &ReleasePayload,
+) -> AppleSignaturePolicy {
+    if trust.apple_signature_policy == AppleSignaturePolicy::DeveloperIdNotarized
+        && crate::trust::is_local_upgrade_key_id(&payload.key_id)
+    {
+        AppleSignaturePolicy::DeveloperIdLocal
+    } else {
+        trust.apple_signature_policy
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn verify_macos_codesign_and_arch(
     app_bundle: &Path,
@@ -774,7 +788,8 @@ fn verify_macos_codesign_and_arch(
         ));
     }
 
-    match trust.apple_signature_policy {
+    let effective_policy = effective_apple_signature_policy(trust, payload);
+    match effective_policy {
         AppleSignaturePolicy::DeveloperIdNotarized | AppleSignaturePolicy::DeveloperIdLocal => {
             let expected_team = trust
                 .apple_team_id
@@ -789,7 +804,7 @@ fn verify_macos_codesign_and_arch(
                 ));
             }
             let require_timestamp =
-                trust.apple_signature_policy == AppleSignaturePolicy::DeveloperIdNotarized;
+                effective_policy == AppleSignaturePolicy::DeveloperIdNotarized;
             // Enforce Apple Developer ID Application anchor + pinned Team ID + exact Code ID on
             // the main bundle AND every declared component via designated requirement (`-R`).
             let main_req = format!(
@@ -825,7 +840,7 @@ fn verify_macos_codesign_and_arch(
             }
 
             let notarization_status =
-                if trust.apple_signature_policy == AppleSignaturePolicy::DeveloperIdNotarized {
+                if effective_policy == AppleSignaturePolicy::DeveloperIdNotarized {
                     verify_macos_notarization_assessment(app_bundle)?
                 } else {
                     "dev_local_notarization_not_required".to_string()
@@ -958,6 +973,15 @@ fn verify_installed_bundle_apple_signature(
 }
 
 #[cfg(target_os = "macos")]
+fn format_inline_codesign_requirement(requirement: &str) -> String {
+    if requirement.starts_with('=') {
+        requirement.to_string()
+    } else {
+        format!("={requirement}")
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn verify_codesign_requirement(
     target: &Path,
     expected_code_id: &str,
@@ -997,9 +1021,10 @@ fn verify_codesign_requirement(
         require_secure_timestamp,
     )?;
 
+    let inline_req = format_inline_codesign_requirement(requirement);
     let out = run_tool_bounded(
         "/usr/bin/codesign",
-        &["--verify", "--strict", "-R", requirement, &target_s],
+        &["--verify", "--strict", "-R", &inline_req, &target_s],
         Duration::from_secs(20),
     )
     .map_err(|e| {
@@ -1357,5 +1382,77 @@ mod tests {
             .code,
             UpdateErrorCode::InvalidCodeSignature
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verify_codesign_requirement_prefixes_inline_requirement_with_equals() {
+        let dir = std::env::temp_dir().join(format!(
+            "snaildock-codesign-req-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("tiny-req-check");
+        fs::copy("/bin/echo", &bin).unwrap();
+        let sign = std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "com.isnailbook.snaildock.dev.reqtest",
+            ])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            sign.status.success(),
+            "ad-hoc codesign failed: {}",
+            String::from_utf8_lossy(&sign.stderr)
+        );
+
+        // Inline requirement without leading `=` must be auto-prefixed with `=` so `codesign -R`
+        // evaluates it as requirement text instead of treating it as a file path on disk.
+        let inline_req = "identifier \"com.isnailbook.snaildock.dev.reqtest\"";
+        let prefixed = format_inline_codesign_requirement(inline_req);
+        assert_eq!(
+            prefixed,
+            "=identifier \"com.isnailbook.snaildock.dev.reqtest\""
+        );
+        assert_eq!(
+            format_inline_codesign_requirement(&prefixed),
+            prefixed
+        );
+        let bin_s = bin.to_string_lossy().into_owned();
+        let ok_out = run_tool_bounded(
+            "/usr/bin/codesign",
+            &["--verify", "--strict", "-R", &prefixed, &bin_s],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(
+            ok_out.status.success(),
+            "codesign -R '=...' failed: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+
+        let mismatch_out = run_tool_bounded(
+            "/usr/bin/codesign",
+            &[
+                "--verify",
+                "--strict",
+                "-R",
+                "=identifier \"com.isnailbook.snaildock.dev.wrong\"",
+                &bin_s,
+            ],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(
+            !mismatch_out.status.success(),
+            "mismatched identifier requirement must fail verification"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

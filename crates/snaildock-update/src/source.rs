@@ -321,6 +321,16 @@ impl ReleaseSource for GitHubReleaseSource {
 
         // Verify Ed25519 signature & full payload contract BEFORE binding the DMG asset!
         let verified = trust.verify_envelope_bytes(&env_bytes)?;
+        if crate::trust::is_local_upgrade_key_id(&verified.envelope.signature.key_id) {
+            return Err(UpdateError::new(
+                ErrorStage::Trust,
+                UpdateErrorCode::UntrustedKey,
+                format!(
+                    "local-only upgrade key '{}' is forbidden for remote GitHub releases",
+                    verified.envelope.signature.key_id
+                ),
+            ));
+        }
         if verified.payload.release_tag != gh.tag_name {
             return Err(UpdateError::new(
                 ErrorStage::Trust,

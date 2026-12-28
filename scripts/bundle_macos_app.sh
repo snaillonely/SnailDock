@@ -9,7 +9,8 @@ unset BASH_XTRACEFD 2>/dev/null || true
 redact_home_path() {
   local p="$1"
   if [[ -n "${HOME:-}" ]]; then
-    printf '%s' "${p/#${HOME}/\~}"
+    local tilde='~'
+    printf '%s' "${p/#${HOME}/${tilde}}"
   else
     printf '%s' "${p}"
   fi
@@ -28,8 +29,10 @@ OFFLINE="0"
 NOTARIZE="0"
 ADHOC_DEV="0"
 SKIP_BUILD="0"
+LOCAL_UPGRADE="0"
 DEFER_ENVELOPE_SIGNING="0"
 EXPECTED_BUILD_MANIFEST=""
+EXPECTED_PUBKEY_SPEC=""
 KEY_ID=""
 PRIVATE_KEY_FILE=""
 PRIVATE_KEY_ENV=""
@@ -69,8 +72,10 @@ Usage: bundle_macos_app.sh [release|debug] [options]
   --offline                           Pass --offline to cargo (incompatible with --notarize)
   --notarize                          Require Apple Developer ID + Hardened Runtime + Notarization (.app & .dmg)
   --adhoc-dev                         Isolated local dev ad-hoc signing (FORBIDDEN on stable or with --notarize)
+  --local-upgrade                     Local Developer ID direct upgrade for SnailDock.app (allows local git tree & target dir)
   --skip-build                        Skip cargo build (expect binaries already present in target dir)
   --expected-build-manifest <path>    Verify source commit & binary SHA-256 digests before Apple signing (S01)
+  --expected-pubkey-spec <spec>       Explicit Ed25519 key_id=pubkey_hex spec passed to sign_release_envelope.py
   --defer-envelope-signing            Produce verified unsigned_release_payload.json without Ed25519 key (S01)
   --key-id <id>                       Ed25519 signing key_id
   --private-key-file <path>           Raw PKCS#8 Ed25519 private key file
@@ -92,8 +97,10 @@ while [[ $# -gt 0 ]]; do
     --offline) OFFLINE="1"; shift ;;
     --notarize) NOTARIZE="1"; shift ;;
     --adhoc-dev) ADHOC_DEV="1"; shift ;;
+    --local-upgrade) LOCAL_UPGRADE="1"; shift ;;
     --skip-build) SKIP_BUILD="1"; shift ;;
     --expected-build-manifest) EXPECTED_BUILD_MANIFEST="$2"; shift 2 ;;
+    --expected-pubkey-spec) EXPECTED_PUBKEY_SPEC="$2"; shift 2 ;;
     --defer-envelope-signing) DEFER_ENVELOPE_SIGNING="1"; shift ;;
     --key-id) KEY_ID="$2"; shift 2 ;;
     --private-key-file) PRIVATE_KEY_FILE="$2"; shift 2 ;;
@@ -121,7 +128,9 @@ if [[ "${DEFER_ENVELOPE_SIGNING}" == "1" ]]; then
 fi
 
 if [[ "${CHANNEL}" == "stable" ]]; then
-  NOTARIZE="1"
+  if [[ "${LOCAL_UPGRADE}" != "1" ]]; then
+    NOTARIZE="1"
+  fi
   if [[ "${ADHOC_DEV}" == "1" ]]; then
     echo "Error: --adhoc-dev is strictly forbidden on stable channel." >&2
     exit 1
@@ -177,12 +186,12 @@ GIT_DIRTY="0"
 if [[ -n "$(git -C "${ROOT_DIR}" status --porcelain 2>/dev/null || true)" ]]; then
   GIT_DIRTY="1"
 fi
-if [[ "${CHANNEL}" == "stable" && "${GIT_DIRTY}" == "1" ]]; then
+if [[ "${CHANNEL}" == "stable" && "${LOCAL_UPGRADE}" != "1" && "${GIT_DIRTY}" == "1" ]]; then
   echo "Error: refusing to package stable release from a dirty git working tree." >&2
   exit 1
 fi
 COMMIT_SNAP="${GIT_HEAD}"
-if [[ "${CHANNEL}" == "stable" && "${GIT_HEAD_FULL}" != "nogit" ]]; then
+if [[ "${CHANNEL}" == "stable" && "${LOCAL_UPGRADE}" != "1" && "${GIT_HEAD_FULL}" != "nogit" ]]; then
   COMMIT_SNAP="${GIT_HEAD_FULL}"
 elif [[ "${GIT_DIRTY}" == "1" ]]; then
   COMMIT_SNAP="${GIT_HEAD}-dirty"
@@ -339,7 +348,7 @@ export SNAILDOCK_BUILD_NUMBER="${BUILD_NUMBER}"
 export SNAILDOCK_COMMIT_SHA="${COMMIT_SNAP}"
 
 CARGO_TARGET_ROOT="${TARGET_DIR_OVERRIDE:-${CARGO_TARGET_DIR:-}}"
-if [[ "${CHANNEL}" == "stable" ]]; then
+if [[ "${CHANNEL}" == "stable" && "${LOCAL_UPGRADE}" != "1" ]]; then
   if [[ -z "${CARGO_TARGET_ROOT}" || "${CARGO_TARGET_ROOT}" != /* ]]; then
     echo "Error: --channel stable requires an explicit absolute --target-dir or CARGO_TARGET_DIR (refusing implicit ${ROOT_DIR}/target)." >&2
     exit 1
@@ -552,8 +561,14 @@ if [[ ! -f "${ENTITLEMENTS_PLIST}" ]]; then
 fi
 
 ACTUAL_TEAM_ID=""
+CODESIGN_TS_FLAG="--timestamp"
+REQUIRE_CODESIGN_TIMESTAMP="1"
+if [[ "${LOCAL_UPGRADE}" == "1" && "${OFFLINE}" == "1" ]]; then
+  CODESIGN_TS_FLAG="--timestamp=none"
+  REQUIRE_CODESIGN_TIMESTAMP="0"
+fi
 if [[ "${CODESIGN_ID}" != "-" ]]; then
-  CODESIGN_FLAGS=(--force --options runtime --timestamp --sign "${CODESIGN_ID}")
+  CODESIGN_FLAGS=(--force --options runtime "${CODESIGN_TS_FLAG}" --sign "${CODESIGN_ID}")
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "${MUXD_HELPER_BUNDLE}"
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "${CORED_HELPER_BUNDLE}"
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" --identifier "${BUNDLE_ID}.worker" "${HELPERS_DIR}/snaildock-ui-worker"
@@ -620,10 +635,10 @@ ln -s /Applications "${DMG_STAGE}/Applications"
 rm -rf "${DMG_STAGE}"
 
 if [[ "${CODESIGN_ID}" != "-" ]]; then
-  /usr/bin/codesign --force --timestamp --sign "${CODESIGN_ID}" "${DMG_PATH}"
+  /usr/bin/codesign --force "${CODESIGN_TS_FLAG}" --sign "${CODESIGN_ID}" "${DMG_PATH}"
   /usr/bin/codesign --verify "${DMG_PATH}"
   DMG_CS_INFO="$(/usr/bin/codesign -dvv "${DMG_PATH}" 2>&1)"
-  if ! grep -q '^Timestamp=' <<<"${DMG_CS_INFO}"; then
+  if [[ "${REQUIRE_CODESIGN_TIMESTAMP}" == "1" ]] && ! grep -q '^Timestamp=' <<<"${DMG_CS_INFO}"; then
     echo "Error: signed DMG is missing Apple secure timestamp (code=ERR_DMG_TIMESTAMP_MISSING)." >&2
     exit 1
   fi
@@ -716,7 +731,7 @@ if [[ "${CODESIGN_ID}" != "-" ]]; then
       echo "Error: mounted copy missing Hardened Runtime flag (code=ERR_HARDENED_RUNTIME_MISSING)" >&2
       exit 1
     fi
-    if ! grep -q '^Timestamp=' <<<"${CS_DV}"; then
+    if [[ "${REQUIRE_CODESIGN_TIMESTAMP}" == "1" ]] && ! grep -q '^Timestamp=' <<<"${CS_DV}"; then
       echo "Error: mounted copy missing Apple secure timestamp (code=ERR_CODESIGN_TIMESTAMP_MISSING)" >&2
       exit 1
     fi
@@ -825,6 +840,9 @@ else
     --key-id "${KEY_ID}"
     --release-context "${OUT_DIR}/release_context.json"
   )
+  if [[ -n "${EXPECTED_PUBKEY_SPEC}" ]]; then
+    SIGNER_ARGS+=(--expected-pubkey-spec "${EXPECTED_PUBKEY_SPEC}")
+  fi
   if [[ -n "${PRIVATE_KEY_FILE}" ]]; then
     SIGNER_ARGS+=(--private-key-file "${PRIVATE_KEY_FILE}")
   elif [[ -n "${PRIVATE_KEY_ENV}" ]]; then

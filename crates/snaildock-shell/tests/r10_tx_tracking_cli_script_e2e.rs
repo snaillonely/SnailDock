@@ -35,7 +35,7 @@ use snaildock_shell::{
 use snaildock_sys::SharedPixelSurface;
 use snaildock_update::{
     compute_bundle_tree_seal, generate_ed25519_keypair, init_or_load_dev_trust_profile,
-    sha256_file_hex, sign_release_payload, AppleSignaturePolicy, ArchiveSpec, BundleAdapter,
+    init_or_load_local_trust_profile, sha256_file_hex, sign_release_payload, AppleSignaturePolicy, ArchiveSpec, BundleAdapter,
     BundleSpec, BundleVerificationReport, Cancellation, ComponentId, ComponentSpec,
     DownloadProgress, ErrorStage, InstalledBundleCheck, LocalFileSource, ProtocolRange,
     ReleaseCandidate, ReleaseChannel, ReleasePayload, ReleaseSource, TrustRoot, TrustedPublicKey,
@@ -1048,6 +1048,95 @@ fn r10_scripts_syntax_guard_rails_and_corrupted_counter_resilience() {
         "corrupted build_counter.txt MUST recover monotonic high_water_build(42)+1=43, NEVER roll back to 1!"
     );
     assert!(dev_data.join("dev-trust/build_counter.txt.corrupt").is_file());
+
+    // 7. Regression: `release` profile with Developer ID in Keychain and WITHOUT `--notarize`
+    //    leaves `SIGN_MODE_FLAGS=()` empty; under macOS `/bin/bash` 3.2 `set -u`, `hot_upgrade_macos.sh`
+    //    MUST NOT abort with `SIGN_MODE_FLAGS[@]: unbound variable` before reaching `bundle_macos_app.sh`!
+    let dev_local_data = fake_home.join("Library/Application Support/SnailDockDev-r10devid");
+    let (_, _pub_dev_id) = init_or_load_dev_trust_profile(
+        &dev_local_data,
+        Some("com.isnailbook.snaildock.dev.r10devid"),
+        None,
+        AppleSignaturePolicy::DeveloperIdLocal,
+    )
+    .unwrap();
+    let stub_bin = fake_home.join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let stub_cargo = stub_bin.join("cargo");
+    fs::write(&stub_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_with_stub = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let r_dev_id = Command::new("/bin/bash")
+        .arg(&hot)
+        .args(["release", "--profile", "r10devid"])
+        .env("HOME", &fake_home)
+        .env("PATH", &path_with_stub)
+        .env("CARGO_TARGET_DIR", fake_home.join("empty-target"))
+        .env(
+            "APPLE_SIGN_IDENTITY",
+            "Developer ID Application: SYNTH_R10_DEV (SYNTH12345)",
+        )
+        .output()
+        .unwrap();
+    let dev_id_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&r_dev_id.stdout),
+        String::from_utf8_lossy(&r_dev_id.stderr)
+    );
+    assert!(
+        !dev_id_combined.contains("unbound variable"),
+        "hot_upgrade_macos.sh hit Bash 3.2 nounset unbound variable on empty SIGN_MODE_FLAGS: {dev_id_combined}"
+    );
+    assert!(
+        dev_id_combined.contains("[hot-upgrade] Packaging & verifying immutable local candidate"),
+        "expected hot_upgrade_macos.sh to enter bundle_macos_app.sh packaging stage: {dev_id_combined}"
+    );
+
+    // 8. Default `hot_upgrade_macos.sh` (NO `--profile`) directly targets `SnailDock.app`
+    //    (`com.isnailbook.snaildock`, `local-trust`) instead of creating `SnailDock Dev`!
+    let direct_data = fake_home.join("Library/Application Support/SnailDock");
+    let direct_target = fake_home.join("Applications/SnailDock.app");
+    let (_, _) = init_or_load_local_trust_profile(
+        &direct_data,
+        Some("SYNTH12345".into()),
+        AppleSignaturePolicy::DeveloperIdLocal,
+    )
+    .unwrap();
+    let r_direct = Command::new("/bin/bash")
+        .arg(&hot)
+        .args(["release"])
+        .env("HOME", &fake_home)
+        .env("PATH", &path_with_stub)
+        .env("CARGO_TARGET_DIR", fake_home.join("empty-target"))
+        .env("SNAILDOCK_DATA_DIR", &direct_data)
+        .env("SNAILDOCK_TARGET_APP", &direct_target)
+        .env(
+            "APPLE_SIGN_IDENTITY",
+            "Developer ID Application: SYNTH_R10_DEV (SYNTH12345)",
+        )
+        .output()
+        .unwrap();
+    let direct_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&r_direct.stdout),
+        String::from_utf8_lossy(&r_direct.stderr)
+    );
+    assert!(
+        direct_combined.contains("target=~/Applications/SnailDock.app"),
+        "default hot_upgrade_macos.sh must target SnailDock.app directly: {direct_combined}"
+    );
+    assert!(
+        direct_combined.contains("[hot-upgrade] Packaging & verifying immutable local candidate"),
+        "default hot_upgrade_macos.sh must enter packaging stage for SnailDock.app: {direct_combined}"
+    );
 
     let _ = fs::remove_dir_all(&fake_home);
 }

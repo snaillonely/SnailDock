@@ -131,22 +131,22 @@ SD="/Applications/SnailDock.app/Contents/MacOS/snaildock"
 git clone https://github.com/snaillonely/SnailDock.git
 cd SnailDock
 rustup target add aarch64-apple-darwin
-./scripts/hot_upgrade_macos.sh debug --wait
+./scripts/hot_upgrade_macos.sh --wait
 ```
 
-脚本会编译、打包并安装或更新独立的 **SnailDock Dev**。默认应用路径为 `~/Applications/SnailDock Dev.app`，数据目录为 `~/Library/Application Support/SnailDockDev/`。
+脚本会编译、使用本机 `Developer ID Application` 签名打包，并通过统一热更新引擎直接升级 `/Applications/SnailDock.app`（保留窗口状态、草稿及运行中的 `muxd` 终端会话，体验与联网升级一致）。
 
-没有 Developer ID Application 证书时，隔离的 `debug` 构建可以使用临时签名。`release` 构建需要有效的 Developer ID Application 签名身份。
+若没有 Developer ID Application 证书，或需要并行隔离测试，可通过 `--profile <slug>` 安装独立的 **SnailDock Dev** 实例（`debug` 模式支持临时签名）。
 
 <details>
 <summary>开发实例与测试命令</summary>
 
 ```bash
-# 给并行开发的工作树指定独立实例
-./scripts/hot_upgrade_macos.sh debug --profile search --wait
+# 只验证并暂存候选包，不立即切换激活
+./scripts/hot_upgrade_macos.sh --stage-only
 
-# 只验证并暂存开发包，不激活
-./scripts/hot_upgrade_macos.sh debug --stage-only
+# 给并行开发的工作树指定独立隔离实例（无证书时可用 debug）
+./scripts/hot_upgrade_macos.sh debug --profile search --wait
 
 # 检查整个 Rust 工作区
 cargo check --locked --workspace
