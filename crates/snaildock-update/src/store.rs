@@ -437,15 +437,28 @@ impl ReleaseStore {
         let mut removed = 0;
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            let stripped_installer = name.strip_prefix("installer-").unwrap_or(name.as_str());
             if active_stage_names.contains(name.as_str())
-                || active_txs.iter().any(|tx| !tx.is_empty() && name.starts_with(tx))
-                || open_running_txs
-                    .iter()
-                    .any(|tx| !tx.is_empty() && name.starts_with(tx.as_str()))
+                || active_txs.iter().any(|tx| {
+                    !tx.is_empty() && (name.starts_with(tx) || stripped_installer.starts_with(tx))
+                })
+                || open_running_txs.iter().any(|tx| {
+                    !tx.is_empty()
+                        && (name.starts_with(tx.as_str())
+                            || stripped_installer.starts_with(tx.as_str()))
+                })
             {
                 continue;
             }
-            if fs::remove_dir_all(entry.path()).is_ok() {
+            let path = entry.path();
+            let remove_res = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    fs::remove_dir_all(&path)
+                }
+                Ok(_) => fs::remove_file(&path),
+                Err(e) => Err(e),
+            };
+            if remove_res.is_ok() {
                 removed += 1;
             }
         }

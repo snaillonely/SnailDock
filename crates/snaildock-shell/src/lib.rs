@@ -1308,7 +1308,58 @@ pub fn format_shell_control_response_json(resp: &ShellControlResponse) -> String
     serde_json::to_string_pretty(resp).unwrap_or_else(|_| format!("{resp:?}"))
 }
 
-fn verify_controlled_helper_binary(
+pub(crate) fn enclosing_app_bundle_for_exe(exe: &Path) -> Option<(PathBuf, PathBuf)> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name() != Some(std::ffi::OsStr::new("MacOS")) {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name() != Some(std::ffi::OsStr::new("Contents")) {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    if app_bundle.extension() != Some(std::ffi::OsStr::new("app")) || !app_bundle.is_dir() {
+        return None;
+    }
+    if !contents_dir.join("Info.plist").is_file() {
+        return None;
+    }
+    let rel_exe = exe.strip_prefix(app_bundle).ok()?.to_path_buf();
+    Some((app_bundle.to_path_buf(), rel_exe))
+}
+
+pub(crate) fn remove_staged_helper_artifact(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+pub(crate) fn cleanup_staged_helper_for_exe(exe: &Path, staging_dir: &Path) {
+    let Ok(canon_staging) = fs::canonicalize(staging_dir) else {
+        return;
+    };
+    let canon_exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if !canon_exe.starts_with(&canon_staging) {
+        return;
+    }
+    if let Some((app_bundle, _)) = enclosing_app_bundle_for_exe(&canon_exe) {
+        if app_bundle.parent() == Some(canon_staging.as_path()) {
+            remove_staged_helper_artifact(&app_bundle);
+            return;
+        }
+    }
+    if canon_exe.parent() == Some(canon_staging.as_path()) {
+        remove_staged_helper_artifact(&canon_exe);
+    }
+}
+
+pub(crate) fn verify_controlled_helper_binary(
     helper_path: &Path,
     staging_dir: &Path,
     expected_sha256: Option<&str>,
@@ -1335,6 +1386,48 @@ fn verify_controlled_helper_binary(
         canon_helper.display(),
         canon_staging.display()
     );
+    if canon_helper.parent() != Some(canon_staging.as_path()) {
+        // Staged macOS `.app` bundle layout: `<staging>/installer-<tx>.app/Contents/MacOS/<exe>`.
+        let Some((app_bundle, _)) = enclosing_app_bundle_for_exe(&canon_helper) else {
+            anyhow::bail!(
+                "helper executable {} must reside directly in staging dir {} or inside a staged .app bundle",
+                canon_helper.display(),
+                canon_staging.display()
+            );
+        };
+        anyhow::ensure!(
+            app_bundle.parent() == Some(canon_staging.as_path()),
+            "helper .app bundle {} must reside directly inside controlled staging dir {}",
+            app_bundle.display(),
+            canon_staging.display()
+        );
+        // Verify the staged bundle root and intermediate Contents/MacOS directories are non-symlink
+        // directories owned by the current user (no symlink escape into staging).
+        let Some(macos_dir) = helper_path.parent() else {
+            anyhow::bail!("helper path missing parent directory");
+        };
+        let Some(contents_dir) = macos_dir.parent() else {
+            anyhow::bail!("helper path missing Contents directory");
+        };
+        let Some(raw_bundle) = contents_dir.parent() else {
+            anyhow::bail!("helper path missing .app bundle directory");
+        };
+        for dir in [raw_bundle, contents_dir, macos_dir] {
+            let dmeta = fs::symlink_metadata(dir)
+                .with_context(|| format!("stat helper bundle directory {}", dir.display()))?;
+            anyhow::ensure!(
+                dmeta.is_dir() && !dmeta.file_type().is_symlink(),
+                "helper bundle directory {} must be a real non-symlink directory",
+                dir.display()
+            );
+            anyhow::ensure!(
+                dmeta.uid() == self_uid,
+                "helper bundle directory {} uid {} != current uid {self_uid}",
+                dir.display(),
+                dmeta.uid()
+            );
+        }
+    }
     let actual_sha = sha256_file_hex(&canon_helper)
         .map_err(|e| anyhow::anyhow!("hash helper binary: {e}"))?;
     if let Some(exp) = expected_sha256 {
@@ -1551,9 +1644,7 @@ where
         .unwrap_or(false)
         {
             if let Ok(cur) = std::env::current_exe() {
-                if cur.starts_with(engine.store().staging_dir()) {
-                    let _ = fs::remove_file(cur);
-                }
+                cleanup_staged_helper_for_exe(&cur, &engine.store().staging_dir());
             }
             return Ok(());
         }
@@ -1574,6 +1665,9 @@ where
             )
             .unwrap_or(false)
             {
+                if let Ok(cur) = std::env::current_exe() {
+                    cleanup_staged_helper_for_exe(&cur, &engine.store().staging_dir());
+                }
                 return Ok(());
             }
             match attempt_bounded_rollback_to_backup(

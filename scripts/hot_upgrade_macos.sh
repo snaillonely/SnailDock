@@ -13,6 +13,15 @@ redact_home_path() {
   fi
 }
 
+redact_home_path_shell_arg() {
+  local p="$1"
+  if [[ -n "${HOME:-}" && ( "${p}" == "${HOME}" || "${p}" == "${HOME}/"* ) ]]; then
+    printf '%s' "\$HOME${p#${HOME}}"
+  else
+    printf '%s' "${p}"
+  fi
+}
+
 # Local one-command build, sign, package, and unified hot-upgrade workflow for SnailDock.
 #
 # By default, upgrades `/Applications/SnailDock.app` (`com.isnailbook.snaildock`) directly in place
@@ -481,7 +490,9 @@ case "${RC}" in
     fi
     ;;
   *)
-    echo "[hot-upgrade] Failed (exit ${RC}); inspect actual state before retrying: $(redact_home_path "${TRUSTED_CLI}") update status --data-dir \"$(redact_home_path "${DATA_DIR}")\" && $(redact_home_path "${TRUSTED_CLI}") update doctor --data-dir \"$(redact_home_path "${DATA_DIR}")\"" >&2
+    CLI_HINT="$(redact_home_path_shell_arg "${TRUSTED_CLI}")"
+    DATA_DIR_HINT="$(redact_home_path_shell_arg "${DATA_DIR}")"
+    echo "[hot-upgrade] Failed (exit ${RC}); inspect actual state before retrying: \"${CLI_HINT}\" update status --data-dir \"${DATA_DIR_HINT}\" && \"${CLI_HINT}\" update doctor --data-dir \"${DATA_DIR_HINT}\"" >&2
     ;;
 esac
 exit "${RC}"

@@ -2707,15 +2707,15 @@ impl UpgradeCoordinator {
             }
 
             let spawner_override = self.inner.installer_helper_override.lock().clone();
-            let (helper_bin_opt, expected_helper_sha) = if spawner_override.is_some() {
-                (None, None)
+            let prepared_helper_opt = if spawner_override.is_some() {
+                None
             } else {
                 match prepare_controlled_installer_helper(
                     &tx_id,
                     self.inner.engine.data_dir(),
                     self.inner.engine.trust().channel,
                 ) {
-                    Ok((bin, sha)) => (Some(bin), Some(sha)),
+                    Ok(prepared) => Some(prepared),
                     Err(e) => {
                         let _ = fs::remove_file(&ack_sock_path);
                         cleanup_relaunch_files();
@@ -2724,6 +2724,7 @@ impl UpgradeCoordinator {
                     }
                 }
             };
+            let expected_helper_sha = prepared_helper_opt.as_ref().map(|h| h.sha256.clone());
 
             let req = InstallRequest {
                 tx_id: tx_id.clone(),
@@ -2748,8 +2749,8 @@ impl UpgradeCoordinator {
             };
             if let Err(e) = save_authorized_install_request(update_root, &req) {
                 let _ = fs::remove_file(&ack_sock_path);
-                if let Some(ref hb) = helper_bin_opt {
-                    let _ = fs::remove_file(hb);
+                if let Some(ref helper) = prepared_helper_opt {
+                    crate::remove_staged_helper_artifact(&helper.staged_artifact);
                 }
                 cleanup_relaunch_files();
                 self.fail_attempt(&tx_id, UpdatePhase::AwaitingShellRestart, &e);
@@ -2759,9 +2760,9 @@ impl UpgradeCoordinator {
             let spawn_res = if let Some(spawner) = spawner_override {
                 spawner(&req, self.inner.engine.data_dir())
             } else {
-                let hb = helper_bin_opt.as_ref().unwrap();
+                let helper = prepared_helper_opt.as_ref().unwrap();
                 spawn_prepared_installer_helper(
-                    hb,
+                    helper,
                     &tx_id,
                     &boot_nonce,
                     self.inner.engine.data_dir(),
@@ -2773,8 +2774,8 @@ impl UpgradeCoordinator {
                 Err(e) => {
                     clear_authorized_install_request(update_root, &tx_id);
                     let _ = fs::remove_file(&ack_sock_path);
-                    if let Some(ref hb) = helper_bin_opt {
-                        let _ = fs::remove_file(hb);
+                    if let Some(ref helper) = prepared_helper_opt {
+                        crate::remove_staged_helper_artifact(&helper.staged_artifact);
                     }
                     cleanup_relaunch_files();
                     self.fail_attempt(&tx_id, UpdatePhase::AwaitingShellRestart, &e);
@@ -2797,8 +2798,8 @@ impl UpgradeCoordinator {
                 let _ = helper_child.wait();
                 clear_authorized_install_request(update_root, &tx_id);
                 let _ = fs::remove_file(&ack_sock_path);
-                if let Some(ref hb) = helper_bin_opt {
-                    let _ = fs::remove_file(hb);
+                if let Some(ref helper) = prepared_helper_opt {
+                    crate::remove_staged_helper_artifact(&helper.staged_artifact);
                 }
                 cleanup_relaunch_files();
                 let err = UpdateError::with_source(
@@ -5062,20 +5063,122 @@ pub fn clear_authorized_install_request(update_root: &Path, tx_id: &str) {
     );
 }
 
+#[derive(Debug, Clone)]
+struct PreparedInstallerHelper {
+    executable: PathBuf,
+    staged_artifact: PathBuf,
+    sha256: String,
+}
+
+#[cfg(target_os = "macos")]
+fn copy_helper_app_bundle(src_app: &Path, dst_app: &Path) -> UpdateResult<()> {
+    let out = std::process::Command::new("/usr/bin/ditto")
+        .arg("--noqtn")
+        .arg(src_app)
+        .arg(dst_app)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            crate::remove_staged_helper_artifact(dst_app);
+            UpdateError::with_source(
+                ErrorStage::Restart,
+                UpdateErrorCode::PermissionDenied,
+                "invoke ditto to clone trusted Shell .app bundle for restricted installer helper",
+                e,
+            )
+        })?;
+    if !out.status.success() {
+        crate::remove_staged_helper_artifact(dst_app);
+        return Err(UpdateError::new(
+            ErrorStage::Restart,
+            UpdateErrorCode::PermissionDenied,
+            format!(
+                "ditto failed copying trusted Shell .app bundle for restricted installer helper ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_helper_app_bundle(src_app: &Path, dst_app: &Path) -> UpdateResult<()> {
+    fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&sp)?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&sp)?;
+                std::os::unix::fs::symlink(target, &dp)?;
+            } else if meta.is_dir() {
+                copy_recursive(&sp, &dp)?;
+            } else {
+                fs::copy(&sp, &dp)?;
+                let _ = fs::set_permissions(&dp, meta.permissions());
+            }
+        }
+        Ok(())
+    }
+    copy_recursive(src_app, dst_app).map_err(|e| {
+        crate::remove_staged_helper_artifact(dst_app);
+        UpdateError::with_source(
+            ErrorStage::Restart,
+            UpdateErrorCode::PermissionDenied,
+            "copy trusted Shell .app bundle for restricted installer helper",
+            e,
+        )
+    })
+}
+
 /// Prepare a verified temporary copy of the CURRENT trusted Shell executable inside the controlled
-/// `0700` staging directory, verifying pre/post SHA-256 and stable code signature (R03).
+/// `0700` staging directory, preserving the enclosing `.app` bundle when running from a macOS app
+/// bundle so Apple's `codesign --verify --strict` validates `Info.plist` and sealed resources
+/// cleanly (R03).
 fn prepare_controlled_installer_helper(
     tx_id: &str,
     data_dir: &Path,
     channel: snaildock_update::ReleaseChannel,
-) -> UpdateResult<(PathBuf, String)> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
+) -> UpdateResult<PreparedInstallerHelper> {
     let cur_exe = std::env::current_exe().map_err(|e| {
         UpdateError::with_source(
             ErrorStage::Restart,
             UpdateErrorCode::Internal,
             "locate current Shell executable",
+            e,
+        )
+    })?;
+    prepare_controlled_installer_helper_from_exe(&cur_exe, tx_id, data_dir, channel)
+}
+
+fn prepare_controlled_installer_helper_from_exe(
+    source_exe: &Path,
+    tx_id: &str,
+    data_dir: &Path,
+    channel: snaildock_update::ReleaseChannel,
+) -> UpdateResult<PreparedInstallerHelper> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if tx_id.is_empty()
+        || tx_id.contains('/')
+        || tx_id.contains('\\')
+        || tx_id.contains("..")
+    {
+        return Err(UpdateError::new(
+            ErrorStage::Restart,
+            UpdateErrorCode::PathEscape,
+            format!("invalid installer helper tx_id: {tx_id}"),
+        ));
+    }
+
+    let cur_exe = fs::canonicalize(source_exe).map_err(|e| {
+        UpdateError::with_source(
+            ErrorStage::Restart,
+            UpdateErrorCode::Internal,
+            "canonicalize current Shell executable",
             e,
         )
     })?;
@@ -5114,20 +5217,58 @@ fn prepare_controlled_installer_helper(
     }
     let _ = fs::set_permissions(&helper_dir, fs::Permissions::from_mode(0o700));
 
-    let helper_bin = helper_dir.join(format!("installer-{tx_id}"));
-    let _ = fs::remove_file(&helper_bin);
-    fs::copy(&cur_exe, &helper_bin).map_err(|e| {
-        UpdateError::with_source(
-            ErrorStage::Restart,
-            UpdateErrorCode::PermissionDenied,
-            "copy trusted Shell binary for restricted installer helper",
-            e,
-        )
+    // When the trusted Shell executable lives inside a signed macOS `.app` bundle, its Mach-O
+    // CodeDirectory binds `Contents/Info.plist` and `_CodeSignature/CodeResources`. Copying only
+    // the bare binary causes `codesign --verify --strict` to fail with `invalid Info.plist`, so
+    // stage an intact copy of the `.app` bundle (`ditto --noqtn`, APFS CoW clone on same volume).
+    let (staged_artifact, helper_bin) = if let Some((source_app, rel_exe)) =
+        crate::enclosing_app_bundle_for_exe(&cur_exe)
+    {
+        let staged_app = helper_dir.join(format!("installer-{tx_id}.app"));
+        crate::remove_staged_helper_artifact(&staged_app);
+        copy_helper_app_bundle(&source_app, &staged_app)?;
+        let _ = fs::set_permissions(&staged_app, fs::Permissions::from_mode(0o700));
+        let staged_exe = staged_app.join(&rel_exe);
+        let exe_meta = fs::symlink_metadata(&staged_exe).map_err(|e| {
+            crate::remove_staged_helper_artifact(&staged_app);
+            UpdateError::with_source(
+                ErrorStage::Restart,
+                UpdateErrorCode::PermissionDenied,
+                "stat copied installer helper executable inside staged .app bundle",
+                e,
+            )
+        })?;
+        if !exe_meta.is_file() || exe_meta.file_type().is_symlink() || exe_meta.uid() != self_uid {
+            crate::remove_staged_helper_artifact(&staged_app);
+            return Err(UpdateError::new(
+                ErrorStage::Restart,
+                UpdateErrorCode::PathEscape,
+                "staged installer helper executable inside .app bundle failed ownership/type check",
+            ));
+        }
+        let _ = fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o700));
+        (staged_app, staged_exe)
+    } else {
+        let helper_bin = helper_dir.join(format!("installer-{tx_id}"));
+        crate::remove_staged_helper_artifact(&helper_bin);
+        fs::copy(&cur_exe, &helper_bin).map_err(|e| {
+            UpdateError::with_source(
+                ErrorStage::Restart,
+                UpdateErrorCode::PermissionDenied,
+                "copy trusted Shell binary for restricted installer helper",
+                e,
+            )
+        })?;
+        let _ = fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o700));
+        (helper_bin.clone(), helper_bin)
+    };
+
+    let post_sha = sha256_file_hex(&helper_bin).map_err(|e| {
+        crate::remove_staged_helper_artifact(&staged_artifact);
+        e
     })?;
-    let _ = fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o700));
-    let post_sha = sha256_file_hex(&helper_bin)?;
     if pre_sha != post_sha {
-        let _ = fs::remove_file(&helper_bin);
+        crate::remove_staged_helper_artifact(&staged_artifact);
         return Err(UpdateError::new(
             ErrorStage::Restart,
             UpdateErrorCode::HashMismatch,
@@ -5142,7 +5283,7 @@ fn prepare_controlled_installer_helper(
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| {
-                let _ = fs::remove_file(&helper_bin);
+                crate::remove_staged_helper_artifact(&staged_artifact);
                 UpdateError::with_source(
                     ErrorStage::Restart,
                     UpdateErrorCode::InvalidCodeSignature,
@@ -5151,7 +5292,7 @@ fn prepare_controlled_installer_helper(
                 )
             })?;
         if !out.status.success() {
-            let _ = fs::remove_file(&helper_bin);
+            crate::remove_staged_helper_artifact(&staged_artifact);
             return Err(UpdateError::new(
                 ErrorStage::Restart,
                 UpdateErrorCode::InvalidCodeSignature,
@@ -5164,19 +5305,23 @@ fn prepare_controlled_installer_helper(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = channel;
-    Ok((helper_bin, post_sha))
+    Ok(PreparedInstallerHelper {
+        executable: helper_bin,
+        staged_artifact,
+        sha256: post_sha,
+    })
 }
 
 /// Spawn the verified detached restricted installer helper invoking `_install-tx` (Doc 07 §10.3).
 fn spawn_prepared_installer_helper(
-    helper_bin: &Path,
+    helper: &PreparedInstallerHelper,
     tx_id: &str,
     nonce: &str,
     data_dir: &Path,
 ) -> UpdateResult<std::process::Child> {
     use std::os::unix::process::CommandExt;
 
-    let mut cmd = std::process::Command::new(helper_bin);
+    let mut cmd = std::process::Command::new(&helper.executable);
     cmd.args(["update", "_install-tx", "--tx-id", tx_id, "--nonce", nonce, "--data-dir"])
         .arg(data_dir)
         .stdin(std::process::Stdio::null())
@@ -5189,7 +5334,7 @@ fn spawn_prepared_installer_helper(
         });
     }
     cmd.spawn().map_err(|e| {
-        let _ = fs::remove_file(helper_bin);
+        crate::remove_staged_helper_artifact(&helper.staged_artifact);
         UpdateError::with_source(
             ErrorStage::Restart,
             UpdateErrorCode::Internal,
@@ -5333,4 +5478,318 @@ fn detect_macos_version() -> String {
         }
     }
     "14.0".into()
+}
+
+#[cfg(test)]
+mod installer_helper_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "snaildock-helper-test-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installer_helper_preserves_signed_app_bundle_verifies_and_cleans_up() {
+        let root = make_temp_dir("signed-app-bundle");
+        let source_app = root.join("SnailDock.app");
+        let macos_dir = source_app.join("Contents/MacOS");
+        let resources_dir = source_app.join("Contents/Resources");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(&resources_dir).unwrap();
+
+        let source_exe = macos_dir.join("snaildock");
+        fs::copy("/bin/echo", &source_exe).unwrap();
+        fs::set_permissions(&source_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hook_exe = macos_dir.join("snaildock-hook");
+        fs::copy("/bin/echo", &hook_exe).unwrap();
+        fs::set_permissions(&hook_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res_file = resources_dir.join("sealed.txt");
+        fs::write(&res_file, "sealed-resource-v1").unwrap();
+
+        let info_plist = source_app.join("Contents/Info.plist");
+        fs::write(
+            &info_plist,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.isnailbook.snaildock</string>
+  <key>CFBundleExecutable</key>
+  <string>snaildock</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.7</string>
+  <key>CFBundleVersion</key>
+  <string>12</string>
+</dict>
+</plist>
+"#,
+        )
+        .unwrap();
+
+        // Sign nested binary and enclosing `.app` bundle just like `bundle_macos_app.sh`.
+        let sign_hook = std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "com.isnailbook.snaildock.hook",
+            ])
+            .arg(&hook_exe)
+            .output()
+            .unwrap();
+        assert!(
+            sign_hook.status.success(),
+            "sign hook failed: {}",
+            String::from_utf8_lossy(&sign_hook.stderr)
+        );
+        let sign_app = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&source_app)
+            .output()
+            .unwrap();
+        assert!(
+            sign_app.status.success(),
+            "sign app failed: {}",
+            String::from_utf8_lossy(&sign_app.stderr)
+        );
+
+        // Regression baseline: copying ONLY the bare Mach-O out of the signed `.app` bundle
+        // triggers macOS `invalid Info.plist (plist or signature have been modified)`.
+        let bare_copy = root.join("bare-snaildock");
+        fs::copy(&source_exe, &bare_copy).unwrap();
+        let bare_verify = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(&bare_copy)
+            .output()
+            .unwrap();
+        assert!(
+            !bare_verify.status.success(),
+            "expected bare copy of bundle-signed binary to fail codesign"
+        );
+        let bare_stderr = String::from_utf8_lossy(&bare_verify.stderr);
+        assert!(
+            bare_stderr.contains("invalid Info.plist"),
+            "expected invalid Info.plist on bare copy, got: {bare_stderr}"
+        );
+
+        // Fix: staging through `prepare_controlled_installer_helper_from_exe` preserves the
+        // enclosing `.app` bundle inside `update/staging/installer-<tx>.app` so Stable codesign
+        // verification passes cleanly on both prepare and helper startup.
+        let data_dir = root.join("data");
+        let staging_dir = data_dir.join("update/staging");
+        let prepared = prepare_controlled_installer_helper_from_exe(
+            &source_exe,
+            "restart-53276-39791616",
+            &data_dir,
+            snaildock_update::ReleaseChannel::Stable,
+        )
+        .expect("prepare_controlled_installer_helper_from_exe must succeed for signed .app");
+
+        assert_eq!(
+            prepared.staged_artifact,
+            staging_dir.join("installer-restart-53276-39791616.app")
+        );
+        assert!(prepared.staged_artifact.is_dir());
+        assert_eq!(
+            prepared.executable,
+            prepared.staged_artifact.join("Contents/MacOS/snaildock")
+        );
+        assert_eq!(prepared.sha256, sha256_file_hex(&source_exe).unwrap());
+
+        let verified_sha = crate::verify_controlled_helper_binary(
+            &prepared.executable,
+            &staging_dir,
+            Some(&prepared.sha256),
+            snaildock_update::ReleaseChannel::Stable,
+            true,
+        )
+        .expect("verify_controlled_helper_binary must pass for staged .app helper");
+        assert_eq!(verified_sha, prepared.sha256);
+
+        // Wrong expected SHA must fail.
+        assert!(crate::verify_controlled_helper_binary(
+            &prepared.executable,
+            &staging_dir,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            snaildock_update::ReleaseChannel::Stable,
+            true,
+        )
+        .is_err());
+
+        // Tampering a sealed resource inside the staged `.app` must fail codesign verification.
+        let staged_res = prepared.staged_artifact.join("Contents/Resources/sealed.txt");
+        fs::write(&staged_res, "tampered").unwrap();
+        assert!(
+            crate::verify_controlled_helper_binary(
+                &prepared.executable,
+                &staging_dir,
+                Some(&prepared.sha256),
+                snaildock_update::ReleaseChannel::Stable,
+                true,
+            )
+            .is_err(),
+            "tampered sealed resource must be rejected"
+        );
+        fs::write(&staged_res, "sealed-resource-v1").unwrap();
+
+        // Tampering Info.plist inside the staged `.app` must fail codesign verification.
+        let staged_plist = prepared.staged_artifact.join("Contents/Info.plist");
+        let orig_plist = fs::read(&staged_plist).unwrap();
+        let mut tampered_plist = orig_plist.clone();
+        tampered_plist.extend_from_slice(b"\n<!-- tampered -->\n");
+        fs::write(&staged_plist, &tampered_plist).unwrap();
+        assert!(
+            crate::verify_controlled_helper_binary(
+                &prepared.executable,
+                &staging_dir,
+                Some(&prepared.sha256),
+                snaildock_update::ReleaseChannel::Stable,
+                true,
+            )
+            .is_err(),
+            "tampered Info.plist must be rejected"
+        );
+        fs::write(&staged_plist, &orig_plist).unwrap();
+
+        // Cleanup removes the entire staged `.app` bundle directory cleanly.
+        crate::cleanup_staged_helper_for_exe(&prepared.executable, &staging_dir);
+        assert!(
+            !prepared.staged_artifact.exists(),
+            "staged .app bundle must be removed on cleanup"
+        );
+        assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installer_helper_standalone_binary_security_guards_and_staging_sweep() {
+        let root = make_temp_dir("standalone-and-guards");
+        let data_dir = root.join("data");
+        let staging_dir = data_dir.join("update/staging");
+
+        // Standalone non-bundle binary stages as a single file (not `.app`).
+        let standalone_src = root.join("standalone-cli");
+        fs::copy("/bin/echo", &standalone_src).unwrap();
+        fs::set_permissions(&standalone_src, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let sign = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&standalone_src)
+                .output()
+                .unwrap();
+            assert!(sign.status.success());
+        }
+
+        // Invalid tx_id values with path separators or traversal must be rejected.
+        for bad_tx in ["", "../escape", "a/b", "tx..bad"] {
+            let err = prepare_controlled_installer_helper_from_exe(
+                &standalone_src,
+                bad_tx,
+                &data_dir,
+                snaildock_update::ReleaseChannel::Stable,
+            )
+            .expect_err("path-escaping tx_id must be rejected");
+            assert_eq!(err.code, UpdateErrorCode::PathEscape);
+        }
+
+        let prepared = prepare_controlled_installer_helper_from_exe(
+            &standalone_src,
+            "restart-standalone-1",
+            &data_dir,
+            snaildock_update::ReleaseChannel::Stable,
+        )
+        .expect("standalone helper staging must succeed");
+        assert_eq!(
+            prepared.staged_artifact,
+            staging_dir.join("installer-restart-standalone-1")
+        );
+        assert_eq!(prepared.executable, prepared.staged_artifact);
+        assert!(prepared.executable.is_file());
+
+        let verified = crate::verify_controlled_helper_binary(
+            &prepared.executable,
+            &staging_dir,
+            Some(&prepared.sha256),
+            snaildock_update::ReleaseChannel::Stable,
+            true,
+        )
+        .expect("standalone helper verification must pass");
+        assert_eq!(verified, prepared.sha256);
+
+        // Arbitrarily nested file inside staging (not a direct `.app` bundle) must be rejected.
+        let nested_dir = staging_dir.join("untrusted-extract/bin");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_exe = nested_dir.join("snaildock");
+        fs::copy(&standalone_src, &nested_exe).unwrap();
+        assert!(
+            crate::verify_controlled_helper_binary(
+                &nested_exe,
+                &staging_dir,
+                None,
+                snaildock_update::ReleaseChannel::Dev,
+                false,
+            )
+            .is_err(),
+            "helper nested inside arbitrary staging subdir must be rejected"
+        );
+
+        // Symlinked `.app` bundle inside staging pointing outside must be rejected.
+        let outside_app = root.join("Outside.app");
+        fs::create_dir_all(outside_app.join("Contents/MacOS")).unwrap();
+        fs::write(outside_app.join("Contents/Info.plist"), "<plist/>").unwrap();
+        fs::copy(&standalone_src, outside_app.join("Contents/MacOS/snaildock")).unwrap();
+        let symlink_app = staging_dir.join("installer-symlink.app");
+        std::os::unix::fs::symlink(&outside_app, &symlink_app).unwrap();
+        assert!(
+            crate::verify_controlled_helper_binary(
+                &symlink_app.join("Contents/MacOS/snaildock"),
+                &staging_dir,
+                None,
+                snaildock_update::ReleaseChannel::Dev,
+                false,
+            )
+            .is_err(),
+            "symlinked .app bundle must be rejected"
+        );
+
+        // Cleanup removes standalone file cleanly.
+        crate::cleanup_staged_helper_for_exe(&prepared.executable, &staging_dir);
+        assert!(!prepared.executable.exists());
+
+        // `sweep_abandoned_staging_at` protects active `installer-<tx>.app` while sweeping abandoned
+        // directories, files, and symlinks.
+        let store = snaildock_update::ReleaseStore::new(&data_dir).unwrap();
+        let live_app = staging_dir.join("installer-restart-live.app");
+        let dead_app = staging_dir.join("installer-restart-dead.app");
+        let dead_file = staging_dir.join("installer-restart-dead-file");
+        fs::create_dir_all(live_app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(dead_app.join("Contents/MacOS")).unwrap();
+        fs::write(&dead_file, b"stale").unwrap();
+        let mut open_txs = HashSet::new();
+        open_txs.insert("restart-live".to_string());
+        let removed = store.sweep_abandoned_staging_at(&[], &open_txs, 1_700_000_000);
+        assert!(removed >= 3, "expected dead app/file/symlink/nested cleaned, removed={removed}");
+        assert!(live_app.exists(), "active installer-<tx>.app must be preserved during open tx");
+        assert!(!dead_app.exists(), "abandoned installer-<tx>.app must be swept");
+        assert!(!dead_file.exists(), "abandoned installer-<tx> file must be swept");
+        assert!(outside_app.exists(), "sweeping symlink must never delete target outside staging");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
