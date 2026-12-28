@@ -235,6 +235,9 @@ pub(crate) fn next_window_uid() -> u64 {
     static NEXT_UID: AtomicU64 = AtomicU64::new(1);
     NEXT_UID.fetch_add(1, Relaxed)
 }
+pub(crate) fn resolve_window_uid(window: &Window) -> u64 {
+    window.remote_window_id().unwrap_or_else(next_window_uid)
+}
 pub(crate) fn clear_about_window_handle(uid: u64) {
     let mut reg = reg_lock();
     if reg.about_win.is_some_and(|(u, _)| u == uid) {
@@ -608,7 +611,7 @@ impl Ws {
             });
         let ([_, _, bw, bh], fs) = (br(w.bounds()), w.is_fullscreen());
         let (rw, rh) = (bw.max(320.0), bh.max(240.0));
-        let (iw, ih, uid) = (rw.max(1100.0), rh.max(600.0), next_window_uid());
+        let (iw, ih, uid) = (rw.max(1100.0), rh.max(600.0), resolve_window_uid(w));
         plat::bind_macos_window_uid_with_size_hint(uid, w.is_window_active(), rw, rh);
         let disp = plat::cached_window_display_snapshot(uid);
         let (sw, sh) = sel!(disp.screen_width > 100.0 && disp.screen_height > 100.0 => (disp.screen_width, disp.screen_height); (iw, ih));
@@ -1874,46 +1877,53 @@ impl Ws {
         let oe = plat::macos_occlusion_epoch();
         when!(self.win_track.last_occlusion_epoch != oe => seq!(self.win_track.last_occlusion_epoch = oe; self.win_track.window_occluded = plat::is_macos_window_occluded(self.window_uid)));
     }
-    fn sync_remote_handoff_mirror_and_apply(&mut self, cx: &mut Ctx) -> bool {
+    fn apply_pending_remote_handoff(&mut self, cx: &mut Ctx) -> bool {
+        let Some(env) = crate::remote_hooks::take_pending_handoff_for_window(self.window_uid)
+        else {
+            return false;
+        };
         let mut applied = false;
-        if let Some(env) = crate::remote_hooks::take_pending_handoff_for_window(self.window_uid) {
-            if let Some(windows) = env.get_section::<Vec<snaildock_domain::WindowLayoutSnapshot>>(
-                snaildock_domain::SECTION_WINDOWS_LAYOUT,
-            ) {
-                if let Some(win) = windows
-                    .iter()
-                    .find(|w| w.window_id == self.window_uid)
-                    .or_else(|| (windows.len() == 1).then(|| &windows[0]))
-                {
-                    self.route = Self::route_from_handoff_str(&win.route);
-                    self.sidebar_hidden = win.sidebar_collapsed;
-                    if let Some(ref sid) = win.active_session_id {
-                        self.coordinator.select_session(sid);
-                    }
-                    applied = true;
-                }
-            }
-            if let Some(restored) =
-                crate::document_host::extract_window_handoff(&env, self.window_uid)
+        if let Some(windows) = env.get_section::<Vec<snaildock_domain::WindowLayoutSnapshot>>(
+            snaildock_domain::SECTION_WINDOWS_LAYOUT,
+        ) {
+            if let Some(win) = windows
+                .iter()
+                .find(|w| w.window_id == self.window_uid)
+                .or_else(|| (windows.len() == 1).then(|| &windows[0]))
             {
-                self.deck_view.update(cx, |deck, _| {
-                    deck.apply_workbench_handoff(&restored);
-                });
-                applied = true;
-            }
-            if let Some(scrolls) = env.get_section::<snaildock_domain::TerminalScrollSnapshot>(
-                snaildock_domain::SECTION_TERMINAL_SCROLLS,
-            ) {
-                for s in &self.coordinator.sessions {
-                    if let (Some(&off), Some(pty)) =
-                        (scrolls.scrolls_by_session.get(&s.id), s.live_pty())
-                    {
-                        pty.restore_scroll_offset(off);
-                    }
+                self.route = Self::route_from_handoff_str(&win.route);
+                self.sidebar_hidden = win.sidebar_collapsed;
+                if let Some(ref sid) = win.active_session_id {
+                    self.coordinator.select_session(sid);
                 }
                 applied = true;
             }
         }
+        if let Some(restored) =
+            crate::document_host::extract_window_handoff(&env, self.window_uid)
+        {
+            self.deck_view.update(cx, |deck, _| {
+                deck.apply_workbench_handoff(&restored);
+            });
+            applied = true;
+        }
+        if let Some(scrolls) = env.get_section::<snaildock_domain::TerminalScrollSnapshot>(
+            snaildock_domain::SECTION_TERMINAL_SCROLLS,
+        ) {
+            for s in &self.coordinator.sessions {
+                if let (Some(&off), Some(pty)) =
+                    (scrolls.scrolls_by_session.get(&s.id), s.live_pty())
+                {
+                    pty.restore_scroll_offset(off);
+                }
+            }
+            applied = true;
+        }
+        applied
+    }
+
+    fn sync_remote_handoff_mirror_and_apply(&mut self, cx: &mut Ctx) -> bool {
+        let applied = self.apply_pending_remote_handoff(cx);
         let route_str = Self::route_to_handoff_str(self.route).to_string();
         let active_session_id = self.coordinator.active_session_id.clone();
         let active_project_path = self
@@ -4361,6 +4371,9 @@ impl Ws {
 
 impl Render for Ws {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::remote_hooks::is_remote_worker_mode() {
+            let _ = self.apply_pending_remote_handoff(cx);
+        }
         self.sidebar_anim_tick_only = false;
         when!(take(&mut self.needs_focus) => window.focus(&self.focus_handle));
         if self.route == MR::SplitWorkspace && !self.deck_view.read(cx).needs_focus {

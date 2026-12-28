@@ -62,6 +62,72 @@ struct PendingReadyProof {
     handoff_revision: u64,
     topology_epoch: u64,
     pending_windows: HashSet<u64>,
+    min_frame_seq_by_window: HashMap<u64, u64>,
+}
+
+impl PendingReadyProof {
+    fn arm(
+        tx_id: String,
+        handoff_revision: u64,
+        topology_epoch: u64,
+        sinks: &HashMap<u64, RemoteWindowEventSink>,
+    ) -> Self {
+        let pending_windows: HashSet<u64> = sinks.keys().copied().collect();
+        let min_frame_seq_by_window: HashMap<u64, u64> = sinks
+            .iter()
+            .map(|(&wid, sink)| (wid, sink.current_frame_seq()))
+            .collect();
+        Self {
+            tx_id,
+            handoff_revision,
+            topology_epoch,
+            pending_windows,
+            min_frame_seq_by_window,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_complete_window(
+        &mut self,
+        window_id: u64,
+        slot_index: u8,
+        frame_seq: u64,
+        resize_token: u64,
+        expected_resize: u64,
+        surface_generation: u64,
+        consumed_rev: u64,
+    ) -> Option<ReadyToPresentToken> {
+        let min_seq = self
+            .min_frame_seq_by_window
+            .get(&window_id)
+            .copied()
+            .unwrap_or(0);
+        // Only emit ReadyToPresent AFTER this window actually consumed the queued
+        // `handoff_revision` via `take_pending_handoff_for_window`, drew a fresh post-handoff
+        // frame (`frame_seq > min_seq`, ignoring stale in-flight GPU callbacks from prior frames),
+        // AND rendered against the current resize_token (R05)!
+        let handoff_consumed =
+            self.handoff_revision == 0 || consumed_rev >= self.handoff_revision;
+        if frame_seq > min_seq
+            && handoff_consumed
+            && resize_token == expected_resize
+            && self.pending_windows.remove(&window_id)
+        {
+            Some(ReadyToPresentToken {
+                tx_id: self.tx_id.clone(),
+                handoff_revision: self.handoff_revision,
+                window_id,
+                topology_epoch: self.topology_epoch,
+                resize_token,
+                surface_generation,
+                frame_seq,
+                slot_index,
+                handoff_consumed: true,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 type PathPromptCallback = Box<dyn FnOnce(Result<Option<Vec<PathBuf>>>) + Send + 'static>;
@@ -525,13 +591,12 @@ impl WorkerBridge {
                     queue_apply_handoff_envelope_with_revision(handoff_revision, handoff);
                     let sinks = {
                         let mut st = self.state.lock();
-                        let ids: HashSet<u64> = st.sinks.keys().copied().collect();
-                        st.pending_ready_proof = Some(PendingReadyProof {
+                        st.pending_ready_proof = Some(PendingReadyProof::arm(
                             tx_id,
                             handoff_revision,
                             topology_epoch,
-                            pending_windows: ids,
-                        });
+                            &st.sinks,
+                        ));
                         st.sinks.values().cloned().collect::<Vec<_>>()
                     };
                     for sink in sinks {
@@ -561,13 +626,12 @@ impl WorkerBridge {
                         st.role = WorkerRole::Active;
                         st.generation_id = generation_id;
                         if has_handoff {
-                            let ids: HashSet<u64> = st.sinks.keys().copied().collect();
-                            st.pending_ready_proof = Some(PendingReadyProof {
-                                tx_id: tx_id.clone(),
+                            st.pending_ready_proof = Some(PendingReadyProof::arm(
+                                tx_id.clone(),
                                 handoff_revision,
                                 topology_epoch,
-                                pending_windows: ids,
-                            });
+                                &st.sinks,
+                            ));
                         }
                         (
                             st.cached_menus.clone(),
@@ -972,33 +1036,19 @@ impl RemoteSurfaceBridge for WorkerBridge {
                 .unwrap_or(resize_token);
             let consumed_rev = window_consumed_handoff_revision(window_id);
             if let Some(ref mut proof) = st.pending_ready_proof {
-                // Only emit ReadyToPresent AFTER this window actually consumed the queued
-                // `handoff_revision` via `take_pending_handoff_for_window` AND rendered against
-                // the current resize_token (R05)!
-                let handoff_consumed = proof.handoff_revision == 0
-                    || consumed_rev >= proof.handoff_revision;
-                if handoff_consumed
-                    && resize_token == expected_resize
-                    && proof.pending_windows.remove(&window_id)
-                {
-                    let tok = ReadyToPresentToken {
-                        tx_id: proof.tx_id.clone(),
-                        handoff_revision: proof.handoff_revision,
-                        window_id,
-                        topology_epoch: proof.topology_epoch,
-                        resize_token,
-                        surface_generation: surf_gen,
-                        frame_seq,
-                        slot_index,
-                        handoff_consumed: true,
-                    };
-                    if proof.pending_windows.is_empty() {
-                        st.pending_ready_proof = None;
-                    }
-                    Some(tok)
-                } else {
-                    None
+                let tok = proof.try_complete_window(
+                    window_id,
+                    slot_index,
+                    frame_seq,
+                    resize_token,
+                    expected_resize,
+                    surf_gen,
+                    consumed_rev,
+                );
+                if proof.pending_windows.is_empty() {
+                    st.pending_ready_proof = None;
                 }
+                tok
             } else {
                 None
             }
@@ -1056,6 +1106,21 @@ impl RemoteSurfaceBridge for WorkerBridge {
     }
 
     fn close_window(&self, window_id: u64) {
+        {
+            let mut st = self.state.lock();
+            st.sinks.remove(&window_id);
+            st.active_windows.remove(&window_id);
+            st.retained_surfaces.remove(&window_id);
+            st.surface_generation_by_window.remove(&window_id);
+            st.resize_token_by_window.remove(&window_id);
+            if let Some(ref mut proof) = st.pending_ready_proof {
+                proof.pending_windows.remove(&window_id);
+                proof.min_frame_seq_by_window.remove(&window_id);
+                if proof.pending_windows.is_empty() {
+                    st.pending_ready_proof = None;
+                }
+            }
+        }
         let _ = self.send(&WorkerToShell::CloseWindow { window_id });
     }
 
@@ -1697,6 +1762,150 @@ mod tests {
         );
         let saved = rx2.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert_eq!(saved, Some(PathBuf::from("/Users/demo/projects/out.md")));
+
+        bridge.shutdown.store(true, Ordering::Release);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn pending_ready_proof_rejects_stale_or_unconsumed_frames_and_emits_on_fresh_consumed_frame() {
+        let mut proof = PendingReadyProof {
+            tx_id: "restart-1".into(),
+            handoff_revision: 7,
+            topology_epoch: 3,
+            pending_windows: HashSet::from([1, 2]),
+            min_frame_seq_by_window: HashMap::from([(1, 5), (2, 2)]),
+        };
+
+        // Frame rendered before handoff revision 7 was consumed must NOT emit ReadyToPresent.
+        assert!(proof.try_complete_window(1, 0, 6, 4, 4, 1, 6).is_none());
+        assert!(proof.pending_windows.contains(&1));
+
+        // Stale pre-handoff GPU callback (`frame_seq == min_seq`) arriving AFTER handoff was
+        // consumed on the main thread must NOT prematurely consume `pending_windows`!
+        assert!(proof.try_complete_window(1, 0, 5, 4, 4, 1, 7).is_none());
+        assert!(proof.pending_windows.contains(&1));
+
+        // Mismatched resize_token must NOT emit ReadyToPresent.
+        assert!(proof.try_complete_window(1, 0, 6, 3, 4, 1, 7).is_none());
+        assert!(proof.pending_windows.contains(&1));
+
+        // Fresh post-handoff frame with consumed_rev >= 7 and matching resize_token succeeds.
+        let tok1 = proof
+            .try_complete_window(1, 1, 6, 4, 4, 2, 7)
+            .expect("window 1 should emit ReadyToPresent on fresh post-handoff frame");
+        assert_eq!(tok1.tx_id, "restart-1");
+        assert_eq!(tok1.handoff_revision, 7);
+        assert_eq!(tok1.window_id, 1);
+        assert_eq!(tok1.frame_seq, 6);
+        assert_eq!(tok1.slot_index, 1);
+        assert_eq!(tok1.surface_generation, 2);
+        assert!(tok1.handoff_consumed);
+        assert!(!proof.pending_windows.contains(&1));
+        assert!(proof.pending_windows.contains(&2));
+
+        // Second completion for window 1 is ignored; window 2 completes the proof.
+        assert!(proof.try_complete_window(1, 1, 7, 4, 4, 2, 7).is_none());
+        let tok2 = proof
+            .try_complete_window(2, 0, 3, 9, 9, 1, 8)
+            .expect("window 2 should emit ReadyToPresent on fresh post-handoff frame");
+        assert_eq!(tok2.window_id, 2);
+        assert_eq!(tok2.frame_seq, 3);
+        assert!(proof.pending_windows.is_empty());
+    }
+
+    #[test]
+    fn worker_bridge_emits_ready_to_present_after_window_consumes_handoff_on_fresh_frame() {
+        let (mut server_stream, client_stream) = UnixStream::pair().unwrap();
+        server_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel::<ReadyToPresentToken>();
+
+        let srv = thread::spawn(move || {
+            let hello: WorkerToShell = read_surface_frame(&mut server_stream, MAX_HSP_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(hello, WorkerToShell::Hello { .. }));
+            write_surface_frame(
+                &mut server_stream,
+                &ShellToWorker::HelloAck {
+                    protocol_version: HOST_SURFACE_PROTOCOL_VERSION,
+                    shell_version: "0.1.7".into(),
+                    shell_abi_version: 1,
+                    worker_role: WorkerRole::Active,
+                    generation_id: 1,
+                    backing_kind: SurfaceBackingKind::ShmFd,
+                    displays: vec![],
+                    windows: vec![],
+                },
+            )
+            .unwrap();
+
+            loop {
+                match read_surface_frame::<_, WorkerToShell>(
+                    &mut server_stream,
+                    MAX_HSP_FRAME_BYTES,
+                ) {
+                    Ok(Some(WorkerToShell::ReadyToPresent(tok))) => {
+                        let _ = ready_tx.send(tok);
+                        break;
+                    }
+                    Ok(Some(WorkerToShell::FrameReady { .. }))
+                    | Ok(Some(WorkerToShell::Heartbeat { .. })) => {}
+                    Ok(Some(other)) => panic!("unexpected frame: {other:?}"),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
+
+        let bridge = WorkerBridge::connect_and_handshake_stream(
+            client_stream,
+            "0.1.7".into(),
+            snaildock_domain::SHELL_DEFAULT_CAPS,
+        )
+        .unwrap();
+
+        let wid = 42u64;
+        let rev = 999_001u64;
+        queue_apply_handoff_envelope_with_revision(
+            rev,
+            snaildock_domain::HandoffEnvelope::default(),
+        );
+        {
+            let mut st = bridge.state.lock();
+            st.surface_generation_by_window.insert(wid, 1);
+            st.resize_token_by_window.insert(wid, 1);
+            st.pending_ready_proof = Some(PendingReadyProof {
+                tx_id: "restart-test-42".into(),
+                handoff_revision: rev,
+                topology_epoch: 1,
+                pending_windows: HashSet::from([wid]),
+                min_frame_seq_by_window: HashMap::from([(wid, 1)]),
+            });
+        }
+
+        // Frame 2 rendered WITHOUT consuming handoff does not emit ReadyToPresent.
+        bridge.frame_ready(wid, 0, 2, 1, 800.0, 600.0, false);
+        assert!(ready_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+        // Simulate `Ws::render` consuming the queued handoff envelope for `wid`.
+        assert!(snaildock_ui::remote_hooks::take_pending_handoff_for_window(wid).is_some());
+
+        // Stale GPU callback from pre-handoff frame 1 must still NOT emit ReadyToPresent.
+        bridge.frame_ready(wid, 0, 1, 1, 800.0, 600.0, true);
+        assert!(ready_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+        // Post-handoff frame 3 emits ReadyToPresent immediately!
+        bridge.frame_ready(wid, 1, 3, 1, 800.0, 600.0, false);
+        let tok = ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bridge must emit ReadyToPresent on post-handoff frame");
+        assert_eq!(tok.tx_id, "restart-test-42");
+        assert_eq!(tok.window_id, wid);
+        assert_eq!(tok.handoff_revision, rev);
+        assert_eq!(tok.frame_seq, 3);
+        assert!(tok.handoff_consumed);
 
         bridge.shutdown.store(true, Ordering::Release);
         srv.join().unwrap();

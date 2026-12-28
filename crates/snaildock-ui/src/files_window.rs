@@ -20,7 +20,7 @@ use crate::{
     ui_kit::{badge, ghost_btn, on_click_cx, on_click_win, pick, pill_btn, Ui},
     workspace::{
         apply_live_window_bounds_to_geometry, clear_files_window_handle,
-        dock_files_window_to_main_workspace as dock_main, is_app_shutting_down, next_window_uid,
+        dock_files_window_to_main_workspace as dock_main, is_app_shutting_down, resolve_window_uid,
         render_toast_pill, skip_bounds_capture, window_split_fs, BoundsCaptureKey, DeckMode,
         PendingUnsavedMdAction as Act,
     },
@@ -70,7 +70,7 @@ impl FilesWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let uid = next_window_uid();
+        let uid = resolve_window_uid(window);
         let b = window.bounds();
         let (rw, rh) = (
             f32::from(b.size.width).max(640.0),
@@ -600,7 +600,7 @@ impl FilePreviewWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let uid = next_window_uid();
+        let uid = resolve_window_uid(window);
         let b = window.bounds();
         let (rw, rh) = (
             f32::from(b.size.width).max(520.0),

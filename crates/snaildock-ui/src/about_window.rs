@@ -14,7 +14,8 @@ use crate::{
     theme::hex_with_alpha as ha,
     ui_kit::UiExt,
     workspace::{
-        clear_about_window_handle, next_window_uid, render_toast_pill, resolve_palette_for_settings,
+        clear_about_window_handle, render_toast_pill, resolve_palette_for_settings,
+        resolve_window_uid,
     },
 };
 
@@ -56,7 +57,7 @@ impl AboutWindowView {
             f32::from(bounds.size.width).max(ABOUT_WINDOW_SIZE.0),
             f32::from(bounds.size.height).max(ABOUT_WINDOW_SIZE.1),
         );
-        let uid = next_window_uid();
+        let uid = resolve_window_uid(window);
         plat::bind_macos_window_uid_with_size_hint(uid, window.is_window_active(), rw, rh);
         let settings = load_settings();
 
@@ -111,6 +112,9 @@ impl AboutWindowView {
 
 impl Render for AboutWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::remote_hooks::is_remote_worker_mode() {
+            let _ = crate::remote_hooks::take_pending_handoff_for_window(self.window_uid);
+        }
         let pal = resolve_palette_for_settings(&self.settings, None, None);
         let toast = self
             .toast

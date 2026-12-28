@@ -550,6 +550,11 @@ impl RemoteWindowEventSink {
         });
     }
 
+    /// Return the highest `frame_seq` drawn so far for this window.
+    pub fn current_frame_seq(&self) -> u64 {
+        self.shared.inner().lock().frame_seq
+    }
+
     /// Trigger a GPUI frame tick (driven by Tier 1 Shell's `CVDisplayLink` VSync).
     pub fn push_request_frame(&self, force_render: bool) {
         self.run_on_main(move |shared, _| {
@@ -1036,6 +1041,10 @@ impl PlatformWindow for RemoteMacWindow {
         };
         self.bridge
             .update_ime_anchor(wid, focused, bounds, has_marked);
+    }
+
+    fn remote_window_id(&self) -> Option<u64> {
+        Some(self.shared.lock().window_id)
     }
 }
 

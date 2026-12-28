@@ -1363,6 +1363,11 @@ impl Window {
         self.handle
     }
 
+    /// Return the Tier 1 Shell remote window ID when running on a remote surface bridge.
+    pub fn remote_window_id(&self) -> Option<u64> {
+        self.platform_window.remote_window_id()
+    }
+
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
     pub fn refresh(&mut self) {
         if self.invalidator.not_drawing() {

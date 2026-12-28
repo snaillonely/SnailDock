@@ -36,7 +36,7 @@ use crate::{
     ui_kit::{on_click, on_click_cx, pick, Ui, UiExt},
     workspace::{
         available_system_monospace_fonts, clear_settings_window_handle, cursor_blink_visible_at,
-        next_window_uid, open_about_window_with_parent, render_toast_pill,
+        open_about_window_with_parent, render_toast_pill, resolve_window_uid,
         request_shell_restart_now, resolve_palette_for_settings, sync_update_policy_to_shell,
         SettingsTab, SettingsTab as ST, SnailDockWorkspaceView,
     },
@@ -339,7 +339,7 @@ impl SettingsWindowView {
             f32::from(bounds.size.width).max(860.0),
             f32::from(bounds.size.height).max(600.0),
         );
-        let uid = next_window_uid();
+        let uid = resolve_window_uid(window);
         plat::bind_macos_window_uid_with_size_hint(uid, window.is_window_active(), rw, rh);
         let mut this = Self::build_inner(uid, None, c, initial_tab, false, (rw, rh), cx);
         window.focus(&this.focus_handle);
@@ -1138,6 +1138,12 @@ impl EntityInputHandler for SettingsWindowView {
 
 impl Render for SettingsWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.host.is_none()
+            && self.window_uid != 0
+            && crate::remote_hooks::is_remote_worker_mode()
+        {
+            let _ = crate::remote_hooks::take_pending_handoff_for_window(self.window_uid);
+        }
         if take(&mut self.needs_focus) {
             window.focus(&self.focus_handle);
         }

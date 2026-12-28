@@ -1015,6 +1015,7 @@ impl ShellOrchestrator {
                 "window {wid} reported ReadyToPresentToken without handoff_consumed=true"
             );
         }
+        self.present_verified_windows_from_worker(&active, &tokens);
         let (_ff, pong) = self.probe_active_worker_health(Duration::from_secs(2));
         ensure!(
             pong,
