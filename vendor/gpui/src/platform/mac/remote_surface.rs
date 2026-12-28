@@ -207,6 +207,23 @@ pub trait RemoteSurfaceBridge: Send + Sync + 'static {
     fn open_url(&self, url: &str);
     /// Ask Tier 1 Shell to reveal a path in Finder.
     fn reveal_path(&self, path: &Path);
+    /// Ask Tier 1 Shell to present a native open-file/folder dialog asynchronously.
+    fn prompt_for_paths(
+        &self,
+        _options: PathPromptOptions,
+        on_done: Box<dyn FnOnce(Result<Option<Vec<PathBuf>>>) + Send + 'static>,
+    ) {
+        on_done(Ok(None));
+    }
+    /// Ask Tier 1 Shell to present a native save-file dialog asynchronously.
+    fn prompt_for_new_path(
+        &self,
+        _directory: &Path,
+        _suggested_name: Option<&str>,
+        on_done: Box<dyn FnOnce(Result<Option<PathBuf>>) + Send + 'static>,
+    ) {
+        on_done(Ok(None));
+    }
     /// Sync the native macOS application menu bar to Tier 1 Shell.
     fn set_menus(&self, _menus: Vec<RemoteMenuSpec>) {}
     /// Register a callback invoked when the user triggers a native menu item in Tier 1 Shell.
@@ -1398,20 +1415,31 @@ impl Platform for RemoteMacPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Ok(None));
+        self.bridge.prompt_for_paths(
+            options,
+            Box::new(move |res| {
+                let _ = tx.send(res);
+            }),
+        );
         rx
     }
 
     fn prompt_for_new_path(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        directory: &Path,
+        suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Ok(None));
+        self.bridge.prompt_for_new_path(
+            directory,
+            suggested_name,
+            Box::new(move |res| {
+                let _ = tx.send(res);
+            }),
+        );
         rx
     }
 

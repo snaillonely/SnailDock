@@ -105,6 +105,25 @@ pub trait ShellPresenter: Send + Sync + 'static {
     fn open_external_url(&self, url: &str);
     fn reveal_in_finder(&self, path: &str);
     fn set_menus(&self, _menus: &[RemoteMenu]) {}
+    #[allow(clippy::too_many_arguments)]
+    fn prompt_for_paths(
+        &self,
+        _files: bool,
+        _directories: bool,
+        _multiple: bool,
+        _prompt: Option<&str>,
+        on_done: Box<dyn FnOnce(Option<Vec<String>>) + Send + 'static>,
+    ) {
+        on_done(None);
+    }
+    fn prompt_for_new_path(
+        &self,
+        _directory: &str,
+        _suggested_name: Option<&str>,
+        on_done: Box<dyn FnOnce(Option<String>) + Send + 'static>,
+    ) {
+        on_done(None);
+    }
     fn request_quit(&self);
     fn any_window_native_fullscreen(&self) -> bool {
         self.windows()
@@ -437,6 +456,7 @@ impl Drop for WorkerProcess {
 struct InteractionState {
     mouse_button_down: bool,
     ime_has_marked_text: bool,
+    active_file_dialogs: usize,
     last_input_at: Option<Instant>,
     dispatched_seq_by_window: BTreeMap<u64, u64>,
     input_barrier_active: bool,
@@ -842,7 +862,7 @@ impl ShellOrchestrator {
             fullscreen_transition: snaildock_platform::macos_is_fullscreen_transition_in_progress(),
             ime_marked_text: inter.ime_has_marked_text || w_ime,
             mouse_drag_active: inter.mouse_button_down,
-            active_modal: w_modal,
+            active_modal: w_modal || inter.active_file_dialogs > 0,
             dirty_unsaved_draft: w_dirty,
             in_flight_document_save: w_saving,
             activity_state_unknown: worker_unknown,
@@ -2446,6 +2466,7 @@ impl ShellOrchestrator {
                 let inter = self.inner.interaction.lock();
                 !inter.mouse_button_down
                     && !inter.ime_has_marked_text
+                    && inter.active_file_dialogs == 0
                     && inter
                         .last_input_at
                         .is_none_or(|t| t.elapsed() >= idle_win)
@@ -2456,7 +2477,7 @@ impl ShellOrchestrator {
             thread::sleep(Duration::from_millis(10));
         }
         let inter = self.inner.interaction.lock();
-        !inter.mouse_button_down && !inter.ime_has_marked_text
+        !inter.mouse_button_down && !inter.ime_has_marked_text && inter.active_file_dialogs == 0
     }
 
     fn request_handoff_export(
@@ -3544,6 +3565,70 @@ impl ShellOrchestrator {
                 WorkerToShell::SetMenus { menus } if is_active => {
                     self.inner.presenter.set_menus(&menus);
                 }
+                WorkerToShell::PromptForPaths {
+                    request_id,
+                    files,
+                    directories,
+                    multiple,
+                    prompt,
+                } => {
+                    if !is_active {
+                        let _ = worker.send(&ShellToWorker::PromptForPathsResult {
+                            request_id,
+                            paths: None,
+                        });
+                        continue;
+                    }
+                    let dialog_guard = ActiveDialogGuard::acquire(self.clone());
+                    let weak_worker = Arc::downgrade(&worker);
+                    self.inner.presenter.prompt_for_paths(
+                        files,
+                        directories,
+                        multiple,
+                        prompt.as_deref(),
+                        Box::new(move |paths| {
+                            let _guard = dialog_guard;
+                            if let Some(w) = weak_worker.upgrade() {
+                                if !w.exited.load(Ordering::Acquire) {
+                                    let _ = w.send(&ShellToWorker::PromptForPathsResult {
+                                        request_id,
+                                        paths,
+                                    });
+                                }
+                            }
+                        }),
+                    );
+                }
+                WorkerToShell::PromptForNewPath {
+                    request_id,
+                    directory,
+                    suggested_name,
+                } => {
+                    if !is_active {
+                        let _ = worker.send(&ShellToWorker::PromptForNewPathResult {
+                            request_id,
+                            path: None,
+                        });
+                        continue;
+                    }
+                    let dialog_guard = ActiveDialogGuard::acquire(self.clone());
+                    let weak_worker = Arc::downgrade(&worker);
+                    self.inner.presenter.prompt_for_new_path(
+                        &directory,
+                        suggested_name.as_deref(),
+                        Box::new(move |path| {
+                            let _guard = dialog_guard;
+                            if let Some(w) = weak_worker.upgrade() {
+                                if !w.exited.load(Ordering::Acquire) {
+                                    let _ = w.send(&ShellToWorker::PromptForNewPathResult {
+                                        request_id,
+                                        path,
+                                    });
+                                }
+                            }
+                        }),
+                    );
+                }
                 WorkerToShell::RequestQuit if is_active => {
                     self.inner.shutdown.store(true, Ordering::SeqCst);
                     self.inner.presenter.request_quit();
@@ -3745,5 +3830,288 @@ fn describe_input_event(ev: &RemoteInputEvent) -> String {
             format!("ime_insert_text(len={})", text.len())
         }
         _ => "side_effect_input".into(),
+    }
+}
+
+struct ActiveDialogGuard(ShellOrchestrator);
+
+impl ActiveDialogGuard {
+    fn acquire(orch: ShellOrchestrator) -> Self {
+        orch.inner.interaction.lock().active_file_dialogs += 1;
+        Self(orch)
+    }
+}
+
+impl Drop for ActiveDialogGuard {
+    fn drop(&mut self) {
+        let cleared = {
+            let mut inter = self.0.inner.interaction.lock();
+            let prev = inter.active_file_dialogs;
+            inter.active_file_dialogs = prev.saturating_sub(1);
+            prev > 0 && inter.active_file_dialogs == 0
+        };
+        if cleared {
+            if let Some(coord) = self.0.coordinator() {
+                coord.on_safe_point_changed();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_dialog_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    type OpenPromptCall = (
+        bool,
+        bool,
+        bool,
+        Option<String>,
+        Box<dyn FnOnce(Option<Vec<String>>) + Send + 'static>,
+    );
+    type SavePromptCall = (
+        String,
+        Option<String>,
+        Box<dyn FnOnce(Option<String>) + Send + 'static>,
+    );
+
+    struct DialogTestPresenter {
+        open_tx: Mutex<Option<mpsc::Sender<OpenPromptCall>>>,
+        save_tx: Mutex<Option<mpsc::Sender<SavePromptCall>>>,
+    }
+
+    impl ShellPresenter for DialogTestPresenter {
+        fn displays(&self) -> Vec<RemoteDisplayInfo> {
+            vec![]
+        }
+        fn windows(&self) -> Vec<RemoteWindowDescriptor> {
+            vec![]
+        }
+        fn present_surface(
+            &self,
+            _: u64,
+            _: u64,
+            _: Arc<SharedPixelSurface>,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: u64,
+            _: u64,
+        ) {
+        }
+        fn update_ime_anchor(&self, _: u64, _: bool, _: f32, _: f32, _: f32, _: f32, _: bool) {}
+        fn set_cursor(&self, _: RemoteCursorStyle) {}
+        fn set_window_title(&self, _: u64, _: &str) {}
+        fn open_window(
+            &self,
+            _: &str,
+            _: &str,
+            _: f32,
+            _: f32,
+            _: bool,
+            _: bool,
+        ) -> Result<RemoteWindowDescriptor> {
+            bail!("unused in test")
+        }
+        fn close_window(&self, _: u64) {}
+        fn window_action(&self, _: u64, _: RemoteWindowAction) {}
+        fn sync_webview(&self, _: u64, _: bool, _: f32, _: f32, _: f32, _: f32, _: Option<&str>, _: bool) {}
+        fn clipboard_write(&self, _: &str) {}
+        fn haptic_feedback(&self) {}
+        fn open_external_url(&self, _: &str) {}
+        fn reveal_in_finder(&self, _: &str) {}
+        fn request_quit(&self) {}
+
+        fn prompt_for_paths(
+            &self,
+            files: bool,
+            directories: bool,
+            multiple: bool,
+            prompt: Option<&str>,
+            on_done: Box<dyn FnOnce(Option<Vec<String>>) + Send + 'static>,
+        ) {
+            if let Some(ref tx) = *self.open_tx.lock() {
+                let _ = tx.send((
+                    files,
+                    directories,
+                    multiple,
+                    prompt.map(str::to_string),
+                    on_done,
+                ));
+            } else {
+                on_done(None);
+            }
+        }
+
+        fn prompt_for_new_path(
+            &self,
+            directory: &str,
+            suggested_name: Option<&str>,
+            on_done: Box<dyn FnOnce(Option<String>) + Send + 'static>,
+        ) {
+            if let Some(ref tx) = *self.save_tx.lock() {
+                let _ = tx.send((
+                    directory.to_string(),
+                    suggested_name.map(str::to_string),
+                    on_done,
+                ));
+            } else {
+                on_done(None);
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_for_paths_and_new_path_are_async_and_guard_safepoint() {
+        let (open_tx, open_rx) = mpsc::channel();
+        let (save_tx, save_rx) = mpsc::channel();
+        let presenter = Arc::new(DialogTestPresenter {
+            open_tx: Mutex::new(Some(open_tx)),
+            save_tx: Mutex::new(Some(save_tx)),
+        });
+        let tmp = std::env::temp_dir().join(format!(
+            "snaildock-shell-dialog-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = OrchestratorConfig {
+            data_dir: tmp.clone(),
+            prefer_iosurface: false,
+            ..Default::default()
+        };
+        let orch = ShellOrchestrator::new(cfg, presenter);
+
+        let (shell_sock, mut worker_sock) = UnixStream::pair().unwrap();
+        let rx_stream = shell_sock.try_clone().unwrap();
+        let dummy_child = Command::new("/usr/bin/true").spawn().unwrap();
+        let now_inst = Instant::now();
+        let worker = Arc::new(WorkerProcess {
+            worker_id: 1,
+            version: "0.1.7".into(),
+            component_hash: "test".into(),
+            supports_menus: true,
+            supports_input_watermark_v2: true,
+            supports_shadow_frame_gate_v2: true,
+            supports_activity_report_v1: true,
+            supports_update_snapshot_v2: true,
+            child: Mutex::new(dummy_child),
+            tx: Mutex::new(shell_sock),
+            #[cfg(target_os = "macos")]
+            mach_child_send_port: None,
+            backing_kind: SurfaceBackingKind::ShmFd,
+            first_frame_windows: Mutex::new(HashSet::new()),
+            latest_frame_by_window: Mutex::new(HashMap::new()),
+            ready_tokens: Mutex::new(HashMap::new()),
+            authority_acks: Mutex::new(HashMap::new()),
+            latest_activity: Mutex::new(None),
+            activity_replies: Mutex::new(HashMap::new()),
+            last_heartbeat_at: Mutex::new(now_inst),
+            last_main_pong_at: Mutex::new(now_inst),
+            last_main_pong_id: AtomicU64::new(0),
+            last_applied_input_seq: AtomicU64::new(0),
+            last_input_progress_at: Mutex::new(now_inst),
+            input_tracker: Mutex::new(ContiguousInputTracker::default()),
+            op_outcomes: Mutex::new(HashMap::new()),
+            frame_count: AtomicU64::new(0),
+            generation_id: AtomicU64::new(1),
+            exited: AtomicBool::new(false),
+            handoff_export: Mutex::new(None),
+            cv: Condvar::new(),
+            cv_lock: Mutex::new(()),
+        });
+        *orch.inner.active_worker.lock() = Some(Arc::clone(&worker));
+        orch.inner.workers_by_id.lock().insert(1, Arc::clone(&worker));
+
+        let orch_rx = orch.clone();
+        let worker_rx = Arc::clone(&worker);
+        let rx_thread = thread::spawn(move || {
+            orch_rx.worker_rx_loop(worker_rx, rx_stream);
+        });
+
+        // 1) Request folder picker from worker.
+        write_surface_frame(
+            &mut worker_sock,
+            &WorkerToShell::PromptForPaths {
+                request_id: 7,
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("选择已有项目文件夹".into()),
+            },
+        )
+        .unwrap();
+
+        let (files, dirs, multi, prompt, on_done) =
+            open_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!files);
+        assert!(dirs);
+        assert!(!multi);
+        assert_eq!(prompt.as_deref(), Some("选择已有项目文件夹"));
+
+        // While the dialog is open, safe-point must see an active dialog AND rx loop must stay non-blocking!
+        assert_eq!(orch.inner.interaction.lock().active_file_dialogs, 1);
+        write_surface_frame(
+            &mut worker_sock,
+            &WorkerToShell::MainThreadPong {
+                probe_id: 42,
+                frame_count: 99,
+                last_applied_input_seq: 0,
+                applied_seq_by_window: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while worker.last_main_pong_id.load(Ordering::Acquire) < 42 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.last_main_pong_id.load(Ordering::Acquire), 42);
+
+        // Complete the dialog asynchronously with a picked directory.
+        on_done(Some(vec!["/Users/demo/projects/existing".into()]));
+        let reply: ShellToWorker = read_surface_frame(&mut worker_sock, MAX_HSP_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            ShellToWorker::PromptForPathsResult {
+                request_id: 7,
+                paths: Some(vec!["/Users/demo/projects/existing".into()]),
+            }
+        );
+        assert_eq!(orch.inner.interaction.lock().active_file_dialogs, 0);
+
+        // 2) Verify PromptForNewPath cancel path too.
+        write_surface_frame(
+            &mut worker_sock,
+            &WorkerToShell::PromptForNewPath {
+                request_id: 8,
+                directory: "/tmp".into(),
+                suggested_name: Some("notes.md".into()),
+            },
+        )
+        .unwrap();
+        let (dir, name, on_save_done) = save_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(dir, "/tmp");
+        assert_eq!(name.as_deref(), Some("notes.md"));
+        assert_eq!(orch.inner.interaction.lock().active_file_dialogs, 1);
+        on_save_done(None);
+        let save_reply: ShellToWorker = read_surface_frame(&mut worker_sock, MAX_HSP_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            save_reply,
+            ShellToWorker::PromptForNewPathResult {
+                request_id: 8,
+                path: None,
+            }
+        );
+        assert_eq!(orch.inner.interaction.lock().active_file_dialogs, 0);
+
+        orch.inner.shutdown.store(true, Ordering::SeqCst);
+        drop(worker_sock);
+        let _ = rx_thread.join();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

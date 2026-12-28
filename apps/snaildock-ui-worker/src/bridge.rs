@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -18,8 +18,8 @@ use gpui::remote_surface::{
 use gpui::{
     point, px, size, Bounds, Capslock, CursorStyle, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, ScrollDelta, ScrollWheelEvent,
-    TouchPhase, WindowAppearance,
+    MouseUpEvent, NavigationDirection, PathPromptOptions, Pixels, PlatformInput, ScrollDelta,
+    ScrollWheelEvent, TouchPhase, WindowAppearance,
 };
 use snaildock_domain::{
     ContiguousInputTracker, OpCommitStatus, ReadyToPresentToken, RemoteCursorStyle,
@@ -27,8 +27,9 @@ use snaildock_domain::{
     RemoteModifiers, RemoteMouseButton, RemoteWindowAction, RemoteWindowDescriptor,
     SequencedInputEvent, ShellToWorker, SurfaceBackingKind, SurfaceSlotMeta, WorkerActivityReport,
     WorkerRole, WorkerToShell, WorkerUpdateAction, HOST_SURFACE_PROTOCOL_VERSION,
-    SHELL_CAP_ACTIVITY_REPORT_V1, SHELL_CAP_INPUT_WATERMARK_V2, SHELL_CAP_MENUS_V1,
-    SHELL_CAP_SHADOW_FRAME_GATE_V2, SHELL_CAP_UNIFIED_UPDATE_V1, SHELL_CAP_UPDATE_SNAPSHOT_V2,
+    SHELL_CAP_ACTIVITY_REPORT_V1, SHELL_CAP_FILE_DIALOG_V1, SHELL_CAP_INPUT_WATERMARK_V2,
+    SHELL_CAP_MENUS_V1, SHELL_CAP_SHADOW_FRAME_GATE_V2, SHELL_CAP_UNIFIED_UPDATE_V1,
+    SHELL_CAP_UPDATE_SNAPSHOT_V2,
 };
 use snaildock_sys::{
     monotonic_ms, read_surface_frame, recv_fds_with_payload, write_surface_frame,
@@ -63,6 +64,9 @@ struct PendingReadyProof {
     pending_windows: HashSet<u64>,
 }
 
+type PathPromptCallback = Box<dyn FnOnce(Result<Option<Vec<PathBuf>>>) + Send + 'static>;
+type NewPathPromptCallback = Box<dyn FnOnce(Result<Option<PathBuf>>) + Send + 'static>;
+
 struct WorkerBridgeState {
     displays: Vec<RemoteDisplayInfo>,
     initial_dark: bool,
@@ -80,6 +84,8 @@ struct WorkerBridgeState {
     cached_menus: Option<Vec<RemoteMenu>>,
     menu_action_handler: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     pending_ready_proof: Option<PendingReadyProof>,
+    pending_path_prompts: HashMap<u64, PathPromptCallback>,
+    pending_new_path_prompts: HashMap<u64, NewPathPromptCallback>,
 }
 
 pub struct WorkerBridge {
@@ -88,11 +94,13 @@ pub struct WorkerBridge {
     input_tracker: Mutex<ContiguousInputTracker>,
     cv: Condvar,
     next_open_req_id: AtomicU64,
+    next_dialog_req_id: AtomicU64,
     frame_count: AtomicU64,
     generation_id: AtomicU64,
     shutdown: AtomicBool,
     shell_version: String,
     shell_supports_menus: bool,
+    shell_supports_file_dialog: bool,
 }
 
 impl WorkerBridge {
@@ -102,12 +110,21 @@ impl WorkerBridge {
         surface_sock: &Path,
         worker_version: String,
     ) -> Result<Arc<Self>> {
-        let mut stream = UnixStream::connect(surface_sock).with_context(|| {
+        let stream = UnixStream::connect(surface_sock).with_context(|| {
             format!(
                 "connect Tier 1 surface socket at {}",
                 surface_sock.display()
             )
         })?;
+        let shell_caps = std::env::var("SNAILDOCK_SHELL_CAPS").unwrap_or_default();
+        Self::connect_and_handshake_stream(stream, worker_version, &shell_caps)
+    }
+
+    fn connect_and_handshake_stream(
+        mut stream: UnixStream,
+        worker_version: String,
+        shell_caps: &str,
+    ) -> Result<Arc<Self>> {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -116,7 +133,7 @@ impl WorkerBridge {
             &WorkerToShell::Hello {
                 worker_version,
                 build_id: format!(
-                    "pid-{}:caps={},{},{},{},{},{}",
+                    "pid-{}:caps={},{},{},{},{},{},{}",
                     std::process::id(),
                     SHELL_CAP_MENUS_V1,
                     SHELL_CAP_UNIFIED_UPDATE_V1,
@@ -124,6 +141,7 @@ impl WorkerBridge {
                     SHELL_CAP_SHADOW_FRAME_GATE_V2,
                     SHELL_CAP_ACTIVITY_REPORT_V1,
                     SHELL_CAP_UPDATE_SNAPSHOT_V2,
+                    SHELL_CAP_FILE_DIALOG_V1,
                 ),
                 protocol_version: HOST_SURFACE_PROTOCOL_VERSION,
                 worker_pid: std::process::id(),
@@ -222,9 +240,9 @@ impl WorkerBridge {
         let _ = stream.set_read_timeout(None);
         let rx_stream = stream.try_clone()?;
 
-        let shell_caps = std::env::var("SNAILDOCK_SHELL_CAPS").unwrap_or_default();
         let has_cap = |name: &str| shell_caps.split(',').any(|cap| cap.trim() == name);
         let shell_supports_menus = has_cap(SHELL_CAP_MENUS_V1);
+        let shell_supports_file_dialog = has_cap(SHELL_CAP_FILE_DIALOG_V1);
 
         let bridge = Arc::new(Self {
             tx: Mutex::new(stream),
@@ -245,15 +263,19 @@ impl WorkerBridge {
                 cached_menus: None,
                 menu_action_handler: None,
                 pending_ready_proof: None,
+                pending_path_prompts: HashMap::new(),
+                pending_new_path_prompts: HashMap::new(),
             }),
             input_tracker: Mutex::new(ContiguousInputTracker::default()),
             cv: Condvar::new(),
             next_open_req_id: AtomicU64::new(1),
+            next_dialog_req_id: AtomicU64::new(1),
             frame_count: AtomicU64::new(0),
             generation_id: AtomicU64::new(generation_id),
             shutdown: AtomicBool::new(false),
             shell_version,
             shell_supports_menus,
+            shell_supports_file_dialog,
         });
 
         // Spawn reader loop for live Shell -> Worker frames.
@@ -282,8 +304,13 @@ impl WorkerBridge {
                         })
                         .is_err()
                     {
-                        thread::sleep(Duration::from_millis(100));
-                        std::process::exit(1);
+                        #[cfg(not(test))]
+                        {
+                            thread::sleep(Duration::from_millis(100));
+                            std::process::exit(1);
+                        }
+                        #[cfg(test)]
+                        break;
                     }
                     thread::sleep(Duration::from_millis(120));
                 }
@@ -654,15 +681,59 @@ impl WorkerBridge {
                 ShellToWorker::UpdateSnapshot(snap) => {
                     push_remote_update_snapshot(snap);
                 }
+                ShellToWorker::PromptForPathsResult { request_id, paths } => {
+                    let cb = self.state.lock().pending_path_prompts.remove(&request_id);
+                    if let Some(cb) = cb {
+                        cb(Ok(paths.map(|ps| ps.into_iter().map(PathBuf::from).collect())));
+                    }
+                }
+                ShellToWorker::PromptForNewPathResult { request_id, path } => {
+                    let cb = self
+                        .state
+                        .lock()
+                        .pending_new_path_prompts
+                        .remove(&request_id);
+                    if let Some(cb) = cb {
+                        cb(Ok(path.map(PathBuf::from)));
+                    }
+                }
                 ShellToWorker::Shutdown => {
                     self.shutdown.store(true, Ordering::Release);
+                    self.cancel_pending_dialogs();
+                    #[cfg(not(test))]
                     std::process::exit(0);
+                    #[cfg(test)]
+                    return;
                 }
                 ShellToWorker::HelloAck { .. } => {}
             }
         }
         self.shutdown.store(true, Ordering::Release);
+        self.cancel_pending_dialogs();
+        #[cfg(not(test))]
         std::process::exit(0);
+    }
+
+    fn cancel_pending_dialogs(&self) {
+        let (open_cbs, save_cbs) = {
+            let mut st = self.state.lock();
+            (
+                st.pending_path_prompts
+                    .drain()
+                    .map(|(_, cb)| cb)
+                    .collect::<Vec<_>>(),
+                st.pending_new_path_prompts
+                    .drain()
+                    .map(|(_, cb)| cb)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for cb in open_cbs {
+            cb(Ok(None));
+        }
+        for cb in save_cbs {
+            cb(Ok(None));
+        }
     }
 
     fn dispatch_sequenced_input(self: &Arc<Self>, ev: SequencedInputEvent) {
@@ -1029,6 +1100,63 @@ impl RemoteSurfaceBridge for WorkerBridge {
         });
     }
 
+    fn prompt_for_paths(
+        &self,
+        options: PathPromptOptions,
+        on_done: Box<dyn FnOnce(Result<Option<Vec<PathBuf>>>) + Send + 'static>,
+    ) {
+        if self.shell_supports_file_dialog {
+            let req_id = self.next_dialog_req_id.fetch_add(1, Ordering::AcqRel);
+            self.state
+                .lock()
+                .pending_path_prompts
+                .insert(req_id, on_done);
+            if let Err(err) = self.send(&WorkerToShell::PromptForPaths {
+                request_id: req_id,
+                files: options.files,
+                directories: options.directories,
+                multiple: options.multiple,
+                prompt: options.prompt.map(|s| s.to_string()),
+            }) {
+                if let Some(cb) = self.state.lock().pending_path_prompts.remove(&req_id) {
+                    cb(Err(err));
+                }
+            }
+            return;
+        }
+        fallback_prompt_for_paths_osascript(options, on_done);
+    }
+
+    fn prompt_for_new_path(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        on_done: Box<dyn FnOnce(Result<Option<PathBuf>>) + Send + 'static>,
+    ) {
+        if self.shell_supports_file_dialog {
+            let req_id = self.next_dialog_req_id.fetch_add(1, Ordering::AcqRel);
+            self.state
+                .lock()
+                .pending_new_path_prompts
+                .insert(req_id, on_done);
+            if let Err(err) = self.send(&WorkerToShell::PromptForNewPath {
+                request_id: req_id,
+                directory: directory.to_string_lossy().into_owned(),
+                suggested_name: suggested_name.map(str::to_string),
+            }) {
+                if let Some(cb) = self.state.lock().pending_new_path_prompts.remove(&req_id) {
+                    cb(Err(err));
+                }
+            }
+            return;
+        }
+        fallback_prompt_for_new_path_osascript(
+            directory.to_path_buf(),
+            suggested_name.map(str::to_string),
+            on_done,
+        );
+    }
+
     fn set_menus(&self, menus: Vec<RemoteMenuSpec>) {
         fn conv_item(it: RemoteMenuItemSpec) -> RemoteMenuItem {
             match it {
@@ -1309,5 +1437,268 @@ fn to_gpui_input(ev: RemoteInputEvent) -> Option<PlatformInput> {
             capslock: Capslock { on: caps_lock },
         })),
         _ => None,
+    }
+}
+
+fn normalize_osascript_posix_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    (!clean.is_empty()).then(|| PathBuf::from(clean))
+}
+
+fn fallback_prompt_for_paths_osascript(
+    options: PathPromptOptions,
+    on_done: PathPromptCallback,
+) {
+    let prompt = options.prompt.map(|s| s.to_string()).unwrap_or_default();
+    let pick_folder = options.directories && !options.files;
+    let multiple = options.multiple;
+    let spawned = thread::Builder::new()
+        .name("worker-osascript-open".into())
+        .spawn(move || {
+            let chooser = if pick_folder {
+                "choose folder"
+            } else {
+                "choose file"
+            };
+            let script = if multiple {
+                format!(
+                    "on run argv\n\
+                     set p to item 1 of argv\n\
+                     activate\n\
+                     if p is \"\" then\n\
+                       set chosen to {chooser} with multiple selections allowed\n\
+                     else\n\
+                       set chosen to {chooser} with prompt p with multiple selections allowed\n\
+                     end if\n\
+                     set out to {{}}\n\
+                     repeat with f in chosen\n\
+                       set end of out to POSIX path of f\n\
+                     end repeat\n\
+                     set AppleScript's text item delimiters to linefeed\n\
+                     return out as text\n\
+                     end run"
+                )
+            } else {
+                format!(
+                    "on run argv\n\
+                     set p to item 1 of argv\n\
+                     activate\n\
+                     if p is \"\" then\n\
+                       return POSIX path of ({chooser})\n\
+                     else\n\
+                       return POSIX path of ({chooser} with prompt p)\n\
+                     end if\n\
+                     end run"
+                )
+            };
+            let out = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &script, "--", &prompt])
+                .output();
+            let result = match out {
+                Ok(o) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let paths: Vec<PathBuf> = stdout
+                        .lines()
+                        .filter_map(normalize_osascript_posix_path)
+                        .collect();
+                    if paths.is_empty() {
+                        None
+                    } else {
+                        Some(paths)
+                    }
+                }
+                _ => None,
+            };
+            on_done(Ok(result));
+        });
+    if spawned.is_err() {
+        // Thread spawn failed; nothing left to invoke because on_done moved into the builder.
+    }
+}
+
+fn fallback_prompt_for_new_path_osascript(
+    directory: PathBuf,
+    suggested_name: Option<String>,
+    on_done: NewPathPromptCallback,
+) {
+    let dir_str = directory.to_string_lossy().into_owned();
+    let name_str = suggested_name.unwrap_or_default();
+    let _ = thread::Builder::new()
+        .name("worker-osascript-save".into())
+        .spawn(move || {
+            let script = "on run argv\n\
+                set d to item 1 of argv\n\
+                set n to item 2 of argv\n\
+                activate\n\
+                if d is not \"\" and n is not \"\" then\n\
+                  return POSIX path of (choose file name default location (POSIX file d) default name n)\n\
+                else if d is not \"\" then\n\
+                  return POSIX path of (choose file name default location (POSIX file d))\n\
+                else if n is not \"\" then\n\
+                  return POSIX path of (choose file name default name n)\n\
+                else\n\
+                  return POSIX path of (choose file name)\n\
+                end if\n\
+                end run";
+            let out = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", script, "--", &dir_str, &name_str])
+                .output();
+            let result = match out {
+                Ok(o) if o.status.success() => {
+                    normalize_osascript_posix_path(&String::from_utf8_lossy(&o.stdout))
+                }
+                _ => None,
+            };
+            on_done(Ok(result));
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn normalize_osascript_posix_path_trims_trailing_slash_and_newlines() {
+        assert_eq!(
+            normalize_osascript_posix_path("/Users/demo/projects/repo/\n"),
+            Some(PathBuf::from("/Users/demo/projects/repo"))
+        );
+        assert_eq!(
+            normalize_osascript_posix_path("/Users/demo/projects/repo\r\n"),
+            Some(PathBuf::from("/Users/demo/projects/repo"))
+        );
+        assert_eq!(normalize_osascript_posix_path("/\n"), Some(PathBuf::from("/")));
+        assert_eq!(normalize_osascript_posix_path(""), None);
+        assert_eq!(normalize_osascript_posix_path("\n"), None);
+    }
+
+    #[test]
+    fn worker_bridge_prompt_for_paths_and_new_path_roundtrip_over_hsp1() {
+        let (mut server_stream, client_stream) = UnixStream::pair().unwrap();
+
+        let srv = thread::spawn(move || {
+            let hello: WorkerToShell = read_surface_frame(&mut server_stream, MAX_HSP_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            match hello {
+                WorkerToShell::Hello { build_id, .. } => {
+                    assert!(build_id.contains(SHELL_CAP_FILE_DIALOG_V1));
+                }
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            write_surface_frame(
+                &mut server_stream,
+                &ShellToWorker::HelloAck {
+                    protocol_version: HOST_SURFACE_PROTOCOL_VERSION,
+                    shell_version: "0.1.7".into(),
+                    shell_abi_version: 1,
+                    worker_role: WorkerRole::Active,
+                    generation_id: 1,
+                    backing_kind: SurfaceBackingKind::ShmFd,
+                    displays: vec![],
+                    windows: vec![],
+                },
+            )
+            .unwrap();
+
+            let mut handled = 0usize;
+            while handled < 2 {
+                let msg: WorkerToShell =
+                    read_surface_frame(&mut server_stream, MAX_HSP_FRAME_BYTES)
+                        .unwrap()
+                        .unwrap();
+                match msg {
+                    WorkerToShell::Heartbeat { .. } => {}
+                    WorkerToShell::PromptForPaths {
+                        request_id,
+                        files,
+                        directories,
+                        multiple,
+                        prompt,
+                    } => {
+                        assert!(!files);
+                        assert!(directories);
+                        assert!(!multiple);
+                        assert_eq!(prompt.as_deref(), Some("选择已有项目文件夹"));
+                        write_surface_frame(
+                            &mut server_stream,
+                            &ShellToWorker::PromptForPathsResult {
+                                request_id,
+                                paths: Some(vec!["/Users/demo/projects/existing".into()]),
+                            },
+                        )
+                        .unwrap();
+                        handled += 1;
+                    }
+                    WorkerToShell::PromptForNewPath {
+                        request_id,
+                        directory,
+                        suggested_name,
+                    } => {
+                        assert_eq!(directory, "/Users/demo/projects");
+                        assert_eq!(suggested_name.as_deref(), Some("out.md"));
+                        write_surface_frame(
+                            &mut server_stream,
+                            &ShellToWorker::PromptForNewPathResult {
+                                request_id,
+                                path: Some("/Users/demo/projects/out.md".into()),
+                            },
+                        )
+                        .unwrap();
+                        handled += 1;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let bridge = WorkerBridge::connect_and_handshake_stream(
+            client_stream,
+            "0.1.7".into(),
+            snaildock_domain::SHELL_DEFAULT_CAPS,
+        )
+        .unwrap();
+
+        let (tx1, rx1) = mpsc::channel();
+        bridge.prompt_for_paths(
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(gpui::SharedString::from("选择已有项目文件夹")),
+            },
+            Box::new(move |res| {
+                let _ = tx1.send(res);
+            }),
+        );
+        let picked = rx1.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(
+            picked,
+            Some(vec![PathBuf::from("/Users/demo/projects/existing")])
+        );
+
+        let (tx2, rx2) = mpsc::channel();
+        bridge.prompt_for_new_path(
+            Path::new("/Users/demo/projects"),
+            Some("out.md"),
+            Box::new(move |res| {
+                let _ = tx2.send(res);
+            }),
+        );
+        let saved = rx2.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(saved, Some(PathBuf::from("/Users/demo/projects/out.md")));
+
+        bridge.shutdown.store(true, Ordering::Release);
+        srv.join().unwrap();
     }
 }

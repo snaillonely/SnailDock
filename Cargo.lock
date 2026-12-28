@@ -6420,6 +6420,7 @@ name = "snaildock-shell"
 version = "0.1.10"
 dependencies = [
  "anyhow",
+ "block2",
  "chrono",
  "libc",
  "objc2",

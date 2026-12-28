@@ -13,8 +13,9 @@ pub const SHELL_CAP_INPUT_WATERMARK_V2: &str = "input_watermark_v2";
 pub const SHELL_CAP_SHADOW_FRAME_GATE_V2: &str = "shadow_frame_gate_v2";
 pub const SHELL_CAP_ACTIVITY_REPORT_V1: &str = "activity_report_v1";
 pub const SHELL_CAP_UPDATE_SNAPSHOT_V2: &str = "update_snapshot_v2";
+pub const SHELL_CAP_FILE_DIALOG_V1: &str = "file_dialog_v1";
 pub const SHELL_DEFAULT_CAPS: &str =
-    "menus_v1,unified_update_v1,input_watermark_v2,shadow_frame_gate_v2,activity_report_v1,update_snapshot_v2";
+    "menus_v1,unified_update_v1,input_watermark_v2,shadow_frame_gate_v2,activity_report_v1,update_snapshot_v2,file_dialog_v1";
 
 pub const SECTION_WINDOWS_LAYOUT: u16 = 1;
 pub const SECTION_COMPOSER_DRAFTS: u16 = 2;
@@ -1284,6 +1285,16 @@ pub enum ShellToWorker {
     },
     /// Authoritative read-only update snapshot pushed by Tier 1 Shell (Doc 07 §12.1).
     UpdateSnapshot(UpdateSnapshotDto),
+    /// Result of a native open-file/folder dialog (`SHELL_CAP_FILE_DIALOG_V1`).
+    PromptForPathsResult {
+        request_id: u64,
+        paths: Option<Vec<String>>,
+    },
+    /// Result of a native save-file dialog (`SHELL_CAP_FILE_DIALOG_V1`).
+    PromptForNewPathResult {
+        request_id: u64,
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1425,6 +1436,20 @@ pub enum WorkerToShell {
         request_id: Option<u64>,
         report: WorkerActivityReport,
     },
+    /// Ask Tier 1 Shell to present a native open-file/folder dialog (`SHELL_CAP_FILE_DIALOG_V1`).
+    PromptForPaths {
+        request_id: u64,
+        files: bool,
+        directories: bool,
+        multiple: bool,
+        prompt: Option<String>,
+    },
+    /// Ask Tier 1 Shell to present a native save-file dialog (`SHELL_CAP_FILE_DIALOG_V1`).
+    PromptForNewPath {
+        request_id: u64,
+        directory: String,
+        suggested_name: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -1529,6 +1554,7 @@ mod tests {
         assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_SHADOW_FRAME_GATE_V2));
         assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_ACTIVITY_REPORT_V1));
         assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_UPDATE_SNAPSHOT_V2));
+        assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_FILE_DIALOG_V1));
 
         // R07: PartialCompatible + extended ComponentRuntimeDto round-trip & legacy downgrade.
         let partial = UpdateSnapshotDto {

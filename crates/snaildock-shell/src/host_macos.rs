@@ -19,19 +19,20 @@ pub mod imp {
         RemoteWindowDescriptor, ShellRelaunchState,
     };
     use snaildock_sys::SharedPixelSurface;
+    use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
     use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSCursor,
-        NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSScreen,
-        NSTextInputClient, NSView, NSWindow, NSWindowCollectionBehavior as Coll,
-        NSWindowStyleMask as Mask, NSWindowTitleVisibility,
+        NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+        NSOpenPanel, NSPasteboard, NSSavePanel, NSScreen, NSTextInputClient, NSView, NSWindow,
+        NSWindowCollectionBehavior as Coll, NSWindowStyleMask as Mask, NSWindowTitleVisibility,
     };
     use objc2_foundation::{
         NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification, NSNumber,
         NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSTimer, NSUInteger,
-        NSUserDefaults,
+        NSUserDefaults, NSURL,
     };
     use parking_lot::Mutex;
 
@@ -1575,6 +1576,18 @@ pub mod imp {
         rx.recv().expect("main thread synchronous dispatch closed")
     }
 
+    fn resolve_dialog_host_window(app: &NSApplication) -> Option<Retained<NSWindow>> {
+        let is_hosted = |w: &Retained<NSWindow>| {
+            let ptr = (&**w as *const NSWindow) as usize;
+            w.isVisible()
+                && !w.isMiniaturized()
+                && host_state().lock().win_to_wid.contains_key(&ptr)
+        };
+        app.keyWindow()
+            .filter(is_hosted)
+            .or_else(|| app.mainWindow().filter(is_hosted))
+    }
+
     impl ShellPresenter for MacOsShellPresenter {
         fn displays(&self) -> Vec<RemoteDisplayInfo> {
             run_on_main_sync(|mtm| {
@@ -2003,6 +2016,146 @@ pub mod imp {
                     app.setWindowsMenu(Some(&wm));
                 }
                 snaildock_platform::apply_macos_native_menu_polish();
+            });
+        }
+
+        fn prompt_for_paths(
+            &self,
+            files: bool,
+            directories: bool,
+            multiple: bool,
+            prompt: Option<&str>,
+            on_done: Box<dyn FnOnce(Option<Vec<String>>) + Send + 'static>,
+        ) {
+            let prompt_owned = prompt.map(str::to_string);
+            let cb_cell = Arc::new(Mutex::new(Some(on_done)));
+            let cb_fallback = Arc::clone(&cb_cell);
+            run_on_main_async(move || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    if let Some(cb) = cb_fallback.lock().take() {
+                        cb(None);
+                    }
+                    return;
+                };
+                let app = NSApplication::sharedApplication(mtm);
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+                let host_win = resolve_dialog_host_window(&app);
+                if let Some(ref win) = host_win {
+                    if let Some(sheet) = win.attachedSheet() {
+                        sheet.makeKeyAndOrderFront(None);
+                        if let Some(cb) = cb_fallback.lock().take() {
+                            cb(None);
+                        }
+                        return;
+                    }
+                }
+                let panel = NSOpenPanel::openPanel(mtm);
+                panel.setCanChooseFiles(files);
+                panel.setCanChooseDirectories(directories);
+                panel.setAllowsMultipleSelection(multiple);
+                panel.setCanCreateDirectories(true);
+                panel.setResolvesAliases(false);
+                if let Some(ref p) = prompt_owned {
+                    if !p.trim().is_empty() {
+                        panel.setMessage(Some(&ns(p)));
+                    }
+                }
+                let panel_slot = std::cell::RefCell::new(Some(panel.clone()));
+                let cb_handler = Arc::clone(&cb_cell);
+                let block = RcBlock::new(move |response: NSModalResponse| {
+                    let panel_owned = panel_slot.borrow_mut().take();
+                    let result = if response == NSModalResponseOK {
+                        let mut out = Vec::new();
+                        if let Some(ref p) = panel_owned {
+                            let urls = p.URLs();
+                            for i in 0..urls.count() {
+                                let url = urls.objectAtIndex(i);
+                                if url.isFileURL() {
+                                    if let Some(path) = url.path() {
+                                        out.push(path.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        Some(out)
+                    } else {
+                        None
+                    };
+                    if let Some(cb) = cb_handler.lock().take() {
+                        cb(result);
+                    }
+                });
+                if let Some(ref win) = host_win {
+                    panel.beginSheetModalForWindow_completionHandler(win, &block);
+                } else {
+                    panel.beginWithCompletionHandler(&block);
+                }
+            });
+        }
+
+        fn prompt_for_new_path(
+            &self,
+            directory: &str,
+            suggested_name: Option<&str>,
+            on_done: Box<dyn FnOnce(Option<String>) + Send + 'static>,
+        ) {
+            let dir_owned = directory.to_string();
+            let name_owned = suggested_name.map(str::to_string);
+            let cb_cell = Arc::new(Mutex::new(Some(on_done)));
+            let cb_fallback = Arc::clone(&cb_cell);
+            run_on_main_async(move || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    if let Some(cb) = cb_fallback.lock().take() {
+                        cb(None);
+                    }
+                    return;
+                };
+                let app = NSApplication::sharedApplication(mtm);
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+                let host_win = resolve_dialog_host_window(&app);
+                if let Some(ref win) = host_win {
+                    if let Some(sheet) = win.attachedSheet() {
+                        sheet.makeKeyAndOrderFront(None);
+                        if let Some(cb) = cb_fallback.lock().take() {
+                            cb(None);
+                        }
+                        return;
+                    }
+                }
+                let panel = NSSavePanel::savePanel(mtm);
+                if !dir_owned.trim().is_empty() {
+                    let url = NSURL::fileURLWithPath_isDirectory(&ns(&dir_owned), true);
+                    panel.setDirectoryURL(Some(&url));
+                }
+                if let Some(ref name) = name_owned {
+                    panel.setNameFieldStringValue(&ns(name));
+                }
+                panel.setCanCreateDirectories(true);
+                let panel_slot = std::cell::RefCell::new(Some(panel.clone()));
+                let cb_handler = Arc::clone(&cb_cell);
+                let block = RcBlock::new(move |response: NSModalResponse| {
+                    let panel_owned = panel_slot.borrow_mut().take();
+                    let result = if response == NSModalResponseOK {
+                        panel_owned.and_then(|p| {
+                            let url = p.URL()?;
+                            url.isFileURL()
+                                .then(|| url.path().map(|s| s.to_string()))
+                                .flatten()
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(cb) = cb_handler.lock().take() {
+                        cb(result);
+                    }
+                });
+                if let Some(ref win) = host_win {
+                    panel.beginSheetModalForWindow_completionHandler(win, &block);
+                } else {
+                    panel.beginWithCompletionHandler(&block);
+                }
             });
         }
 

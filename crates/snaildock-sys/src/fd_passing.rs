@@ -552,6 +552,18 @@ mod tests {
                     captured_at_mono_ms: 999,
                 },
             },
+            WorkerToShell::PromptForPaths {
+                request_id: 11,
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("选择已有项目文件夹".into()),
+            },
+            WorkerToShell::PromptForNewPath {
+                request_id: 12,
+                directory: "/tmp".into(),
+                suggested_name: Some("out.txt".into()),
+            },
         ];
 
         for msg in &worker_msgs {
@@ -701,6 +713,18 @@ mod tests {
                 partial_compatible: true,
                 next_action: "none".into(),
             }),
+            ShellToWorker::PromptForPathsResult {
+                request_id: 11,
+                paths: Some(vec!["/Users/demo/projects/repo".into()]),
+            },
+            ShellToWorker::PromptForPathsResult {
+                request_id: 12,
+                paths: None,
+            },
+            ShellToWorker::PromptForNewPathResult {
+                request_id: 13,
+                path: Some("/tmp/out.txt".into()),
+            },
             ShellToWorker::Shutdown,
         ];
 
