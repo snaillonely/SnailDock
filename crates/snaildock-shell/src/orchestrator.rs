@@ -3182,7 +3182,17 @@ impl ShellOrchestrator {
         while !self.inner.shutdown.load(Ordering::Acquire) {
             let msg: WorkerToShell = match read_surface_frame(&mut rx, MAX_HSP_FRAME_BYTES) {
                 Ok(Some(m)) => m,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(err) => {
+                    if !self.inner.shutdown.load(Ordering::Acquire) {
+                        eprintln!(
+                            "[snaildock-shell] worker {} (pid={}) HSP rx loop aborted: {err}",
+                            worker.worker_id,
+                            worker.pid()
+                        );
+                    }
+                    break;
+                }
             };
             let is_active = self
                 .inner
@@ -3586,16 +3596,25 @@ impl ShellOrchestrator {
                 if orch.inner.shutdown.load(Ordering::Acquire) {
                     return;
                 }
-                let still_dead_active = orch
-                    .inner
-                    .active_worker
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|a| a.worker_id == dead_worker_id);
-                if !still_dead_active || orch.inner.presenter.windows().is_empty() {
+                let dead_worker = {
+                    let mut active = orch.inner.active_worker.lock();
+                    if active
+                        .as_ref()
+                        .is_some_and(|a| a.worker_id == dead_worker_id)
+                    {
+                        if orch.inner.presenter.windows().is_empty() {
+                            return;
+                        }
+                        active.take()
+                    } else {
+                        None
+                    }
+                };
+                let Some(dead_worker) = dead_worker else {
                     return;
-                }
+                };
                 orch.cleanup_worker(dead_worker_id);
+                dead_worker.kill_and_reap();
 
                 let total_crashes = {
                     let mut st = orch.inner.crash_recovery.lock();

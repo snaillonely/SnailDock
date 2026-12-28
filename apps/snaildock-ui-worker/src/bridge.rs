@@ -274,11 +274,17 @@ impl WorkerBridge {
             .name("worker-hsp-hb".into())
             .spawn(move || {
                 while !b_hb.shutdown.load(Ordering::Acquire) {
-                    let _ = b_hb.send(&WorkerToShell::Heartbeat {
-                        mono_ms: monotonic_ms(),
-                        frame_count: b_hb.frame_count.load(Ordering::Relaxed),
-                        generation_id: b_hb.generation_id.load(Ordering::Acquire),
-                    });
+                    if b_hb
+                        .send(&WorkerToShell::Heartbeat {
+                            mono_ms: monotonic_ms(),
+                            frame_count: b_hb.frame_count.load(Ordering::Relaxed),
+                            generation_id: b_hb.generation_id.load(Ordering::Acquire),
+                        })
+                        .is_err()
+                    {
+                        thread::sleep(Duration::from_millis(100));
+                        std::process::exit(1);
+                    }
                     thread::sleep(Duration::from_millis(120));
                 }
             })?;
@@ -287,8 +293,20 @@ impl WorkerBridge {
     }
 
     pub fn send(&self, msg: &WorkerToShell) -> Result<()> {
+        if self.shutdown.load(Ordering::Acquire) {
+            bail!("WorkerBridge surface stream already closed");
+        }
         let mut s = self.tx.lock();
-        write_surface_frame(&mut *s, msg).context("write WorkerToShell frame")
+        if let Err(err) = write_surface_frame(&mut *s, msg) {
+            if !self.shutdown.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "[snaildock-ui-worker] HSP tx write failed ({err}); closing surface stream"
+                );
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            return Err(err).context("write WorkerToShell frame");
+        }
+        Ok(())
     }
 
     fn rx_loop(
@@ -300,7 +318,13 @@ impl WorkerBridge {
         while !self.shutdown.load(Ordering::Acquire) {
             let msg: ShellToWorker = match read_surface_frame(&mut rx, MAX_HSP_FRAME_BYTES) {
                 Ok(Some(m)) => m,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(err) => {
+                    if !self.shutdown.load(Ordering::Acquire) {
+                        eprintln!("[snaildock-ui-worker] HSP rx loop aborted: {err}");
+                    }
+                    break;
+                }
             };
             match msg {
                 ShellToWorker::SurfaceAllocated {

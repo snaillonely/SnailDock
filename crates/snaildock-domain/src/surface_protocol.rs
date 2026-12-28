@@ -368,8 +368,8 @@ pub struct UpdatePolicyDto {
 }
 
 /// Explicit intent messages sent by GPUI UI Worker to Tier 1 Shell (UI never downloads/stages/writes).
+/// Uses standard externally-tagged Serde encoding so `postcard` (`HSP1`) can round-trip every variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
 pub enum WorkerUpdateAction {
     Check,
     Prepare,

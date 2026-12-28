@@ -364,4 +364,358 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn hsp1_surface_frame_roundtrips_all_update_actions_and_core_messages() {
+        use std::collections::BTreeMap;
+        use snaildock_domain::{
+            ComponentRuntimeDto, DeferredComponentDto, HandoffEnvelope, OpAckRecord,
+            OpCommitStatus, ReadyToPresentToken, ReleaseSummaryDto, RemoteCursorStyle,
+            RemoteDisplayInfo, RemoteImeEvent, RemoteInputEvent, RemoteMenu, RemoteMenuItem,
+            RemoteModifiers, RemoteMouseButton, RemoteWindowAction, RemoteWindowDescriptor,
+            SequencedInputEvent, ShellToWorker, SurfaceBackingKind, SurfaceSlotMeta,
+            UnknownSideEffectNotice, UpdateErrorDto, UpdateOperation, UpdatePhase,
+            UpdatePolicyDto, UpdateSnapshotDto, WorkerActivityReport, WorkerRole, WorkerToShell,
+            WorkerUpdateAction,
+        };
+
+        let mut buf = Vec::new();
+        let worker_msgs: Vec<WorkerToShell> = vec![
+            WorkerToShell::Hello {
+                worker_version: "0.1.7".into(),
+                build_id: "b9".into(),
+                protocol_version: 1,
+                worker_pid: 42,
+            },
+            WorkerToShell::FrameReady {
+                window_id: 1,
+                slot_index: 0,
+                frame_seq: 12,
+                resize_token: 3,
+                logical_width: 1280.0,
+                logical_height: 800.0,
+                is_first_frame: true,
+            },
+            WorkerToShell::ReadyToPresent(ReadyToPresentToken {
+                tx_id: "tx-1".into(),
+                handoff_revision: 2,
+                window_id: 1,
+                topology_epoch: 1,
+                resize_token: 3,
+                surface_generation: 1,
+                frame_seq: 12,
+                slot_index: 0,
+                handoff_consumed: true,
+            }),
+            WorkerToShell::UpdateImeAnchor {
+                window_id: 1,
+                focused: true,
+                caret_x: 10.0,
+                caret_y: 20.0,
+                caret_w: 2.0,
+                caret_h: 16.0,
+                has_marked_text: false,
+            },
+            WorkerToShell::SetCursor {
+                style: RemoteCursorStyle::IBeam,
+            },
+            WorkerToShell::SetWindowTitle {
+                window_id: 1,
+                title: "SnailDock".into(),
+            },
+            WorkerToShell::OpenWindow {
+                request_id: 1,
+                kind: "secondary".into(),
+                title: "Files".into(),
+                width: 800.0,
+                height: 600.0,
+                fullscreen: false,
+                borderless_fullscreen: false,
+            },
+            WorkerToShell::CloseWindow { window_id: 2 },
+            WorkerToShell::WindowAction {
+                window_id: 1,
+                action: RemoteWindowAction::Activate,
+            },
+            WorkerToShell::SyncWebView {
+                window_id: 1,
+                visible: true,
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 300.0,
+                url: Some("https://example.com".into()),
+                dark: true,
+            },
+            WorkerToShell::ClipboardWrite {
+                text: "hello".into(),
+            },
+            WorkerToShell::HapticFeedback,
+            WorkerToShell::OpenExternalUrl {
+                url: "https://example.com".into(),
+            },
+            WorkerToShell::RevealInFinder {
+                path: "/tmp".into(),
+            },
+            WorkerToShell::HandoffExported {
+                tx_id: "tx-1".into(),
+                handoff_revision: 1,
+                last_input_seq: 5,
+                applied_seq_by_window: BTreeMap::from([(1, 5)]),
+                last_received_input_seq: 5,
+                coherent: true,
+                incoherence_reason: None,
+                op_acks: vec![OpAckRecord {
+                    op_id: "op-1".into(),
+                    input_seq: 5,
+                    window_id: 1,
+                    status: OpCommitStatus::Committed,
+                    detail: None,
+                }],
+                envelope: HandoffEnvelope::default(),
+            },
+            WorkerToShell::Heartbeat {
+                mono_ms: 1234,
+                frame_count: 10,
+                generation_id: 2,
+            },
+            WorkerToShell::RequestQuit,
+            WorkerToShell::SetMenus {
+                menus: vec![RemoteMenu {
+                    name: "File".into(),
+                    items: vec![
+                        RemoteMenuItem::Action {
+                            name: "New".into(),
+                            action_id: 1,
+                            key_equivalent: Some("n".into()),
+                            modifiers: RemoteModifiers {
+                                platform: true,
+                                ..Default::default()
+                            },
+                        },
+                        RemoteMenuItem::Separator,
+                    ],
+                }],
+            },
+            // Every WorkerUpdateAction variant must survive postcard (non-self-describing) framing.
+            WorkerToShell::UpdateAction(WorkerUpdateAction::Check),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::Prepare),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::Apply),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::Cancel { tx_id: None }),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::Cancel {
+                tx_id: Some("tx-c".into()),
+            }),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::Retry { tx_id: None }),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::Retry {
+                tx_id: Some("tx-r".into()),
+            }),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::ReloadUi),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::RestartShell { silent: false }),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::RestartShell { silent: true }),
+            WorkerToShell::UpdateAction(WorkerUpdateAction::SyncPolicy(UpdatePolicyDto {
+                auto_check: true,
+                auto_install: false,
+                allow_background_shell_restart: true,
+                check_interval_secs: 600,
+                proxy_mode: "system".into(),
+                proxy_custom_url: String::new(),
+            })),
+            WorkerToShell::InputApplied {
+                last_applied_seq: 5,
+                window_id: Some(1),
+                applied_seq: Some(5),
+                applied_window_seq: Some(5),
+                op_acks: vec!["op-1".into()],
+                op_outcomes: vec![],
+            },
+            WorkerToShell::MainThreadPong {
+                probe_id: 9,
+                frame_count: 12,
+                last_applied_input_seq: 5,
+                applied_seq_by_window: BTreeMap::from([(1, 5)]),
+            },
+            WorkerToShell::AuthorityAck {
+                tx_id: "tx-1".into(),
+                generation_id: 2,
+                ok: true,
+                detail: None,
+            },
+            WorkerToShell::ActivityState {
+                request_id: Some(7),
+                report: WorkerActivityReport {
+                    active_modal: false,
+                    dirty_unsaved_draft: true,
+                    in_flight_document_save: false,
+                    ime_marked_text: false,
+                    window_ids: vec![1],
+                    report_revision: 3,
+                    captured_at_mono_ms: 999,
+                },
+            },
+        ];
+
+        for msg in &worker_msgs {
+            write_surface_frame(&mut buf, msg).expect("encode WorkerToShell");
+        }
+        let mut cur = io::Cursor::new(&buf);
+        for expected in &worker_msgs {
+            let decoded: WorkerToShell = read_surface_frame(&mut cur, 1 << 20)
+                .expect("decode WorkerToShell")
+                .expect("frame present");
+            assert_eq!(&decoded, expected);
+        }
+        assert!(read_surface_frame::<_, WorkerToShell>(&mut cur, 1 << 20)
+            .unwrap()
+            .is_none());
+
+        let mut sbuf = Vec::new();
+        let shell_msgs: Vec<ShellToWorker> = vec![
+            ShellToWorker::HelloAck {
+                protocol_version: 1,
+                shell_version: "0.1.7".into(),
+                shell_abi_version: 1,
+                worker_role: WorkerRole::Active,
+                generation_id: 1,
+                backing_kind: SurfaceBackingKind::IoSurfaceMachPort,
+                displays: vec![RemoteDisplayInfo {
+                    display_id: 1,
+                    uuid: "00000000-0000-0000-0000-000000000000".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1440.0,
+                    height: 900.0,
+                    scale_factor: 2.0,
+                    is_primary: true,
+                }],
+                windows: vec![RemoteWindowDescriptor {
+                    window_id: 1,
+                    kind: "main".into(),
+                    title: "SnailDock".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    logical_width: 1200.0,
+                    logical_height: 800.0,
+                    scale_factor: 2.0,
+                    is_fullscreen: false,
+                    is_borderless_fullscreen: false,
+                    is_active: true,
+                    is_minimized: false,
+                    is_dark_mode: true,
+                    display_id: 1,
+                }],
+            },
+            ShellToWorker::SurfaceAllocated {
+                window_id: 1,
+                logical_width: 1200.0,
+                logical_height: 800.0,
+                scale_factor: 2.0,
+                resize_token: 1,
+                surface_generation: 1,
+                slots: vec![SurfaceSlotMeta {
+                    slot_index: 0,
+                    mach_tag: 1,
+                    bucket_width: 2432,
+                    bucket_height: 1664,
+                }],
+            },
+            ShellToWorker::Input(SequencedInputEvent {
+                input_seq: 1,
+                window_id: 1,
+                event: RemoteInputEvent::MouseDown {
+                    button: RemoteMouseButton::Left,
+                    x: 10.0,
+                    y: 20.0,
+                    click_count: 1,
+                    modifiers: RemoteModifiers::default(),
+                },
+                event_id: "ev-1".into(),
+                epoch: 1,
+            }),
+            ShellToWorker::Input(SequencedInputEvent {
+                input_seq: 2,
+                window_id: 1,
+                event: RemoteInputEvent::Ime(RemoteImeEvent::InsertText {
+                    text: "你好".into(),
+                }),
+                event_id: "ev-2".into(),
+                epoch: 1,
+            }),
+            ShellToWorker::UpdateSnapshot(UpdateSnapshotDto {
+                schema_version: 1,
+                seq: 4,
+                live_probed: true,
+                tx_id: Some("tx-1".into()),
+                operation: Some(UpdateOperation::Check),
+                phase: UpdatePhase::PartialCompatible,
+                result: "partial_compatible".into(),
+                retry_after_epoch: Some(100),
+                downloaded_bytes: 10,
+                expected_bytes: 20,
+                available_release: Some(ReleaseSummaryDto {
+                    release_id: "rel-1".into(),
+                    channel: "stable".into(),
+                    version: "0.1.7".into(),
+                    build: 9,
+                    release_tag: "v0.1.7".into(),
+                    published_at: None,
+                    archive_size: Some(100),
+                }),
+                staged_release: None,
+                installed_release: None,
+                desired_release: None,
+                runtime_components: vec![ComponentRuntimeDto {
+                    role: "shell".into(),
+                    version: "0.1.7".into(),
+                    build: 9,
+                    build_id: "b9".into(),
+                    component_hash: "abc".into(),
+                    pid: Some(123),
+                    exec_generation: 0,
+                    health: "healthy".into(),
+                    protocol_summary: "{}".into(),
+                    release_id: Some("rel-1".into()),
+                    bootstrap_id: None,
+                    pid_start_identity: Some("123:456".into()),
+                    writer_epoch: 1,
+                }],
+                shell_restart_required: false,
+                bundle_sync_pending: false,
+                deferred_reason: None,
+                can_cancel: false,
+                error: Some(UpdateErrorDto {
+                    code: "none".into(),
+                    stage: "check".into(),
+                    retryable: true,
+                    display_message: "ok".into(),
+                }),
+                unknown_side_effects: vec![UnknownSideEffectNotice {
+                    window_id: 1,
+                    input_seq: 1,
+                    event_id: "ev-1".into(),
+                    summary: "test".into(),
+                }],
+                deferred_components: vec![DeferredComponentDto {
+                    role: "muxd".into(),
+                    reason: "active".into(),
+                }],
+                partial_compatible: true,
+                next_action: "none".into(),
+            }),
+            ShellToWorker::Shutdown,
+        ];
+
+        for msg in &shell_msgs {
+            write_surface_frame(&mut sbuf, msg).expect("encode ShellToWorker");
+        }
+        let mut scur = io::Cursor::new(&sbuf);
+        for expected in &shell_msgs {
+            let decoded: ShellToWorker = read_surface_frame(&mut scur, 1 << 20)
+                .expect("decode ShellToWorker")
+                .expect("frame present");
+            assert_eq!(&decoded, expected);
+        }
+        assert!(read_surface_frame::<_, ShellToWorker>(&mut scur, 1 << 20)
+            .unwrap()
+            .is_none());
+    }
 }
