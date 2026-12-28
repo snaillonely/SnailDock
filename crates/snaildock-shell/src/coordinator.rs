@@ -780,6 +780,7 @@ impl UpgradeCoordinator {
             snap.bundle_sync_pending = false;
             snap.partial_compatible = false;
             snap.available_release = None;
+            snap.staged_release = None;
             snap.deferred_reason = None;
             snap.next_action = "none".into();
         }
@@ -871,10 +872,27 @@ impl UpgradeCoordinator {
                     st.active_tx_id = None;
                     st.snapshot.can_cancel = false;
                     if already_current {
+                        let staged_superseded = st.snapshot.staged_release.as_ref().is_some_and(|s| {
+                            snaildock_update::compare_dotted_version(&inv.shell.version, &s.version)
+                                .is_ge()
+                                && inv.shell.build >= s.build
+                                && inv
+                                    .worker
+                                    .as_ref()
+                                    .is_some_and(|w| w.build >= s.build)
+                                && inv
+                                    .disk
+                                    .installed_build
+                                    .is_some_and(|b| b >= s.build)
+                        });
                         st.available_candidate = None;
                         st.snapshot.phase = UpdatePhase::Idle;
                         st.snapshot.result = "already_latest".into();
                         st.snapshot.available_release = None;
+                        if staged_superseded {
+                            st.staged_release_id = None;
+                            st.snapshot.staged_release = None;
+                        }
                         st.snapshot.error = None;
                     } else {
                         st.available_candidate = Some(candidate.clone());
@@ -895,14 +913,29 @@ impl UpgradeCoordinator {
                 Ok(self.publish_snapshot())
             }
             Ok(None) => {
+                let inv = self.collect_runtime_inventory();
                 {
                     let mut st = self.inner.state.lock();
+                    let staged_superseded = st.snapshot.staged_release.as_ref().is_some_and(|s| {
+                        snaildock_update::compare_dotted_version(&inv.shell.version, &s.version)
+                            .is_ge()
+                            && inv.shell.build >= s.build
+                            && inv.worker.as_ref().is_some_and(|w| w.build >= s.build)
+                            && inv
+                                .disk
+                                .installed_build
+                                .is_some_and(|b| b >= s.build)
+                    });
                     st.active_cancel = None;
                     st.active_tx_id = None;
                     st.available_candidate = None;
                     st.snapshot.phase = UpdatePhase::Idle;
                     st.snapshot.result = "already_latest".into();
                     st.snapshot.available_release = None;
+                    if staged_superseded {
+                        st.staged_release_id = None;
+                        st.snapshot.staged_release = None;
+                    }
                     st.snapshot.can_cancel = false;
                     st.snapshot.error = None;
                 }
@@ -1336,9 +1369,13 @@ impl UpgradeCoordinator {
                     let mut st = self.inner.state.lock();
                     st.active_tx_id = None;
                     st.active_cancel = None;
+                    st.available_candidate = None;
+                    st.staged_release_id = None;
                     st.snapshot.phase = UpdatePhase::FullyApplied;
                     st.snapshot.result = "noop".into();
                     st.snapshot.next_action = "none".into();
+                    st.snapshot.available_release = None;
+                    st.snapshot.staged_release = None;
                     st.snapshot.partial_compatible = false;
                     st.snapshot.bundle_sync_pending = false;
                     st.snapshot.shell_restart_required = false;
@@ -2325,7 +2362,9 @@ impl UpgradeCoordinator {
             }
             if eval.phase == UpdatePhase::FullyApplied {
                 st.available_candidate = None;
+                st.staged_release_id = None;
                 st.snapshot.available_release = None;
+                st.snapshot.staged_release = None;
             }
         }
         let note = bundle_err

@@ -1634,6 +1634,9 @@ impl UpdateEngine {
             )
         };
 
+        let hide_pending_release = phase == UpdatePhase::FullyApplied
+            || (phase == UpdatePhase::Idle && result_str == "already_latest");
+
         Ok(UpdateSnapshotDto {
             schema_version: UPDATE_ENGINE_SCHEMA_V1,
             seq,
@@ -1645,12 +1648,16 @@ impl UpdateEngine {
             retry_after_epoch: retry_after,
             downloaded_bytes: 0,
             expected_bytes: 0,
-            available_release: if phase == UpdatePhase::FullyApplied {
+            available_release: if hide_pending_release {
                 None
             } else {
                 summarize(dep.desired_release_id)
             },
-            staged_release: summarize(dep.desired_release_id),
+            staged_release: if hide_pending_release {
+                None
+            } else {
+                summarize(dep.desired_release_id)
+            },
             installed_release,
             desired_release: summarize(dep.desired_release_id),
             runtime_components,

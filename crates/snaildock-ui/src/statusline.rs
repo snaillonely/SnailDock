@@ -729,10 +729,21 @@ fn right_wing(v: &Ws, u: Ui<'_>, cx: &Context<Ws>) -> Div {
         _ if s.shell_restart_required => {
             Some((pick(en, "↻ Restart Shell", "↻ 重启外壳").into(), p.accent))
         }
-        _ => s
-            .staged_release
-            .or(s.available_release)
-            .map(|a| (format!("↑ v{} {}", a.version, pick(en, "Update", "热更新")), p.ready)),
+        _ => crate::remote_hooks::actionable_update_release(&s).map(|a| {
+            let cur_shell = s.runtime_components.iter().find(|c| c.role == "shell");
+            let cur_ver = cur_shell
+                .map(|c| c.version.as_str())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            let cur_build = cur_shell
+                .map(|c| c.build)
+                .unwrap_or_else(snaildock_domain::compiled_build_number);
+            let (_, ver_lbl) =
+                crate::remote_hooks::format_update_version_transition(cur_ver, cur_build, a);
+            (
+                format!("↑ {ver_lbl} {}", pick(en, "Update", "热更新")),
+                p.ready,
+            )
+        }),
     };
     let upd_el = upd_spec.map(|(lbl, col)| {
         let clk = on_stop(cx, |v, cx| v.check_and_apply_hot_update(true, cx));

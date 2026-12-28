@@ -1581,12 +1581,12 @@ fn upd_info(v: &SV, p: &P) -> UpdViewModel {
     let bi = |zh: &'static str, en_s: &'static str| pick(en, en_s, zh);
     let busy = upd.phase.is_busy();
     let checking = upd.phase == UP::Checking;
-    let target_rel = upd
-        .staged_release
-        .as_ref()
+    let actionable_rel = crate::remote_hooks::actionable_update_release(&upd);
+    let target_rel = actionable_rel
+        .or(upd.staged_release.as_ref())
         .or(upd.available_release.as_ref())
         .or(upd.desired_release.as_ref());
-    let has_nu = upd.available_release.is_some() || upd.staged_release.is_some();
+    let has_nu = actionable_rel.is_some();
     let vsuf = target_rel.map_or_else(String::new, |r| {
         if r.build > 0 {
             format!(" v{} ({})", r.version, r.build)
@@ -1788,14 +1788,22 @@ fn upd_info(v: &SV, p: &P) -> UpdViewModel {
             bi("重试同步", "Retry Sync").into(),
         ),
         _ if has_nu => {
-            let ver = target_rel.map(|r| r.version.as_str()).unwrap_or(APP_VERSION);
+            let cur_shell = upd.runtime_components.iter().find(|c| c.role == "shell");
+            let cur_ver = cur_shell.map(|c| c.version.as_str()).unwrap_or(APP_VERSION);
+            let cur_build = cur_shell
+                .map(|c| c.build)
+                .unwrap_or_else(snaildock_domain::compiled_build_number);
+            let (bdg, ver_lbl) = actionable_rel.map_or_else(
+                || (format!("v{APP_VERSION}"), format!("v{APP_VERSION}")),
+                |r| crate::remote_hooks::format_update_version_transition(cur_ver, cur_build, r),
+            );
             (
-                format!("v{APP_VERSION} → v{ver}"),
+                bdg,
                 p.ready,
                 format!(
                     "{}{}{}",
-                    pick(en, "Update to v", "更新 (v"),
-                    ver,
+                    pick(en, "Update to ", "更新 ("),
+                    ver_lbl,
                     pick(en, "", ")")
                 ),
             )

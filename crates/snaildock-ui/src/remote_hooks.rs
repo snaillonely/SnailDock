@@ -8,9 +8,9 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::{Mutex, RwLock};
 use snaildock_domain::{
     DeckDraftSnapshot, DocumentWorkbenchHandoffV2, HandoffEnvelope, OpAckRecord, OpCommitStatus,
-    TerminalScrollSnapshot, UpdateSnapshotDto, WindowLayoutSnapshot, WorkerActivityReport,
-    WorkerUpdateAction, SECTION_DECK_DRAFTS, SECTION_DOCUMENT_WORKBENCH_V2,
-    SECTION_TERMINAL_SCROLLS, SECTION_WINDOWS_LAYOUT,
+    ReleaseSummaryDto, TerminalScrollSnapshot, UpdatePhase, UpdateSnapshotDto,
+    WindowLayoutSnapshot, WorkerActivityReport, WorkerUpdateAction, SECTION_DECK_DRAFTS,
+    SECTION_DOCUMENT_WORKBENCH_V2, SECTION_TERMINAL_SCROLLS, SECTION_WINDOWS_LAYOUT,
 };
 
 /// Callbacks implemented by `apps/snaildock-ui-worker` to forward OS-chrome and unified update
@@ -552,10 +552,47 @@ pub fn window_consumed_handoff_revision(window_id: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// Return the target release summary ONLY when the snapshot actually represents a pending
+/// actionable update (never treating an already-applied or up-to-date `staged_release` as a new
+/// update banner/button).
+pub fn actionable_update_release(upd: &UpdateSnapshotDto) -> Option<&ReleaseSummaryDto> {
+    if upd.phase == UpdatePhase::FullyApplied {
+        return None;
+    }
+    if upd.phase == UpdatePhase::Idle && upd.available_release.is_none() {
+        return None;
+    }
+    upd.staged_release.as_ref().or(upd.available_release.as_ref())
+}
+
+/// Format `(badge_text, target_version_label)` for an actionable update without ever emitting
+/// redundant `vX.Y.Z → vX.Y.Z` badges when upgrading between builds of the same semver.
+pub fn format_update_version_transition(
+    cur_ver: &str,
+    cur_build: u64,
+    target: &ReleaseSummaryDto,
+) -> (String, String) {
+    if target.version != cur_ver {
+        let target_lbl = format!("v{}", target.version);
+        (format!("v{cur_ver} → {target_lbl}"), target_lbl)
+    } else if target.build > 0 && cur_build > 0 && target.build != cur_build {
+        let target_lbl = format!("v{} ({})", target.version, target.build);
+        (
+            format!("v{cur_ver} ({cur_build}) → {target_lbl}"),
+            target_lbl,
+        )
+    } else if target.build > 0 {
+        let target_lbl = format!("v{} ({})", target.version, target.build);
+        (target_lbl.clone(), target_lbl)
+    } else {
+        let target_lbl = format!("v{}", target.version);
+        (target_lbl.clone(), target_lbl)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snaildock_domain::UpdatePhase;
 
     #[test]
     fn r10_push_remote_update_snapshot_ignores_out_of_order_and_stale_seq() {
@@ -603,5 +640,97 @@ mod tests {
         });
         assert_eq!(latest_remote_update_snapshot().tx_id.as_deref(), Some("tx-next"));
         assert_eq!(latest_remote_update_snapshot().seq, base + 11);
+    }
+
+    #[test]
+    fn actionable_update_release_ignores_stale_staged_release_when_idle_or_applied() {
+        let rel = ReleaseSummaryDto {
+            release_id: "r17".into(),
+            channel: "stable".into(),
+            version: "0.1.7".into(),
+            build: 17,
+            release_tag: "v0.1.7".into(),
+            published_at: None,
+            archive_size: None,
+        };
+
+        // Idle + already_latest with stale staged_release must NOT look like a pending update.
+        let idle_up_to_date = UpdateSnapshotDto {
+            phase: UpdatePhase::Idle,
+            result: "already_latest".into(),
+            available_release: None,
+            staged_release: Some(rel.clone()),
+            ..Default::default()
+        };
+        assert!(actionable_update_release(&idle_up_to_date).is_none());
+
+        // FullyApplied with desired/staged metadata must NOT look like a pending update.
+        let applied = UpdateSnapshotDto {
+            phase: UpdatePhase::FullyApplied,
+            result: "ok".into(),
+            available_release: Some(rel.clone()),
+            staged_release: Some(rel.clone()),
+            ..Default::default()
+        };
+        assert!(actionable_update_release(&applied).is_none());
+
+        // Idle + available_release IS actionable.
+        let idle_available = UpdateSnapshotDto {
+            phase: UpdatePhase::Idle,
+            result: "available".into(),
+            available_release: Some(rel.clone()),
+            staged_release: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            actionable_update_release(&idle_available).map(|r| r.build),
+            Some(17)
+        );
+
+        // Ready + staged_release IS actionable.
+        let ready = UpdateSnapshotDto {
+            phase: UpdatePhase::Ready,
+            result: "verified".into(),
+            available_release: None,
+            staged_release: Some(rel),
+            ..Default::default()
+        };
+        assert_eq!(actionable_update_release(&ready).map(|r| r.build), Some(17));
+    }
+
+    #[test]
+    fn format_update_version_transition_includes_build_for_same_semver() {
+        let newer_semver = ReleaseSummaryDto {
+            release_id: "r18".into(),
+            channel: "stable".into(),
+            version: "0.1.8".into(),
+            build: 18,
+            release_tag: "v0.1.8".into(),
+            published_at: None,
+            archive_size: None,
+        };
+        assert_eq!(
+            format_update_version_transition("0.1.7", 17, &newer_semver),
+            ("v0.1.7 → v0.1.8".into(), "v0.1.8".into())
+        );
+
+        let same_semver_newer_build = ReleaseSummaryDto {
+            release_id: "r17".into(),
+            channel: "stable".into(),
+            version: "0.1.7".into(),
+            build: 17,
+            release_tag: "v0.1.7".into(),
+            published_at: None,
+            archive_size: None,
+        };
+        assert_eq!(
+            format_update_version_transition("0.1.7", 14, &same_semver_newer_build),
+            ("v0.1.7 (14) → v0.1.7 (17)".into(), "v0.1.7 (17)".into())
+        );
+        // Same semver AND same build never produces `v0.1.7 → v0.1.7`.
+        assert_eq!(
+            format_update_version_transition("0.1.7", 17, &same_semver_newer_build),
+            ("v0.1.7 (17)".into(), "v0.1.7 (17)".into())
+        );
     }
 }

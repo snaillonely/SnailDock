@@ -1647,7 +1647,7 @@ impl Ws {
             }
             return;
         }
-        if let Some(rel) = snap.staged_release.or(snap.available_release) {
+        if let Some(rel) = crate::remote_hooks::actionable_update_release(&snap).cloned() {
             if apply_immediately {
                 self.apply_available_hot_update(cx);
                 return;
