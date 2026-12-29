@@ -1629,14 +1629,23 @@ SLOT_LEN = 160
 
 def stamp_binary(path: pathlib.Path, ver: str, build: int, commit: str):
     data = bytearray(path.read_bytes())
-    # Match either blank or previously stamped slot.
-    idx = data.find(PREFIX)
-    if idx < 0 or idx + SLOT_LEN > len(data) or data[idx + SLOT_LEN - 2 : idx + SLOT_LEN] != b"@@":
-        sys.exit(f"Error: missing EMBEDDED_RELEASE_STAMP_SLOT in {path}")
+    # The parser also embeds PREFIX as a string literal. Only patch a unique full slot.
+    offsets = []
+    pos = 0
+    while (pos := data.find(PREFIX, pos)) >= 0:
+        end = pos + SLOT_LEN
+        if data[end - 2:end] == b"@@" and data[pos + len(PREFIX):end - 2].isascii():
+            offsets.append(pos)
+        pos += len(PREFIX)
+    if len(offsets) != 1:
+        sys.exit(f"Error: expected one EMBEDDED_RELEASE_STAMP_SLOT in {path}, found {len(offsets)}")
+    idx = offsets[0]
     slot = bytearray(b" " * SLOT_LEN)
     slot[: len(PREFIX)] = PREFIX
     slot[-2:] = b"@@"
     body = f"{ver}|{build}|{commit}".encode("ascii")
+    if len(body) > SLOT_LEN - len(PREFIX) - 2:
+        sys.exit(f"Error: release stamp too long for {path}")
     slot[len(PREFIX) : len(PREFIX) + len(body)] = body
     data[idx : idx + SLOT_LEN] = slot
     path.write_bytes(bytes(data))
