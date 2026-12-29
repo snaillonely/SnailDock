@@ -624,6 +624,36 @@ impl HandoffRelayServer {
     }
 }
 
+/// Verify that a Mach-O executable on macOS has an intact code signature before spawning it as a
+/// Standby candidate, preventing Apple Silicon's kernel `CODESIGNING` subsystem from delivering
+/// `SIGKILL (EXC_BAD_ACCESS / Invalid Page)` and writing a `.ips` crash report if a temp or
+/// corrupted binary has invalidated pages (`P04`).
+pub fn verify_macos_executable_codesign_before_exec(exe: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(exe)
+            .output()
+            .with_context(|| format!("run codesign --verify on {}", exe.display()))?;
+        if !out.status.success() {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!(
+                "refusing to spawn standby candidate with invalid macOS code signature ({}): {}",
+                exe.display(),
+                if detail.is_empty() {
+                    format!("exit {}", out.status)
+                } else {
+                    detail
+                }
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = exe;
+    Ok(())
+}
+
 /// Spawn Candidate `App B` (`Contents/MacOS/snaildock --standby-relay`) in hidden Standby mode
 /// while `Old App A` stays 100% live and interactive (`docs/architecture.md`).
 pub fn spawn_standby_relay_candidate_app(
@@ -637,6 +667,7 @@ pub fn spawn_standby_relay_candidate_app(
     use std::os::unix::process::CommandExt;
 
     let exe = resolve_bundle_shell_executable(target_app)?;
+    verify_macos_executable_codesign_before_exec(&exe)?;
     let mut cmd = Command::new(&exe);
     cmd.arg("--standby-relay")
         .env(ENV_HANDOFF_RELAY_SOCK, relay_sock)

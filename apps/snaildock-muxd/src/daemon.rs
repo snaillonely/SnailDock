@@ -482,6 +482,8 @@ struct DaemonState {
     transfer_ledger: Mutex<VecDeque<MuxTransferReceipt>>,
     clients: Mutex<HashMap<u64, ClientHandle>>,
     build_id: String,
+    startup_exe_sha256: Option<String>,
+    startup_build: Option<u64>,
     startup_bin: Option<(PathBuf, String)>,
     sessions: Mutex<HashMap<String, Arc<ManagedMuxSession>>>,
     permits: AtomicUsize,
@@ -531,6 +533,15 @@ impl DaemonState {
         let v = ver();
         let f = |p: &Path| format_muxd_build_id(v, p);
         let build_id = exe.as_deref().map_or_else(|| v.into(), f);
+        let startup_exe_sha256 = exe
+            .as_deref()
+            .and_then(|p| snaildock_sys::sha256_file_hex(p).ok());
+        let startup_build = exe
+            .as_deref()
+            .and_then(|p| p.parent()?.parent()?.parent())
+            .filter(|b| b.extension().and_then(|e| e.to_str()) == Some("app"))
+            .and_then(snaildock_sys::read_app_bundle_build)
+            .or_else(|| Some(snaildock_domain::compiled_build_number()).filter(|&b| b > 0));
         let startup_bin = exe.and_then(|p| file_build_signature(&p).map(|s| (p, s)));
         let ts = chrono::Utc::now().timestamp_millis();
         let gen = preserved_gen
@@ -546,6 +557,8 @@ impl DaemonState {
             transfer_ledger: Mutex::new(VecDeque::with_capacity(64)),
             clients: Mutex::new(HashMap::new()),
             build_id,
+            startup_exe_sha256,
+            startup_build,
             startup_bin,
             sessions: Mutex::new(HashMap::new()),
             permits: AtomicUsize::new(0),
@@ -835,6 +848,8 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
                 daemon_build_id: st.build_id.clone(),
                 exec_generation: st.exec_generation,
                 last_tx_id: st.last_tx_id.clone(),
+                daemon_exe_sha256: st.startup_exe_sha256.clone(),
+                daemon_build: st.startup_build,
             });
         }
         R::ListSessions => {

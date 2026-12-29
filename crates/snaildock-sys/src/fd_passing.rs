@@ -712,6 +712,7 @@ mod tests {
                 }],
                 partial_compatible: true,
                 next_action: "none".into(),
+                code_compatible_release: None,
             }),
             ShellToWorker::PromptForPathsResult {
                 request_id: 11,

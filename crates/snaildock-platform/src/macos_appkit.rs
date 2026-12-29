@@ -67,6 +67,7 @@ struct AppKitState {
     hidden_fs: HashSet<usize>,
     transitioning_fs: HashSet<usize>,
     failed_fs: HashSet<usize>,
+    deferred_bg_fs: HashSet<usize>,
     relay_cover_win_ptr: usize,
     relay_cover_timer_ptr: usize,
 }
@@ -254,6 +255,7 @@ define_class!(
                 let mut st = state();
                 st.transitioning_fs.remove(&ptr);
                 st.failed_fs.remove(&ptr);
+                st.deferred_bg_fs.remove(&ptr);
                 st.hidden_fs.remove(&ptr)
             };
             if was {
@@ -1144,12 +1146,12 @@ fn dismiss_fullscreen_relay_cover_on_mt() {
         }
         if cover_ptr != 0 {
             if let Some(w) = Retained::from_raw(cover_ptr as *mut NSWindow) {
+                w.setReleasedWhenClosed(false);
                 if let Some(cat) = AnyClass::get(c"CATransaction") {
                     let _: () = msg_send![cat, begin];
                     let _: () = msg_send![cat, setDisableActions: Bool::YES];
                 }
                 w.orderOut(None);
-                w.close();
                 if let Some(cat) = AnyClass::get(c"CATransaction") {
                     let _: () = msg_send![cat, commit];
                     let _: () = msg_send![cat, flush];
@@ -1181,10 +1183,15 @@ pub fn macos_capture_live_app_windows_for_relay() -> (bool, Option<String>, Vec<
         let is_active = a.isActive();
         let dark = is_macos_dark_mode();
 
-        let (transitioning, ptr_to_uid, cover_ptr) = {
+        let (transitioning, ptr_to_uid, cover_ptr, deferred_bg_fs) = {
             let st = state();
             let rev: HashMap<usize, u64> = st.uid_to_ptr.iter().map(|(&u, &p)| (p, u)).collect();
-            (!st.transitioning_fs.is_empty(), rev, st.relay_cover_win_ptr)
+            (
+                !st.transitioning_fs.is_empty(),
+                rev,
+                st.relay_cover_win_ptr,
+                st.deferred_bg_fs.clone(),
+            )
         };
         if transitioning {
             return (
@@ -1209,6 +1216,7 @@ pub fn macos_capture_live_app_windows_for_relay() -> (bool, Option<String>, Vec<
         let default_screen = NSScreen::mainScreen(mtm)
             .or_else(|| (screens.count() > 0).then(|| screens.objectAtIndex(0)));
 
+        let gpui_win_cls = AnyClass::get(c"GPUIWindow");
         let wins = a.windows();
         let mut records = Vec::new();
         let mut fullscreen_count = 0usize;
@@ -1222,15 +1230,26 @@ pub fn macos_capture_live_app_windows_for_relay() -> (bool, Option<String>, Vec<
             if ptr == cover_ptr || w.level() != 0 {
                 continue;
             }
+            // Ignore private AppKit auxiliary windows (such as `NSToolbarFullScreenWindow` created
+            // automatically by macOS in native fullscreen) so only real GPUI windows are relayed.
+            if let Some(cls) = gpui_win_cls {
+                let is_gpui: Bool = unsafe { msg_send![&*w, isKindOfClass: cls] };
+                if !is_gpui.as_bool() {
+                    continue;
+                }
+            } else if !ptr_to_uid.contains_key(&ptr) {
+                continue;
+            }
             let vis = w.isVisible();
             let mini = w.isMiniaturized();
-            if !vis && !mini {
+            let is_deferred_bg_fs = deferred_bg_fs.contains(&ptr);
+            if !vis && !mini && !is_deferred_bg_fs {
                 continue;
             }
             if w.attachedSheet().is_some() {
                 sheet_detected = true;
             }
-            let is_fs = w.styleMask().contains(Mask::FullScreen);
+            let is_fs = w.styleMask().contains(Mask::FullScreen) || is_deferred_bg_fs;
             let scr = w.screen().or_else(|| default_screen.clone());
             let wf = w.frame();
             if is_fs {
@@ -1404,13 +1423,17 @@ pub fn macos_show_fullscreen_relay_cover(display_uuid: Option<&str>, bg_rgb_hex:
         };
         let frame = scr.frame();
         let cover = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
+            let w = NSWindow::initWithContentRect_styleMask_backing_defer(
                 mtm.alloc::<NSWindow>(),
                 frame,
                 Mask::Borderless,
                 NSBackingStoreType::Buffered,
                 false,
-            )
+            );
+            // Critical: `NSWindow` defaults to `releasedWhenClosed = YES`; disable it so `Retained`
+            // exclusively owns the `+1` retain count without autorelease-pool double-free.
+            w.setReleasedWhenClosed(false);
+            w
         };
         let r = ((bg_rgb_hex >> 16) & 0xFF) as f64 / 255.0;
         let g = ((bg_rgb_hex >> 8) & 0xFF) as f64 / 255.0;
@@ -1441,17 +1464,21 @@ pub fn macos_show_fullscreen_relay_cover(display_uuid: Option<&str>, bg_rgb_hex:
                 let _: () = msg_send![cat, flush];
             }
         }
-        let obs: Retained<AppObserver> = unsafe { msg_send![AppObserver::alloc(), init] };
+        static COVER_OBS: OnceLock<usize> = OnceLock::new();
+        let obs_ptr = *COVER_OBS.get_or_init(|| unsafe {
+            let o: Retained<AppObserver> = msg_send![AppObserver::alloc(), init];
+            Retained::into_raw(o) as usize
+        });
+        let obs_ref: &AppObserver = unsafe { &*(obs_ptr as *const AppObserver) };
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
                 0.95,
-                &obs,
+                obs_ref,
                 sel!(onRelayCoverFailsafeTick:),
                 None,
                 false,
             )
         };
-        let _ = Retained::into_raw(obs);
         let mut st = state();
         st.relay_cover_win_ptr = Retained::into_raw(cover) as usize;
         st.relay_cover_timer_ptr = Retained::into_raw(timer) as usize;
@@ -1537,6 +1564,7 @@ pub fn macos_reveal_standby_windows_for_cutover(
                 if silent_background && rec.was_fullscreen {
                     // Background fullscreen: stay hidden off-screen without stealing Space/focus;
                     // `SnailDockWorkspaceView` restores fullscreen when the user activates the app.
+                    state().deferred_bg_fs.insert(win_ptr(&win));
                     win.orderOut(None);
                     unsafe {
                         let _: () = msg_send![&*win, setIgnoresMouseEvents: Bool::NO];
@@ -1545,6 +1573,7 @@ pub fn macos_reveal_standby_windows_for_cutover(
                     win.setAnimationBehavior(Anim::Default);
                     continue;
                 }
+                state().deferred_bg_fs.remove(&win_ptr(&win));
 
                 unsafe {
                     let _: () = msg_send![&*win, setIgnoresMouseEvents: Bool::NO];

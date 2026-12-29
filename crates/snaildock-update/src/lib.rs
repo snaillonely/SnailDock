@@ -1355,6 +1355,33 @@ impl UpdateEngine {
         None
     }
 
+    /// Resolve an installed `.app` bundle's provenance (`release_id`, `bootstrap_id`, `version`, `build`)
+    /// strictly from its measured `tree_sha256` against verified releases and the bootstrap anchor,
+    /// without ever borrowing the running App process's `release_id` (`P03`).
+    pub fn resolve_bundle_provenance_by_tree_sha256(
+        &self,
+        tree_sha256: &str,
+    ) -> Option<(Option<ReleaseId>, Option<String>, String, u64)> {
+        if tree_sha256.trim().is_empty() {
+            return None;
+        }
+        if let Ok(verified_rows) = self.journal.list_verified_releases() {
+            for row in verified_rows {
+                if row.tree_sha256 == tree_sha256 {
+                    return Some((Some(row.release_id), None, row.version, row.build));
+                }
+            }
+        }
+        if let Ok(dep) = self.journal.load_deployment() {
+            if let Some(anchor) = dep.bootstrap_anchor {
+                if anchor.tree_sha256 == tree_sha256 {
+                    return Some((None, Some(anchor.bootstrap_id), anchor.version, anchor.build));
+                }
+            }
+        }
+        None
+    }
+
     /// Evaluate the authoritative deployment status purely from persisted SQLite journal state
     /// (and optional read-only disk inspection when `target_app` is given) using the EXACT SAME
     /// [`evaluate_deployment_outcome`] function as online `UpgradeCoordinator` (R07).
@@ -1363,13 +1390,21 @@ impl UpdateEngine {
         target_app: Option<&Path>,
     ) -> UpdateResult<EvaluatedDeploymentStatus> {
         let dep = self.journal.load_deployment()?;
-        let latest = self.journal.load_latest_attempt()?;
+        let latest = self
+            .journal
+            .load_latest_deployment_attempt()?
+            .or(self.journal.load_latest_attempt()?);
         let instances = self.journal.list_component_instances()?;
 
         let target_payload = dep
             .desired_release_id
             .and_then(|rid| self.store.load_verified_envelope(rid, &self.trust).ok())
             .map(|e| e.payload);
+
+        let is_two_process_target = target_payload.as_ref().is_some_and(|p| {
+            p.component(ComponentId::UiWorker).is_none()
+                && p.component(ComponentId::Cored).is_none()
+        });
 
         let role_matches = |role: ComponentId| -> Option<bool> {
             let target_spec = target_payload.as_ref()?.component(role)?;
@@ -1380,12 +1415,49 @@ impl UpdateEngine {
             Some(inst.component_hash == target_spec.sha256)
         };
 
-        let shell_matches_target = role_matches(ComponentId::Shell).unwrap_or(false)
-            || (dep.desired_release_id.is_some()
-                && dep.status_meta.shell_code_matched_release_id == dep.desired_release_id);
-        let worker_matches_target = role_matches(ComponentId::UiWorker);
-        let muxd_matches_target = role_matches(ComponentId::Muxd);
-        let cored_matches_target = role_matches(ComponentId::Cored);
+        let shell_binary_matches_target = role_matches(ComponentId::Shell).unwrap_or(false);
+        let shell_code_compat_matches_target = dep.desired_release_id.is_some()
+            && dep.status_meta.shell_code_matched_release_id == dep.desired_release_id;
+        let shell_matches_target =
+            shell_binary_matches_target || shell_code_compat_matches_target;
+        let worker_matches_target = if is_two_process_target {
+            None
+        } else {
+            role_matches(ComponentId::UiWorker)
+        };
+        let muxd_matches_target = if is_two_process_target {
+            match (
+                target_payload
+                    .as_ref()
+                    .and_then(|p| p.component(ComponentId::Muxd)),
+                instances.iter().find(|c| c.role == ComponentId::Muxd),
+            ) {
+                (Some(target_spec), Some(inst)) => {
+                    let hash_eq =
+                        !inst.component_hash.is_empty() && inst.component_hash == target_spec.sha256;
+                    let proto_compat = inst.health != "unreachable"
+                        && serde_json::from_str::<BTreeMap<String, ProtocolRange>>(
+                            &inst.protocol_json,
+                        )
+                        .ok()
+                        .and_then(|m| {
+                            let cur = m.get("mux")?;
+                            let tgt = target_spec.protocols.get("mux")?;
+                            Some(cur.highest_overlap(*tgt).is_some())
+                        })
+                        .unwrap_or(false);
+                    Some(hash_eq || proto_compat)
+                }
+                _ => None,
+            }
+        } else {
+            role_matches(ComponentId::Muxd)
+        };
+        let cored_matches_target = if is_two_process_target {
+            None
+        } else {
+            role_matches(ComponentId::Cored)
+        };
 
         let has_managed_disk_bundle = dep.status_meta.has_managed_disk_bundle
             || dep.installed_bundle_identity.is_some()
@@ -1459,16 +1531,24 @@ impl UpdateEngine {
         });
 
         let runtime_committed = dep.current_runtime_set.is_some()
-            && latest.as_ref().is_some_and(|a| {
-                matches!(
-                    a.phase,
-                    UpdatePhase::RuntimeCommitted
-                        | UpdatePhase::AwaitingShellRestart
-                        | UpdatePhase::FullyApplied
-                        | UpdatePhase::PartialCompatible
-                ) || a.status == AttemptStatus::Committed
-                    || a.status == AttemptStatus::Completed
-            });
+            && (shell_code_compat_matches_target
+                || (dep.desired_release_id.is_some()
+                    && dep
+                        .installed_bundle_identity
+                        .as_ref()
+                        .and_then(|i| i.release_id)
+                        == dep.desired_release_id
+                    && shell_binary_matches_target)
+                || latest.as_ref().is_some_and(|a| {
+                    matches!(
+                        a.phase,
+                        UpdatePhase::RuntimeCommitted
+                            | UpdatePhase::AwaitingShellRestart
+                            | UpdatePhase::FullyApplied
+                            | UpdatePhase::PartialCompatible
+                    ) || a.status == AttemptStatus::Committed
+                        || a.status == AttemptStatus::Completed
+                }));
 
         let shell_update_required = dep.pending_shell_release_id.is_some()
             || latest
@@ -1506,7 +1586,29 @@ impl UpdateEngine {
             cleanup_pending,
             deferred_components: dep.status_meta.deferred_components.clone(),
         };
-        Ok(evaluate_deployment_outcome(&input))
+        let mut evaluated = evaluate_deployment_outcome(&input);
+        if evaluated.phase == UpdatePhase::FullyApplied
+            && !shell_binary_matches_target
+            && shell_code_compat_matches_target
+        {
+            evaluated.result = "installed_next_launch".into();
+            if evaluated.deferred_reason.is_none() {
+                evaluated.deferred_reason = latest
+                    .as_ref()
+                    .filter(|a| a.target_release_id == dep.desired_release_id)
+                    .and_then(|a| a.error_context.clone())
+                    .filter(|s| !s.starts_with("converged_"))
+                    .or_else(|| {
+                        target_payload.as_ref().map(|p| {
+                            format!(
+                                "已安装 v{} (build {})，当前运行代码一致，下次启动生效",
+                                p.version, p.build
+                            )
+                        })
+                    });
+            }
+        }
+        Ok(evaluated)
     }
 
     /// Build a read-only `UpdateSnapshotDto` from the authoritative SQLite journal (works even
@@ -1514,10 +1616,32 @@ impl UpdateEngine {
     /// Shares the EXACT SAME [`evaluate_deployment_outcome`] logic as online `UpgradeCoordinator`
     /// and `doctor_report` (R07).
     pub fn snapshot_from_journal(&self, seq: u64, live_probed: bool) -> UpdateResult<UpdateSnapshotDto> {
+        self.snapshot_from_journal_with_target(seq, live_probed, None)
+    }
+
+    pub fn snapshot_from_journal_with_target(
+        &self,
+        seq: u64,
+        live_probed: bool,
+        target_app: Option<&Path>,
+    ) -> UpdateResult<UpdateSnapshotDto> {
         let dep = self.journal.load_deployment()?;
-        let latest = self.journal.load_latest_attempt()?;
+        let latest = if dep.desired_release_id.is_some() {
+            self.journal
+                .load_latest_deployment_attempt()?
+                .or(self.journal.load_latest_attempt()?)
+        } else {
+            self.journal.load_latest_attempt()?
+        };
         let instances = self.journal.list_component_instances()?;
-        let evaluated = self.evaluate_journal_outcome(None)?;
+        let evaluated = self.evaluate_journal_outcome(target_app)?;
+        let is_two_proc = dep
+            .desired_release_id
+            .and_then(|rid| self.store.load_verified_envelope(rid, &self.trust).ok())
+            .is_some_and(|e| {
+                e.payload.component(ComponentId::UiWorker).is_none()
+                    && e.payload.component(ComponentId::Cored).is_none()
+            });
 
         let summarize = |id: Option<ReleaseId>| -> Option<ReleaseSummaryDto> {
             let rid = id?;
@@ -1551,6 +1675,9 @@ impl UpdateEngine {
 
         let runtime_components = instances
             .into_iter()
+            .filter(|c| {
+                !is_two_proc || !matches!(c.role, ComponentId::UiWorker | ComponentId::Cored)
+            })
             .map(|c| {
                 let prov = self.resolve_component_provenance_by_hash(c.role, &c.component_hash);
                 let rel_row = c
@@ -1690,6 +1817,7 @@ impl UpdateEngine {
             deferred_components: evaluated.deferred_components,
             partial_compatible: evaluated.partial_compatible,
             next_action,
+            code_compatible_release: summarize(dep.status_meta.shell_code_matched_release_id),
         })
     }
 
@@ -1704,11 +1832,79 @@ impl UpdateEngine {
     ) -> UpdateResult<serde_json::Value> {
         let dep = self.journal.load_deployment()?;
         let latest = self.journal.load_latest_attempt()?;
+        let open_attempts = self.journal.list_open_attempts()?;
         let verified = self.journal.list_verified_releases()?;
         let leases = self.journal.list_leases()?;
         let quarantines = self.journal.list_quarantines()?;
         let instances = self.journal.list_component_instances()?;
         let evaluated = self.evaluate_journal_outcome(target_app)?;
+
+        let summarize_rel_json = |id: Option<ReleaseId>| -> serde_json::Value {
+            let Some(rid) = id else {
+                return serde_json::Value::Null;
+            };
+            match self.journal.get_release(rid).ok().flatten() {
+                Some(r) => serde_json::json!({
+                    "release_id": r.release_id.to_hex(),
+                    "channel": r.channel.as_str(),
+                    "version": r.version,
+                    "build": r.build,
+                    "release_tag": r.release_tag,
+                }),
+                None => serde_json::json!({
+                    "release_id": rid.to_hex(),
+                }),
+            }
+        };
+        let running_identities: Vec<serde_json::Value> = instances
+            .iter()
+            .map(|c| {
+                let prov = self.resolve_component_provenance_by_hash(c.role, &c.component_hash);
+                let (ver, bld) = if let Some(ref p) = prov {
+                    (p.version.clone(), p.build)
+                } else if let Some(rid) = c.release_id {
+                    self.journal
+                        .get_release(rid)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| (String::new(), 0), |r| (r.version, r.build))
+                } else {
+                    (String::new(), 0)
+                };
+                serde_json::json!({
+                    "role": c.role.as_str(),
+                    "version": ver,
+                    "build": bld,
+                    "release_id": prov
+                        .as_ref()
+                        .and_then(|p| p.release_id)
+                        .or(c.release_id)
+                        .map(|r| r.to_hex()),
+                    "bootstrap_id": prov
+                        .as_ref()
+                        .and_then(|p| p.bootstrap_id.clone())
+                        .or_else(|| c.bootstrap_id.clone()),
+                    "component_hash": c.component_hash,
+                    "pid": c.pid,
+                })
+            })
+            .collect();
+        let disk_identity = dep.installed_bundle_identity.as_ref().map(|inst| {
+            serde_json::json!({
+                "path": inst.path,
+                "version": inst.version,
+                "build": inst.build,
+                "tree_sha256": inst.tree_sha256,
+                "release_id": inst.release_id.map(|r| r.to_hex()),
+                "bootstrap_id": inst.bootstrap_id,
+            })
+        });
+        let version_identities = serde_json::json!({
+            "actual_running": running_identities,
+            "disk_installed": disk_identity,
+            "code_compatible": summarize_rel_json(dep.status_meta.shell_code_matched_release_id),
+            "target_desired": summarize_rel_json(dep.desired_release_id),
+        });
 
         let target_info = target_app.map(|p| {
             serde_json::json!({
@@ -1759,6 +1955,8 @@ impl UpdateEngine {
             "journal_schema_version": JOURNAL_SCHEMA_VERSION,
             "live_probed": live_probed,
             "evaluated_status": evaluated,
+            "version_identities": version_identities,
+            "open_attempts": open_attempts,
             "data_dir": self.data_dir.to_string_lossy(),
             "update_root": self.store.root_dir().to_string_lossy(),
             "journal_path": self.journal.db_path().to_string_lossy(),

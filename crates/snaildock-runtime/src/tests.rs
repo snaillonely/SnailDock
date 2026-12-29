@@ -478,7 +478,7 @@ fn spawn_mock_mux(
                     daemon_version: "0.0.1-stale".into(), daemon_pid: 4242, exec_generation: 0,
                     live_sessions: live, total_sessions: live,
                     daemon_generation: "gen-4242".into(), daemon_build_id: "b-1".into(),
-                    last_tx_id: None),
+                    last_tx_id: None, daemon_exe_sha256: None, daemon_build: None),
                 MuxRequest::Spawn {
                     session_id,
                     rows,

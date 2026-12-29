@@ -506,6 +506,9 @@ impl ReleaseStore {
         if let Some(id) = dep.pending_shell_release_id {
             keep_releases.insert(id.to_hex());
         }
+        if let Some(id) = dep.status_meta.shell_code_matched_release_id {
+            keep_releases.insert(id.to_hex());
+        }
         if let Some(ref inst) = dep.installed_bundle_identity {
             if let Some(id) = inst.release_id {
                 keep_releases.insert(id.to_hex());

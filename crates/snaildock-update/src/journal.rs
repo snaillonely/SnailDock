@@ -702,6 +702,138 @@ impl UpdateJournal {
         .map_err(db_err("load_latest_attempt"))
     }
 
+    /// Load the latest attempt excluding read-only discovery polls (`UpdateOperation::Check`),
+    /// so periodic background `check` attempts never shadow or corrupt deployment outcome evaluation.
+    pub fn load_latest_deployment_attempt(&self) -> UpdateResult<Option<AttemptRow>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT tx_id, target_release_id, source_runtime_set_id, operation, phase, status,
+                    retry_after, created_at, updated_at, error_code, error_context, cleanup_pending
+             FROM attempts
+             WHERE operation != '\"check\"'
+             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            [],
+            parse_attempt_row,
+        )
+        .optional()
+        .map_err(db_err("load_latest_deployment_attempt"))
+    }
+
+    /// Find the most recent open `Waiting` attempt targeting `target_release_id` so safe-point
+    /// resumption continues the original transaction (e.g. `local-<uuid>`) rather than stranding it.
+    pub fn find_resumable_waiting_attempt(
+        &self,
+        target_release_id: ReleaseId,
+    ) -> UpdateResult<Option<AttemptRow>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT tx_id, target_release_id, source_runtime_set_id, operation, phase, status,
+                    retry_after, created_at, updated_at, error_code, error_context, cleanup_pending
+             FROM attempts
+             WHERE status = 'waiting' AND target_release_id = ?1
+             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            params![target_release_id.to_hex()],
+            parse_attempt_row,
+        )
+        .optional()
+        .map_err(db_err("find_resumable_waiting_attempt"))
+    }
+
+    /// Converge related and superseded open attempts once `applied_release_id` reaches confirmed
+    /// `FullyApplied` (`P02`):
+    /// - Any open attempt targeting `applied_release_id` (such as an earlier `import_local` that
+    ///   deferred at `WaitingSafe` before an `apply` completed) transitions to `FullyApplied / Completed`.
+    /// - Any older `Waiting` attempt targeting a superseded release transitions to `Idle / Cancelled`.
+    /// - Any older `Committed` (`AwaitingShellRestart`) attempt targeting a superseded release
+    ///   transitions to `RuntimeCommitted / Completed` with `shell_install_superseded_by_release:<hex>`.
+    pub fn converge_open_attempts_for_applied_release(
+        &self,
+        applied_release_id: ReleaseId,
+        winning_tx_id: Option<&str>,
+        winning_note: Option<&str>,
+    ) -> UpdateResult<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err("begin_converge_open_attempts_tx"))?;
+        let open = query_open_attempts_in_tx(&tx)?;
+        let now = chrono::Utc::now().timestamp();
+        let applied_hex = applied_release_id.to_hex();
+        let fully_applied_json =
+            serde_json::to_string(&UpdatePhase::FullyApplied).unwrap_or_else(|_| "\"fully_applied\"".into());
+        let idle_json =
+            serde_json::to_string(&UpdatePhase::Idle).unwrap_or_else(|_| "\"idle\"".into());
+        let rt_committed_json = serde_json::to_string(&UpdatePhase::RuntimeCommitted)
+            .unwrap_or_else(|_| "\"runtime_committed\"".into());
+
+        let mut converged = 0usize;
+        for att in open {
+            if att.operation == UpdateOperation::Check
+                || att.status == AttemptStatus::Recovering
+                || att.phase == UpdatePhase::RecoveryRequired
+            {
+                continue;
+            }
+            if winning_tx_id.is_some_and(|w| att.tx_id == w) {
+                let ctx = winning_note
+                    .map(str::to_string)
+                    .or(att.error_context.clone());
+                converged += tx
+                    .execute(
+                        "UPDATE attempts
+                         SET phase = ?2, status = 'completed', retry_after = NULL,
+                             error_code = NULL, error_context = ?3, cleanup_pending = 0, updated_at = ?4
+                         WHERE tx_id = ?1",
+                        params![att.tx_id, fully_applied_json, ctx, now],
+                    )
+                    .map_err(db_err("converge_winning_attempt"))?;
+            } else if att.target_release_id == Some(applied_release_id) {
+                let ctx = match winning_tx_id {
+                    Some(w) => format!("converged_with:{w}"),
+                    None => format!("converged_on_applied_release:{applied_hex}"),
+                };
+                converged += tx
+                    .execute(
+                        "UPDATE attempts
+                         SET phase = ?2, status = 'completed', retry_after = NULL,
+                             error_code = NULL, error_context = ?3, cleanup_pending = 0, updated_at = ?4
+                         WHERE tx_id = ?1",
+                        params![att.tx_id, fully_applied_json, ctx, now],
+                    )
+                    .map_err(db_err("converge_sibling_attempt"))?;
+            } else if att.status == AttemptStatus::Waiting {
+                let ctx = format!("superseded_by_release:{applied_hex}");
+                converged += tx
+                    .execute(
+                        "UPDATE attempts
+                         SET phase = ?2, status = 'cancelled', retry_after = NULL,
+                             error_context = ?3, cleanup_pending = 0, updated_at = ?4
+                         WHERE tx_id = ?1",
+                        params![att.tx_id, idle_json, ctx, now],
+                    )
+                    .map_err(db_err("cancel_superseded_waiting_attempt"))?;
+            } else if att.status == AttemptStatus::Committed {
+                let phase_json = if att.phase == UpdatePhase::AwaitingShellRestart {
+                    rt_committed_json.clone()
+                } else {
+                    serde_json::to_string(&att.phase).unwrap_or_else(|_| rt_committed_json.clone())
+                };
+                let ctx = format!("shell_install_superseded_by_release:{applied_hex}");
+                converged += tx
+                    .execute(
+                        "UPDATE attempts
+                         SET phase = ?2, status = 'completed', retry_after = NULL,
+                             error_context = ?3, cleanup_pending = 0, updated_at = ?4
+                         WHERE tx_id = ?1",
+                        params![att.tx_id, phase_json, ctx, now],
+                    )
+                    .map_err(db_err("complete_superseded_committed_attempt"))?;
+            }
+        }
+        tx.commit().map_err(db_err("commit_converge_open_attempts_tx"))?;
+        Ok(converged)
+    }
+
     pub fn list_open_attempts(&self) -> UpdateResult<Vec<AttemptRow>> {
         let conn = self.conn.lock();
         let mut stmt = conn
@@ -1108,6 +1240,27 @@ impl UpdateJournal {
         upsert_component_instance_in_tx(&conn, inst)
     }
 
+    pub fn delete_component_instance(&self, role: ComponentId) -> UpdateResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM component_instances WHERE role = ?1",
+            params![role.as_str()],
+        )
+        .map_err(db_err("delete_component_instance"))?;
+        Ok(())
+    }
+
+    /// Prune defunct legacy 4-process rows (`ui_worker`, `cored`) when running in unified
+    /// 2-process (`App + muxd`) mode so journal status and doctor reflect only real live roles.
+    pub fn retain_two_process_component_instances(&self) -> UpdateResult<usize> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM component_instances WHERE role IN ('ui_worker', 'cored')",
+            [],
+        )
+        .map_err(db_err("retain_two_process_component_instances"))
+    }
+
     pub fn list_component_instances(&self) -> UpdateResult<Vec<ComponentInstanceRow>> {
         let conn = self.conn.lock();
         let mut stmt = conn
@@ -1235,6 +1388,9 @@ impl UpdateJournal {
             target_ids.insert(id.to_hex());
         }
         if let Some(id) = dep.pending_shell_release_id {
+            target_ids.insert(id.to_hex());
+        }
+        if let Some(id) = dep.status_meta.shell_code_matched_release_id {
             target_ids.insert(id.to_hex());
         }
         if let Some(ref inst) = dep.installed_bundle_identity {

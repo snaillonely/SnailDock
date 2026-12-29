@@ -226,6 +226,8 @@ pub_enum! {
             total_sessions: usize, #[serde(default)] daemon_generation: String, #[serde(default)] daemon_build_id: String,
             #[serde(default)] exec_generation: u64,
             #[serde(default)] last_tx_id: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] daemon_exe_sha256: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] daemon_build: Option<u64>,
         },
         SessionList { sessions: Vec<MuxSessionSummary> },
         Spawned { session_id: String, child_pid: i32, rows: u16, cols: u16 },

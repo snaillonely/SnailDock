@@ -74,6 +74,7 @@ pub_struct! {
         protocol_version: u32, daemon_version: String, daemon_pid: u32,
         live_sessions: usize, total_sessions: usize, daemon_generation: String,
         daemon_build_id: String, exec_generation: u64, last_tx_id: Option<String>,
+        daemon_exe_sha256: Option<String>, daemon_build: Option<u64>,
     }
     #[derive(Debug, Clone)]
     pub struct MuxAttachResult {
@@ -449,7 +450,7 @@ impl MuxClient {
         fn send_ff(&self, req: MuxRequest) => { ret!(!self.is_connected()); let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed); when!(let Ok(p) = serde_json::to_vec(&MuxRequestEnvelope { req_id, req }) => { let _ = self.enqueue_outbound(FRAME_TAG_REQUEST_JSON, p); }); };
         pub(crate) fn attach_existing_with_options(&self, sid: &str, claim: bool, cp: bool, sink: Arc<MuxSessionSink>) -> Result<MuxAttachResult> => self.attach_existing_with_timeout(sid, claim, cp, sink, Duration::from_secs(10));
         pub fn ping(&self) -> Result<(String, u32, usize, usize)> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { daemon_version, daemon_pid, live_sessions, total_sessions, .. } => Ok((daemon_version, daemon_pid, live_sessions, total_sessions)), other => Err(Box::new(other)) });
-        pub fn ping_detailed(&self) -> Result<MuxPingDetails> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id } => Ok(MuxPingDetails { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id }), other => Err(Box::new(other)) });
+        pub fn ping_detailed(&self) -> Result<MuxPingDetails> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id, daemon_exe_sha256, daemon_build } => Ok(MuxPingDetails { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id, daemon_exe_sha256, daemon_build }), other => Err(Box::new(other)) });
         pub fn list_sessions(&self) -> Result<Vec<MuxSessionSummary>> => rpc_expect(self.rpc(MuxRequest::ListSessions, Duration::from_secs(5))?, "", |e| match e { MuxEvent::SessionList { sessions } => Ok(sessions), other => Err(Box::new(other)) });
         pub fn claim_input(&self, session_id: &str, timeout: Duration) -> Result<MuxClaimInputOutcome> => {
             if self.is_standby_readonly() {

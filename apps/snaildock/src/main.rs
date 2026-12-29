@@ -113,6 +113,12 @@ fn print_snapshot(snap: &UpdateSnapshotDto, as_json: bool) {
             r.release_tag, r.version, r.build, r.channel, r.release_id
         );
     }
+    if let Some(ref r) = snap.code_compatible_release {
+        println!(
+            "compat:    {} v{} (build {}, channel={}, id={})",
+            r.release_tag, r.version, r.build, r.channel, r.release_id
+        );
+    }
     if let Some(ref r) = snap.desired_release {
         println!(
             "desired:   {} v{} (build {}, channel={}, id={})",

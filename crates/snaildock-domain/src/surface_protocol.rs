@@ -329,6 +329,10 @@ pub struct UpdateSnapshotDto {
     /// Explicit machine-readable next step aligned with Doc 08 R07's status table (R07).
     #[serde(default)]
     pub next_action: String,
+    /// Optional release whose App source-code fingerprint (`SNAILDOCK_SHELL_CODE_FP`) matches the
+    /// currently running App binary when disk was updated in-place without relaunching (P03).
+    #[serde(default)]
+    pub code_compatible_release: Option<ReleaseSummaryDto>,
 }
 
 impl UpdateSnapshotDto {

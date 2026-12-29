@@ -423,6 +423,10 @@ fn attach_gpui_main_relay_loop(
                     queued_texts,
                     reply,
                 } => {
+                    #[cfg(target_os = "macos")]
+                    if enter_fullscreen && !silent {
+                        gpui::promote_macos_standby_activation_policy(true);
+                    }
                     promote_all_workspace_windows_after_relay(app, &windows, silent);
                     snaildock_platform::macos_reveal_standby_windows_for_cutover(
                         &windows,
@@ -582,8 +586,7 @@ impl UnifiedAppUpdateManager {
             app_bundle,
             boot_identity: capture_boot_running_identity(),
         });
-        mgr.refresh_runtime_components_in_snapshot();
-        mgr.publish_snapshot();
+        mgr.refresh_snapshot_from_journal();
         mgr
     }
 
@@ -616,18 +619,216 @@ impl UnifiedAppUpdateManager {
         snap
     }
 
+    fn sync_live_runtime_to_journal(&self) -> RuntimeInventory {
+        let inv = self.collect_runtime_inventory();
+        let can_write = self.recovery_blocked_reason.lock().is_none()
+            && self.engine_owner_lock.lock().is_some();
+        if !can_write {
+            return inv;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let _ = self
+            .engine
+            .journal()
+            .retain_two_process_component_instances();
+        let shell_proto_json =
+            serde_json::to_string(&inv.shell.protocols).unwrap_or_else(|_| "{}".into());
+        let _ = self
+            .engine
+            .journal()
+            .upsert_component_instance(&ComponentInstanceRow {
+                role: ComponentId::Shell,
+                release_id: inv.shell.release_id,
+                bootstrap_id: inv.shell.bootstrap_id.clone(),
+                component_hash: inv.shell.component_hash.clone(),
+                build_id: inv.shell.build_id.clone(),
+                pid: inv.shell.pid.unwrap_or_else(std::process::id),
+                pid_start_identity: inv
+                    .shell
+                    .pid_start_identity
+                    .clone()
+                    .unwrap_or_else(current_pid_start_identity),
+                exec_generation: inv.shell.exec_generation,
+                protocol_json: shell_proto_json,
+                writer_epoch: inv.shell.writer_epoch,
+                health: inv
+                    .shell
+                    .health_detail
+                    .clone()
+                    .unwrap_or_else(|| "healthy".into()),
+                tx_id: None,
+                updated_at: now,
+            });
+        if let Some(ref m) = inv.muxd {
+            let mux_proto_json =
+                serde_json::to_string(&m.protocols).unwrap_or_else(|_| "{}".into());
+            let _ = self
+                .engine
+                .journal()
+                .upsert_component_instance(&ComponentInstanceRow {
+                    role: ComponentId::Muxd,
+                    release_id: m.release_id,
+                    bootstrap_id: m.bootstrap_id.clone(),
+                    component_hash: m.component_hash.clone(),
+                    build_id: m.build_id.clone(),
+                    pid: m.pid.unwrap_or(0),
+                    pid_start_identity: m.pid_start_identity.clone().unwrap_or_default(),
+                    exec_generation: m.exec_generation,
+                    protocol_json: mux_proto_json,
+                    writer_epoch: m.writer_epoch,
+                    health: m
+                        .health_detail
+                        .clone()
+                        .unwrap_or_else(|| "healthy".into()),
+                    tx_id: None,
+                    updated_at: now,
+                });
+        }
+
+        if let Ok(mut dep) = self.engine.journal().load_deployment() {
+            let mut dep_changed = false;
+            let shell_origin = inv
+                .shell
+                .release_id
+                .map(|r| r.to_hex())
+                .or_else(|| inv.shell.bootstrap_id.clone());
+            let mux_origin = inv
+                .muxd
+                .as_ref()
+                .and_then(|m| {
+                    m.release_id
+                        .map(|r| r.to_hex())
+                        .or_else(|| m.bootstrap_id.clone())
+                })
+                .or_else(|| {
+                    dep.current_runtime_set
+                        .as_ref()
+                        .and_then(|s| s.muxd_release.clone())
+                })
+                .or_else(|| shell_origin.clone());
+
+            if let Some(ref s_orig) = shell_origin {
+                let needs_update = dep.current_runtime_set.as_ref().is_none_or(|cur| {
+                    cur.shell_release.as_deref() != Some(s_orig.as_str())
+                        || cur.muxd_release != mux_origin
+                        || cur.worker_release.is_some()
+                        || cur.cored_release.is_some()
+                });
+                if needs_update {
+                    let set = RuntimeSetRecord {
+                        set_id: format!("set-{s_orig}"),
+                        shell_release: Some(s_orig.clone()),
+                        worker_release: None,
+                        muxd_release: mux_origin,
+                        cored_release: None,
+                        hook_release: Some(s_orig.clone()),
+                        verified_healthy_at: Some(now),
+                    };
+                    dep.current_runtime_set = Some(set.clone());
+                    if dep.last_known_good_set.is_none() {
+                        dep.last_known_good_set = Some(set);
+                    }
+                    dep_changed = true;
+                }
+            }
+
+            if dep.installed_bundle_identity.is_none() {
+                if let (Some(ref path), Some(ref tree)) = (
+                    inv.disk.target_bundle_path.as_ref(),
+                    inv.disk.installed_tree_sha256.as_ref(),
+                ) {
+                    if let Some((rid, bid, ver, bld)) =
+                        self.engine.resolve_bundle_provenance_by_tree_sha256(tree)
+                    {
+                        dep.installed_bundle_identity = Some(InstalledBundleIdentity {
+                            path: path.to_string(),
+                            bundle_id: self.engine.trust().bundle_id.clone(),
+                            version: ver,
+                            build: bld,
+                            tree_sha256: tree.to_string(),
+                            release_id: rid,
+                            bootstrap_id: bid,
+                            verified_at: now,
+                        });
+                        dep_changed = true;
+                    }
+                }
+            }
+
+            if dep_changed {
+                let _ = self.engine.journal().save_deployment(&dep);
+            }
+
+            if self.state.lock().active_tx_id.is_none() {
+                if let Some(rid) = dep.desired_release_id {
+                    let has_open = self
+                        .engine
+                        .journal()
+                        .list_open_attempts()
+                        .is_ok_and(|v| !v.is_empty());
+                    if has_open {
+                        let target = self.resolve_target_app_bundle();
+                        if self
+                            .engine
+                            .evaluate_journal_outcome(target.as_deref())
+                            .is_ok_and(|ev| {
+                                ev.phase == UpdatePhase::FullyApplied
+                                    && !ev.recovery_required
+                                    && !ev.bundle_sync_pending
+                                    && !ev.shell_restart_required
+                                    && !ev.partial_compatible
+                            })
+                        {
+                            let _ = self
+                                .engine
+                                .journal()
+                                .converge_open_attempts_for_applied_release(rid, None, None);
+                        }
+                    }
+                }
+            }
+        }
+        inv
+    }
+
     fn refresh_snapshot_from_journal(&self) -> UpdateSnapshotDto {
-        if let Ok(fresh) = self.engine.snapshot_from_journal(0, true) {
+        let inv = self.sync_live_runtime_to_journal();
+        let target = self.resolve_target_app_bundle();
+        if let Ok(fresh) = self
+            .engine
+            .snapshot_from_journal_with_target(0, true, target.as_deref())
+        {
             {
                 let mut st = self.state.lock();
                 if st.active_tx_id.is_none() {
+                    let keep_unstaged_available = matches!(
+                        fresh.phase,
+                        UpdatePhase::Idle | UpdatePhase::FullyApplied
+                    ) && st.available_candidate.as_ref().is_some_and(|cand| {
+                        Some(cand.release_id.to_hex().as_str())
+                            != fresh.desired_release.as_ref().map(|r| r.release_id.as_str())
+                            && Some(cand.release_id.to_hex().as_str())
+                                != fresh.installed_release.as_ref().map(|r| r.release_id.as_str())
+                    });
                     st.snapshot.tx_id = fresh.tx_id;
                     st.snapshot.operation = fresh.operation;
-                    st.snapshot.phase = fresh.phase;
-                    st.snapshot.result = fresh.result;
-                    st.snapshot.available_release = fresh.available_release;
+                    if keep_unstaged_available {
+                        let cand_summary = st.available_candidate.as_ref().map(candidate_to_summary);
+                        if let Some(sum) = cand_summary {
+                            st.snapshot.phase = UpdatePhase::Idle;
+                            st.snapshot.result = "available".into();
+                            st.snapshot.available_release = Some(sum);
+                            st.snapshot.next_action = "none".into();
+                        }
+                    } else {
+                        st.snapshot.phase = fresh.phase;
+                        st.snapshot.result = fresh.result;
+                        st.snapshot.available_release = fresh.available_release;
+                        st.snapshot.next_action = fresh.next_action;
+                    }
                     st.snapshot.staged_release = fresh.staged_release;
                     st.snapshot.installed_release = fresh.installed_release;
+                    st.snapshot.code_compatible_release = fresh.code_compatible_release;
                     st.snapshot.desired_release = fresh.desired_release;
                     st.snapshot.shell_restart_required = fresh.shell_restart_required;
                     st.snapshot.bundle_sync_pending = fresh.bundle_sync_pending;
@@ -635,12 +836,12 @@ impl UnifiedAppUpdateManager {
                     st.snapshot.error = fresh.error;
                     st.snapshot.deferred_components = fresh.deferred_components;
                     st.snapshot.partial_compatible = fresh.partial_compatible;
-                    st.snapshot.next_action = fresh.next_action;
                 }
             }
-            self.refresh_runtime_components_in_snapshot();
+            self.apply_runtime_inventory_to_snapshot(&inv);
             return self.publish_snapshot();
         }
+        self.apply_runtime_inventory_to_snapshot(&inv);
         self.state.lock().snapshot.clone()
     }
 
@@ -689,24 +890,36 @@ impl UnifiedAppUpdateManager {
     fn collect_runtime_inventory(&self) -> RuntimeInventory {
         let app_hash = self.boot_identity.exe_hash.clone();
         let app_fp = self.boot_identity.code_fp.clone();
-        let cur_ver = self.boot_identity.version.clone();
-        let cur_build = self.boot_identity.build;
+        let boot_ver = self.boot_identity.version.clone();
+        let boot_build = self.boot_identity.build;
 
-        let dep = self.engine.journal().load_deployment().ok();
-        let boot_id = dep
-            .as_ref()
-            .and_then(|d| d.bootstrap_anchor.as_ref())
-            .map(|a| a.bootstrap_id.clone());
-        let cur_rel_id = dep
-            .as_ref()
-            .and_then(|d| d.current_runtime_set.as_ref())
-            .and_then(|s| s.shell_release.as_deref())
-            .and_then(|h| ReleaseId::from_hex(h).ok());
+        let existing_instances = self
+            .engine
+            .journal()
+            .list_component_instances()
+            .unwrap_or_default();
+        let app_prov = self
+            .engine
+            .resolve_component_provenance_by_hash(ComponentId::Shell, &app_hash);
+        let (shell_rel_id, shell_boot_id, cur_ver, cur_build) = if let Some(ref p) = app_prov {
+            (p.release_id, p.bootstrap_id.clone(), p.version.clone(), p.build)
+        } else if let Some(row) = existing_instances
+            .iter()
+            .find(|c| c.role == ComponentId::Shell && !app_hash.is_empty() && c.component_hash == app_hash)
+        {
+            (row.release_id, row.bootstrap_id.clone(), boot_ver, boot_build)
+        } else {
+            (None, None, boot_ver, boot_build)
+        };
 
         let shell_inv = LiveComponentInventory {
             id: ComponentId::Shell,
-            release_id: cur_rel_id,
-            bootstrap_id: if cur_rel_id.is_none() { boot_id.clone() } else { None },
+            release_id: shell_rel_id,
+            bootstrap_id: if shell_rel_id.is_none() {
+                shell_boot_id
+            } else {
+                None
+            },
             version: cur_ver.clone(),
             build: cur_build,
             build_id: format!("app-{cur_ver}-b{cur_build}"),
@@ -738,18 +951,55 @@ impl UnifiedAppUpdateManager {
             .and_then(|c| c.ping_detailed())
         {
             Ok(p) => {
-                let mhash = read_proc_exe_hash(p.daemon_pid);
+                let mux_start_id = read_pid_start_identity(p.daemon_pid);
+                let pinned_row = existing_instances.iter().find(|c| {
+                    c.role == ComponentId::Muxd
+                        && c.pid == p.daemon_pid
+                        && !c.component_hash.is_empty()
+                        && c.exec_generation == p.exec_generation
+                        && mux_start_id
+                            .as_deref()
+                            .is_some_and(|sid| c.pid_start_identity == sid)
+                });
+                let mhash = p
+                    .daemon_exe_sha256
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| pinned_row.map(|c| c.component_hash.clone()))
+                    .unwrap_or_else(|| read_proc_exe_hash(p.daemon_pid));
+                let mux_prov = self
+                    .engine
+                    .resolve_component_provenance_by_hash(ComponentId::Muxd, &mhash);
+                let (mux_rel_id, mux_boot_id, mux_ver, mux_build) = if let Some(ref mp) = mux_prov {
+                    (mp.release_id, mp.bootstrap_id.clone(), mp.version.clone(), mp.build)
+                } else if let Some(row) = existing_instances
+                    .iter()
+                    .find(|c| c.role == ComponentId::Muxd && !mhash.is_empty() && c.component_hash == mhash)
+                {
+                    let bld = p.daemon_build.or_else(|| {
+                        row.release_id
+                            .and_then(|rid| self.engine.journal().get_release(rid).ok().flatten())
+                            .map(|r| r.build)
+                    }).unwrap_or(0);
+                    (row.release_id, row.bootstrap_id.clone(), p.daemon_version.clone(), bld)
+                } else {
+                    (None, None, p.daemon_version.clone(), p.daemon_build.unwrap_or(0))
+                };
                 Some(LiveComponentInventory {
                     id: ComponentId::Muxd,
-                    release_id: cur_rel_id,
-                    bootstrap_id: if cur_rel_id.is_none() { boot_id } else { None },
-                    version: p.daemon_version,
-                    build: cur_build,
+                    release_id: mux_rel_id,
+                    bootstrap_id: if mux_rel_id.is_none() {
+                        mux_boot_id
+                    } else {
+                        None
+                    },
+                    version: mux_ver,
+                    build: mux_build,
                     build_id: p.daemon_build_id,
                     component_hash: mhash,
                     shell_code_fingerprint: None,
                     pid: Some(p.daemon_pid),
-                    pid_start_identity: read_pid_start_identity(p.daemon_pid),
+                    pid_start_identity: mux_start_id,
                     exec_generation: p.exec_generation,
                     writer_epoch: 0,
                     protocols: BTreeMap::from([(
@@ -815,10 +1065,19 @@ impl UnifiedAppUpdateManager {
 
     fn refresh_runtime_components_in_snapshot(&self) {
         let inv = self.collect_runtime_inventory();
+        self.apply_runtime_inventory_to_snapshot(&inv);
+    }
+
+    fn apply_runtime_inventory_to_snapshot(&self, inv: &RuntimeInventory) {
         let mut comps = vec![live_to_dto("app", &inv.shell)];
         if let Some(ref m) = inv.muxd {
             comps.push(live_to_dto("muxd", m));
         }
+        let disk_prov = inv
+            .disk
+            .installed_tree_sha256
+            .as_deref()
+            .and_then(|t| self.engine.resolve_bundle_provenance_by_tree_sha256(t));
         let mut st = self.state.lock();
         st.snapshot.runtime_components = comps;
         if st.snapshot.installed_release.is_none() {
@@ -826,12 +1085,11 @@ impl UnifiedAppUpdateManager {
                 inv.disk.installed_version.clone(),
                 inv.disk.installed_build,
             ) {
+                let rel_id_str = disk_prov
+                    .and_then(|(rid, bid, _, _)| rid.map(|r| r.to_hex()).or(bid))
+                    .unwrap_or_else(|| "unverified_disk".into());
                 st.snapshot.installed_release = Some(ReleaseSummaryDto {
-                    release_id: inv
-                        .shell
-                        .release_id
-                        .map(|r| r.to_hex())
-                        .unwrap_or_else(|| "installed".into()),
+                    release_id: rel_id_str,
                     channel: self.engine.trust().channel.as_str().to_string(),
                     version: v.clone(),
                     build: b,
@@ -900,18 +1158,14 @@ impl UnifiedAppUpdateManager {
         err_ctx: Option<String>,
     ) {
         let now = chrono::Utc::now().timestamp();
-        let created = self
-            .engine
-            .journal()
-            .load_attempt(tx_id)
-            .ok()
-            .flatten()
-            .map_or(now, |a| a.created_at);
+        let existing = self.engine.journal().load_attempt(tx_id).ok().flatten();
+        let created = existing.as_ref().map_or(now, |a| a.created_at);
+        let effective_op = existing.as_ref().map_or(op, |a| a.operation);
         let _ = self.engine.journal().save_attempt(&AttemptRow {
             tx_id: tx_id.to_string(),
             target_release_id: target,
             source_runtime_set_id: None,
-            operation: op,
+            operation: effective_op,
             phase,
             status,
             retry_after: None,
@@ -926,10 +1180,14 @@ impl UnifiedAppUpdateManager {
     pub fn handle_control_request(self: &Arc<Self>, req: ShellControlRequest) -> ShellControlResponse {
         match req {
             ShellControlRequest::Status => {
-                self.refresh_runtime_components_in_snapshot();
-                ShellControlResponse::Snapshot {
-                    snapshot: self.state.lock().snapshot.clone(),
-                }
+                let has_active = self.state.lock().active_tx_id.is_some();
+                let snapshot = if has_active {
+                    self.refresh_runtime_components_in_snapshot();
+                    self.state.lock().snapshot.clone()
+                } else {
+                    self.refresh_snapshot_from_journal()
+                };
+                ShellControlResponse::Snapshot { snapshot }
             }
             ShellControlRequest::StatusForTx { tx_id } => match self.snapshot_for_tx(&tx_id) {
                 Ok(snapshot) => ShellControlResponse::Snapshot { snapshot },
@@ -985,6 +1243,7 @@ impl UnifiedAppUpdateManager {
                 }
             }
             ShellControlRequest::UpdateDoctor => {
+                let _ = self.sync_live_runtime_to_journal();
                 let proxy = self.state.lock().proxy.clone();
                 let target = self.resolve_target_app_bundle();
                 match self.engine.doctor_report(target.as_deref(), &proxy, true) {
@@ -1083,13 +1342,26 @@ impl UnifiedAppUpdateManager {
                     .disk
                     .installed_build
                     .is_none_or(|b| b >= cand.payload().build);
-            let mut st = self.state.lock();
             if already_current {
-                st.available_candidate = None;
-                st.snapshot.phase = UpdatePhase::Idle;
-                st.snapshot.result = "already_latest".into();
-                st.snapshot.available_release = None;
-            } else {
+                self.state.lock().available_candidate = None;
+                self.save_attempt_row(
+                    &tx_id,
+                    UpdateOperation::Check,
+                    UpdatePhase::Idle,
+                    AttemptStatus::Completed,
+                    None,
+                    None,
+                    None,
+                );
+                let mut snap = self.refresh_snapshot_from_journal();
+                if snap.phase == UpdatePhase::Idle {
+                    self.state.lock().snapshot.result = "already_latest".into();
+                    snap = self.publish_snapshot();
+                }
+                return Ok(snap);
+            }
+            {
+                let mut st = self.state.lock();
                 st.available_candidate = Some(cand.clone());
                 st.snapshot.available_release = Some(summary.clone());
                 if self.engine.open_verified(cand.release_id).is_ok() {
@@ -1101,15 +1373,25 @@ impl UnifiedAppUpdateManager {
                     st.snapshot.phase = UpdatePhase::Idle;
                     st.snapshot.result = "available".into();
                 }
+                st.snapshot.error = None;
             }
-            st.snapshot.error = None;
         } else {
-            let mut st = self.state.lock();
-            st.available_candidate = None;
-            st.snapshot.available_release = None;
-            st.snapshot.phase = UpdatePhase::Idle;
-            st.snapshot.result = "already_latest".into();
-            st.snapshot.error = None;
+            self.state.lock().available_candidate = None;
+            self.save_attempt_row(
+                &tx_id,
+                UpdateOperation::Check,
+                UpdatePhase::Idle,
+                AttemptStatus::Completed,
+                None,
+                None,
+                None,
+            );
+            let mut snap = self.refresh_snapshot_from_journal();
+            if snap.phase == UpdatePhase::Idle {
+                self.state.lock().snapshot.result = "already_latest".into();
+                snap = self.publish_snapshot();
+            }
+            return Ok(snap);
         }
         self.save_attempt_row(
             &tx_id,
@@ -1356,6 +1638,14 @@ impl UnifiedAppUpdateManager {
         let verify_ms = t_verify_0.elapsed().as_millis() as u64;
         let tx_id = tx_id_opt
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.engine
+                    .journal()
+                    .find_resumable_waiting_attempt(release_id)
+                    .ok()
+                    .flatten()
+                    .map(|a| a.tx_id)
+            })
             .unwrap_or_else(|| format!("apply-{}", uuid::Uuid::new_v4()));
         self.apply_verified_release(tx_id, verified, explicit_relaunch, automatic, verify_ms)
     }
@@ -1408,24 +1698,7 @@ impl UnifiedAppUpdateManager {
                 unblock_condition,
             } => {
                 let msg = format!("{reason} ({unblock_condition})");
-                {
-                    let mut st = self.state.lock();
-                    st.snapshot.tx_id = Some(tx_id.clone());
-                    st.snapshot.phase = UpdatePhase::WaitingSafe;
-                    st.snapshot.result = "waiting_safe".into();
-                    st.snapshot.next_action = "retry_after_safe_point".into();
-                    st.snapshot.deferred_reason = Some(msg.clone());
-                }
-                self.save_attempt_row(
-                    &tx_id,
-                    UpdateOperation::Apply,
-                    UpdatePhase::WaitingSafe,
-                    AttemptStatus::Waiting,
-                    Some(verified.id()),
-                    None,
-                    Some(msg),
-                );
-                Ok(self.publish_snapshot())
+                return self.defer_relay_waiting_safe(&tx_id, Some(&verified), &msg);
             }
             ActivationPlan::Hot {
                 ordered_steps,
@@ -1512,7 +1785,7 @@ impl UnifiedAppUpdateManager {
                     verified.build()
                 );
                 self.record_in_place_applied(&tx_id, &verified, &post_inv, &note);
-                Ok(self.publish_snapshot())
+                Ok(self.state.lock().snapshot.clone())
             }
             ActivationPlan::RestartShell {
                 session_preservation_contract,
@@ -1535,24 +1808,89 @@ impl UnifiedAppUpdateManager {
     ) {
         let now = chrono::Utc::now().timestamp();
         let hex = verified.id().to_hex();
+        let shell_binary_exact_match = verified
+            .payload()
+            .component(ComponentId::Shell)
+            .is_some_and(|spec| !inv.shell.component_hash.is_empty() && inv.shell.component_hash == spec.sha256);
+
         if let Ok(mut dep) = self.engine.journal().load_deployment() {
-            let set = RuntimeSetRecord {
-                set_id: format!("set-{hex}"),
-                shell_release: Some(hex.clone()),
-                worker_release: None,
-                muxd_release: Some(hex.clone()),
-                cored_release: None,
-                hook_release: Some(hex),
-                verified_healthy_at: Some(now),
+            // If an unconfirmed `SyncWhileShellAlive` intent exists for this exact release, clean up
+            // its controlled `.backup` directory and clear `pending_install_json` safely.
+            if let Some(ref raw_intent) = dep.pending_install_json {
+                if let Ok(intent) =
+                    serde_json::from_str::<snaildock_update::DurableInstallIntent>(raw_intent)
+                {
+                    if intent.release_id == verified.id()
+                        && intent.mode == InstallMode::SyncWhileShellAlive
+                    {
+                        if let Some(ref tb) = inv.disk.target_bundle_path {
+                            let target_pb = PathBuf::from(tb);
+                            if snaildock_update::is_controlled_install_artifact_path(
+                                &target_pb,
+                                &intent.backup_path,
+                                intent.effective_backup_owner_tx_id(),
+                                "backup",
+                            ) {
+                                let _ = fs::remove_dir_all(&intent.backup_path);
+                            }
+                        }
+                        dep.pending_install_json = None;
+                    }
+                }
+            }
+
+            // Strictly preserve the ACTUAL running App & muxd versions in `current_runtime_set`
+            // (never fabricating `verified.id()` as running when App stayed on an older build; P03).
+            let running_shell_origin = if shell_binary_exact_match {
+                Some(hex.clone())
+            } else {
+                inv.shell
+                    .release_id
+                    .map(|r| r.to_hex())
+                    .or_else(|| inv.shell.bootstrap_id.clone())
+                    .or_else(|| {
+                        dep.current_runtime_set
+                            .as_ref()
+                            .and_then(|s| s.shell_release.clone())
+                    })
             };
-            dep.current_runtime_set = Some(set.clone());
-            dep.last_known_good_set = Some(set);
+            let running_mux_origin = inv
+                .muxd
+                .as_ref()
+                .and_then(|m| {
+                    m.release_id
+                        .map(|r| r.to_hex())
+                        .or_else(|| m.bootstrap_id.clone())
+                })
+                .or_else(|| {
+                    dep.current_runtime_set
+                        .as_ref()
+                        .and_then(|s| s.muxd_release.clone())
+                })
+                .or_else(|| running_shell_origin.clone());
+
+            if let Some(s_orig) = running_shell_origin {
+                let set = RuntimeSetRecord {
+                    set_id: format!("set-{s_orig}"),
+                    shell_release: Some(s_orig.clone()),
+                    worker_release: None,
+                    muxd_release: running_mux_origin,
+                    cored_release: None,
+                    hook_release: Some(s_orig),
+                    verified_healthy_at: Some(now),
+                };
+                dep.current_runtime_set = Some(set.clone());
+                dep.last_known_good_set = Some(set);
+            }
+
             dep.desired_release_id = Some(verified.id());
             dep.pending_shell_release_id = None;
             dep.status_meta.bundle_sync_pending = false;
+            dep.status_meta.bundle_sync_error = None;
             dep.status_meta.waiting_safe_reason = None;
             dep.status_meta.deferred_components.clear();
             dep.status_meta.shell_code_matched_release_id = Some(verified.id());
+            dep.status_meta.has_managed_disk_bundle = inv.disk.target_bundle_path.is_some();
             if let Some(ref p) = inv.disk.target_bundle_path {
                 dep.installed_bundle_identity = Some(InstalledBundleIdentity {
                     path: p.clone(),
@@ -1567,25 +1905,19 @@ impl UnifiedAppUpdateManager {
             }
             let _ = self.engine.journal().save_deployment(&dep);
         }
-        let summary = verified_to_summary(verified);
+
+        if shell_binary_exact_match {
+            let _ = self.engine.journal().mark_release_healthy(verified.id(), now);
+        } else if let Some(running_rid) = inv.shell.release_id {
+            let _ = self.engine.journal().mark_release_healthy(running_rid, now);
+        }
+
         {
             let mut st = self.state.lock();
             st.active_tx_id = None;
             st.active_cancel = None;
             st.available_candidate = None;
             st.staged_release_id = None;
-            st.snapshot.tx_id = Some(tx_id.to_string());
-            st.snapshot.phase = UpdatePhase::FullyApplied;
-            st.snapshot.result = "installed_next_launch".into();
-            st.snapshot.next_action = "none".into();
-            st.snapshot.available_release = None;
-            st.snapshot.staged_release = None;
-            st.snapshot.installed_release = Some(summary.clone());
-            st.snapshot.desired_release = Some(summary);
-            st.snapshot.shell_restart_required = false;
-            st.snapshot.bundle_sync_pending = false;
-            st.snapshot.deferred_reason = Some(note.to_string());
-            st.snapshot.error = None;
         }
         self.save_attempt_row(
             tx_id,
@@ -1596,7 +1928,11 @@ impl UnifiedAppUpdateManager {
             None,
             Some(note.to_string()),
         );
-        self.refresh_runtime_components_in_snapshot();
+        let _ = self
+            .engine
+            .journal()
+            .converge_open_attempts_for_applied_release(verified.id(), Some(tx_id), Some(note));
+        let _ = self.refresh_snapshot_from_journal();
     }
 
     fn relaunch_app_via_standby_relay(
@@ -1649,6 +1985,20 @@ impl UnifiedAppUpdateManager {
                     "cannot locate .app bundle for dual-window relay",
                 )
             })?;
+
+        // Pre-flight safe-point check BEFORE Phase 1A disk swap so an active mouse drag, modal,
+        // or IME composition defers cleanly to `WaitingSafe` without mutating `.app` on disk first.
+        {
+            let (pre_act, pre_deferral, _) = self.collect_live_activity();
+            if let Some(reason) = pre_deferral {
+                let msg = format!("window transition deferred ({reason})");
+                return self.defer_relay_waiting_safe(&tx_id, verified_opt.as_ref(), &msg);
+            }
+            if let Some((reason, unblock)) = check_shell_restart_safepoint(&pre_act, silent) {
+                let msg = format!("{reason} ({unblock})");
+                return self.defer_relay_waiting_safe(&tx_id, verified_opt.as_ref(), &msg);
+            }
+        }
 
         // ── Phase 1A: Sync target `.app` on disk WHILE `App A` stays 100% interactive ──
         if let Some(ref rel) = verified_opt {
@@ -1788,6 +2138,12 @@ impl UnifiedAppUpdateManager {
                 )
             })?;
 
+        if let Ok(mut dep) = self.engine.journal().load_deployment() {
+            if dep.status_meta.waiting_safe_reason.is_some() {
+                dep.status_meta.waiting_safe_reason = None;
+                let _ = self.engine.journal().save_deployment(&dep);
+            }
+        }
         self.save_attempt_row(
             &tx_id,
             attempt_op,
@@ -2296,6 +2652,10 @@ impl UnifiedAppUpdateManager {
         verified_opt: Option<&VerifiedRelease>,
         msg: &str,
     ) -> UpdateResult<UpdateSnapshotDto> {
+        if let Ok(mut dep) = self.engine.journal().load_deployment() {
+            dep.status_meta.waiting_safe_reason = Some(msg.to_string());
+            let _ = self.engine.journal().save_deployment(&dep);
+        }
         {
             let mut st = self.state.lock();
             st.active_tx_id = None;
@@ -3270,10 +3630,21 @@ fn confirm_relay_boot_ready(
             };
             if let Some(rid) = confirmed_rid {
                 let hex = rid.to_hex();
-                let exe_hash = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| sha256_file_hex(&p).ok())
-                    .unwrap_or_default();
+                let _ = mgr
+                    .engine
+                    .journal()
+                    .retain_two_process_component_instances();
+                let live_inv = mgr.collect_runtime_inventory();
+                let exe_hash = if !live_inv.shell.component_hash.is_empty() {
+                    live_inv.shell.component_hash.clone()
+                } else {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| sha256_file_hex(&p).ok())
+                        .unwrap_or_default()
+                };
+                let shell_proto_json = serde_json::to_string(&live_inv.shell.protocols)
+                    .unwrap_or_else(|_| "{\"control\":[1,1],\"mux\":[1,1]}".into());
                 let _ = mgr.engine.journal().upsert_component_instance(&ComponentInstanceRow {
                     role: ComponentId::Shell,
                     release_id: Some(rid),
@@ -3283,18 +3654,55 @@ fn confirm_relay_boot_ready(
                     pid: std::process::id(),
                     pid_start_identity: current_pid_start_identity(),
                     exec_generation: 0,
-                    protocol_json: "{\"control\":[1,1],\"mux\":[1,1]}".into(),
+                    protocol_json: shell_proto_json,
                     writer_epoch: 1,
                     health: "healthy".into(),
                     tx_id: relaunch_tx_id.map(str::to_string),
                     updated_at: now,
                 });
+                if let Some(ref m) = live_inv.muxd {
+                    let mux_proto_json =
+                        serde_json::to_string(&m.protocols).unwrap_or_else(|_| "{}".into());
+                    let _ =
+                        mgr.engine
+                            .journal()
+                            .upsert_component_instance(&ComponentInstanceRow {
+                                role: ComponentId::Muxd,
+                                release_id: m.release_id,
+                                bootstrap_id: m.bootstrap_id.clone(),
+                                component_hash: m.component_hash.clone(),
+                                build_id: m.build_id.clone(),
+                                pid: m.pid.unwrap_or(0),
+                                pid_start_identity: m
+                                    .pid_start_identity
+                                    .clone()
+                                    .unwrap_or_default(),
+                                exec_generation: m.exec_generation,
+                                protocol_json: mux_proto_json,
+                                writer_epoch: m.writer_epoch,
+                                health: m
+                                    .health_detail
+                                    .clone()
+                                    .unwrap_or_else(|| "healthy".into()),
+                                tx_id: relaunch_tx_id.map(str::to_string),
+                                updated_at: now,
+                            });
+                }
+                let mux_origin = live_inv
+                    .muxd
+                    .as_ref()
+                    .and_then(|m| {
+                        m.release_id
+                            .map(|r| r.to_hex())
+                            .or_else(|| m.bootstrap_id.clone())
+                    })
+                    .unwrap_or_else(|| hex.clone());
                 if let Ok(mut dep) = mgr.engine.journal().load_deployment() {
                     let set = RuntimeSetRecord {
                         set_id: format!("set-{hex}"),
                         shell_release: Some(hex.clone()),
                         worker_release: None,
-                        muxd_release: Some(hex.clone()),
+                        muxd_release: Some(mux_origin),
                         cored_release: None,
                         hook_release: Some(hex),
                         verified_healthy_at: Some(now),
@@ -3303,11 +3711,17 @@ fn confirm_relay_boot_ready(
                     dep.last_known_good_set = Some(set);
                     dep.pending_shell_release_id = None;
                     dep.status_meta.bundle_sync_pending = false;
+                    dep.status_meta.bundle_sync_error = None;
                     dep.status_meta.waiting_safe_reason = None;
                     dep.status_meta.deferred_components.clear();
                     dep.status_meta.shell_code_matched_release_id = Some(rid);
                     let _ = mgr.engine.journal().save_deployment(&dep);
                 }
+                let _ = mgr.engine.journal().mark_release_healthy(rid, now);
+                let _ = mgr
+                    .engine
+                    .journal()
+                    .converge_open_attempts_for_applied_release(rid, relaunch_tx_id, None);
             }
             if let Some(rtx) = relaunch_tx_id {
                 if let Ok(Some(mut att)) = mgr.engine.journal().load_attempt(rtx) {

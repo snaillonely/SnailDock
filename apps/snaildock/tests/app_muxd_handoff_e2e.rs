@@ -87,6 +87,24 @@ fn write_plist(
     .unwrap();
 }
 
+fn write_macho_fresh_inode(dst: &Path, bytes: &[u8]) {
+    // Always write Mach-O bytes into a brand-new inode and atomically rename over `dst`
+    // (removing any prior destination inode first) so macOS Apple Silicon's Unified Buffer Cache
+    // never retains stale `CS_VALID`/`CS_INVALID` page hashes on an overwritten vnode (`P04`).
+    let parent = dst.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    let tmp = parent.join(format!(
+        ".{}.fresh-{}",
+        dst.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    fs::write(&tmp, bytes).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_file(dst);
+    fs::rename(&tmp, dst).unwrap();
+}
+
 fn stamp_shell_code_fp_if_present(bin_path: &Path, new_fp64: &str) {
     assert_eq!(new_fp64.len(), 64);
     const PREFIX: &[u8] = b"@@SNAILDOCK_SHELL_CODE_FP_V1:";
@@ -110,8 +128,7 @@ fn stamp_shell_code_fp_if_present(bin_path: &Path, new_fp64: &str) {
         "expected @@SNAILDOCK_SHELL_CODE_FP_V1:<64hex>@@ marker in {}",
         bin_path.display()
     );
-    fs::write(bin_path, bytes).unwrap();
-    fs::set_permissions(bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_macho_fresh_inode(bin_path, &bytes);
 }
 
 fn assemble_3comp_dev_app_and_dmg(
@@ -143,14 +160,29 @@ fn assemble_3comp_dev_app_and_dmg(
         (ComponentId::Hook, &hook_bin),
     ] {
         let dst = app_dir.join(cid.bundle_rel_path());
-        fs::create_dir_all(dst.parent().unwrap()).unwrap();
-        fs::copy(src, &dst).unwrap();
-        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
-        // Strip DWARF debug sections (`-S`) while preserving global symbols (`SHELL_CODE_FP_MARKER`)
-        // so test DMG packaging completes in ~1s instead of compressing 350MB DWARF three times.
-        let _ = Command::new("/usr/bin/strip")
-            .args(["-S", dst.to_str().unwrap()])
-            .status();
+        let src_bytes = fs::read(src).unwrap();
+        write_macho_fresh_inode(&dst, &src_bytes);
+        // Strip DWARF debug sections (`-S`) into a fresh output file (`-o`) and rename into place
+        // so Mach-O vnodes are never mutated in-place before ad-hoc signing (`P04`).
+        let stripped_tmp = dst.with_extension("stripped-tmp");
+        let _ = fs::remove_file(&stripped_tmp);
+        if Command::new("/usr/bin/strip")
+            .args([
+                "-S",
+                "-o",
+                stripped_tmp.to_str().unwrap(),
+                dst.to_str().unwrap(),
+            ])
+            .status()
+            .is_ok_and(|st| st.success())
+            && stripped_tmp.is_file()
+        {
+            fs::set_permissions(&stripped_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_file(&dst);
+            fs::rename(&stripped_tmp, &dst).unwrap();
+        } else {
+            let _ = fs::remove_file(&stripped_tmp);
+        }
     }
     if let Some(fp) = override_code_fp {
         stamp_shell_code_fp_if_present(
@@ -1032,5 +1064,478 @@ fn two_phase_relay_muxd_readonly_warmup_atomic_transfer_and_crash_recovery_recla
 
     let _ = client_b3.kill_session_sync(sid);
     client_b3.shutdown_if_idle();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_process_status_doctor_parity_four_versions_convergence_and_codesign_guard() {
+    use snaildock_domain::{UpdateOperation, UpdatePhase};
+    use snaildock_shell::relay::spawn_standby_relay_candidate_app;
+    use snaildock_update::{
+        AttemptRow, AttemptStatus, Cancellation, ComponentInstanceRow, InstalledBundleIdentity,
+        RuntimeSetRecord, UpdateProxy,
+    };
+
+    let dir = make_temp_dir("p01-p04");
+    let data_dir = dir.join("data");
+    let target_app = dir.join("Target/SnailDock Dev.app");
+    fs::create_dir_all(target_app.parent().unwrap()).unwrap();
+    let (prof, _) = init_or_load_dev_trust_profile(
+        &data_dir,
+        Some(DEV_BUNDLE_ID),
+        None,
+        AppleSignaturePolicy::IsolatedDevAdHoc,
+    )
+    .unwrap();
+    let trust = snaildock_shell::resolve_trust_root_for_data_dir(&data_dir).unwrap();
+    let key_id = prof.key_id.clone();
+    let priv_key = data_dir.join("dev-trust/dev-ed25519.pkcs8");
+
+    let fp_a = "33".repeat(32);
+    let fp_c = "44".repeat(32);
+
+    // Build 21 (initial running baseline), Build 22 (running App & muxd), Build 23 (same code FP as 22),
+    // and Build 24 (real code FP change).
+    let (_b21_app, b21_dmg, b21_env) = assemble_3comp_dev_app_and_dmg(
+        &dir.join("b21"),
+        "0.1.10",
+        21,
+        Some(&fp_a),
+        &key_id,
+        &priv_key,
+    );
+    let (b22_app, b22_dmg, b22_env) = assemble_3comp_dev_app_and_dmg(
+        &dir.join("b22"),
+        "0.1.10",
+        22,
+        Some(&fp_a),
+        &key_id,
+        &priv_key,
+    );
+    let (b23_app, b23_dmg, b23_env) = assemble_3comp_dev_app_and_dmg(
+        &dir.join("b23"),
+        "0.1.10",
+        23,
+        Some(&fp_a),
+        &key_id,
+        &priv_key,
+    );
+    let (b24_app, b24_dmg, b24_env) = assemble_3comp_dev_app_and_dmg(
+        &dir.join("b24"),
+        "0.1.10",
+        24,
+        Some(&fp_c),
+        &key_id,
+        &priv_key,
+    );
+
+    assert!(Command::new("/usr/bin/ditto")
+        .args([
+            b23_app.to_str().unwrap(),
+            target_app.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let adapter = Arc::new(MacOsBundleAdapter::new());
+    let engine = UpdateEngine::open(&data_dir, trust, adapter).unwrap();
+    let cancel = Cancellation::new();
+
+    let stage_rel = |dmg: &Path, env: &Path, tx: &str| {
+        let src = LocalFileSource::new(dmg, env);
+        let cand = engine.discover(&src, &cancel).unwrap().unwrap();
+        engine.prepare(&src, &cand, tx, &cancel, |_| {}).unwrap()
+    };
+    let ver21 = stage_rel(&b21_dmg, &b21_env, "prep-21");
+    let ver22 = stage_rel(&b22_dmg, &b22_env, "prep-22");
+    let ver23 = stage_rel(&b23_dmg, &b23_env, "prep-23");
+
+    let now = chrono::Utc::now().timestamp();
+    let b22_shell_hash = sha256_file_hex(&b22_app.join(ComponentId::Shell.bundle_rel_path())).unwrap();
+    let b21_mux_hash = ver21
+        .payload()
+        .component(ComponentId::Muxd)
+        .unwrap()
+        .sha256
+        .clone();
+
+    // Seed stale legacy 4-process rows (`ui_worker`, `cored`) + Build 22 App + Build 21 compatible `muxd`!
+    engine
+        .journal()
+        .upsert_component_instance(&ComponentInstanceRow {
+            role: ComponentId::UiWorker,
+            release_id: Some(ver21.id()),
+            bootstrap_id: None,
+            component_hash: "deadbeef".repeat(8),
+            build_id: "legacy-worker".into(),
+            pid: 99991,
+            pid_start_identity: "99991:1".into(),
+            exec_generation: 0,
+            protocol_json: "{}".into(),
+            writer_epoch: 1,
+            health: "healthy".into(),
+            tx_id: None,
+            updated_at: now - 100,
+        })
+        .unwrap();
+    engine
+        .journal()
+        .upsert_component_instance(&ComponentInstanceRow {
+            role: ComponentId::Cored,
+            release_id: Some(ver21.id()),
+            bootstrap_id: None,
+            component_hash: "cafebabe".repeat(8),
+            build_id: "legacy-cored".into(),
+            pid: 99992,
+            pid_start_identity: "99992:1".into(),
+            exec_generation: 0,
+            protocol_json: "{}".into(),
+            writer_epoch: 1,
+            health: "healthy".into(),
+            tx_id: None,
+            updated_at: now - 100,
+        })
+        .unwrap();
+    engine
+        .journal()
+        .retain_two_process_component_instances()
+        .unwrap();
+
+    engine
+        .journal()
+        .upsert_component_instance(&ComponentInstanceRow {
+            role: ComponentId::Shell,
+            release_id: Some(ver22.id()),
+            bootstrap_id: None,
+            component_hash: b22_shell_hash,
+            build_id: "app-0.1.10-b22".into(),
+            pid: std::process::id(),
+            pid_start_identity: current_pid_start_identity(),
+            exec_generation: 0,
+            protocol_json: "{\"control\":[1,1],\"mux\":[1,1]}".into(),
+            writer_epoch: 1,
+            health: "healthy".into(),
+            tx_id: None,
+            updated_at: now,
+        })
+        .unwrap();
+    engine
+        .journal()
+        .upsert_component_instance(&ComponentInstanceRow {
+            role: ComponentId::Muxd,
+            release_id: Some(ver21.id()),
+            bootstrap_id: None,
+            component_hash: b21_mux_hash,
+            build_id: "muxd-0.1.10-b21".into(),
+            pid: std::process::id(),
+            pid_start_identity: current_pid_start_identity(),
+            exec_generation: 0,
+            protocol_json: format!("{{\"mux\":[{MUX_PROTOCOL_VERSION},{MUX_PROTOCOL_VERSION}]}}"),
+            writer_epoch: 0,
+            health: "healthy".into(),
+            tx_id: None,
+            updated_at: now,
+        })
+        .unwrap();
+
+    // Seed P02 scenario:
+    // - `apply-legacy-21` stuck at `awaiting_shell_restart / committed` for Build 21
+    // - `local-old-22` stuck at `waiting_safe / waiting` for Build 22
+    // - `local-wait-23` stuck at `waiting_safe / waiting` for Build 23 (mouse drag)
+    // - `apply-win-23` completes Build 23 (`installed_next_launch`, same code FP as Build 22)
+    // - `chk-periodic` runs later (`UpdateOperation::Check`) and MUST NOT break parity!
+    for att in [
+        AttemptRow {
+            tx_id: "apply-legacy-21".into(),
+            target_release_id: Some(ver21.id()),
+            source_runtime_set_id: None,
+            operation: UpdateOperation::Apply,
+            phase: UpdatePhase::AwaitingShellRestart,
+            status: AttemptStatus::Committed,
+            retry_after: None,
+            created_at: now - 50,
+            updated_at: now - 50,
+            error_code: None,
+            error_context: None,
+            cleanup_pending: false,
+        },
+        AttemptRow {
+            tx_id: "local-old-22".into(),
+            target_release_id: Some(ver22.id()),
+            source_runtime_set_id: None,
+            operation: UpdateOperation::ImportLocal,
+            phase: UpdatePhase::WaitingSafe,
+            status: AttemptStatus::Waiting,
+            retry_after: None,
+            created_at: now - 30,
+            updated_at: now - 30,
+            error_code: None,
+            error_context: Some("active modal".into()),
+            cleanup_pending: false,
+        },
+        AttemptRow {
+            tx_id: "local-wait-23".into(),
+            target_release_id: Some(ver23.id()),
+            source_runtime_set_id: None,
+            operation: UpdateOperation::ImportLocal,
+            phase: UpdatePhase::WaitingSafe,
+            status: AttemptStatus::Waiting,
+            retry_after: None,
+            created_at: now - 4,
+            updated_at: now - 4,
+            error_code: None,
+            error_context: Some("mouse drag gesture in progress".into()),
+            cleanup_pending: false,
+        },
+    ] {
+        engine.journal().save_attempt(&att).unwrap();
+    }
+
+    // `find_resumable_waiting_attempt` MUST find `local-wait-23` for Build 23!
+    let resumable = engine
+        .journal()
+        .find_resumable_waiting_attempt(ver23.id())
+        .unwrap()
+        .expect("must find waiting attempt for Build 23");
+    assert_eq!(resumable.tx_id, "local-wait-23");
+
+    // Simulate `apply-win-23` finishing Build 23 in-place (`App` stays on Build 22, `muxd` on Build 21,
+    // disk installed = Build 23, code_compatible = Build 23, desired = Build 23).
+    let note = "已安装 v0.1.10 (build 23)，当前运行代码一致，下次启动生效";
+    engine
+        .journal()
+        .save_attempt(&AttemptRow {
+            tx_id: "apply-win-23".into(),
+            target_release_id: Some(ver23.id()),
+            source_runtime_set_id: None,
+            operation: UpdateOperation::Apply,
+            phase: UpdatePhase::FullyApplied,
+            status: AttemptStatus::Completed,
+            retry_after: None,
+            created_at: now,
+            updated_at: now,
+            error_code: None,
+            error_context: Some(note.into()),
+            cleanup_pending: false,
+        })
+        .unwrap();
+
+    let mut dep = engine.journal().load_deployment().unwrap();
+    let rt_set = RuntimeSetRecord {
+        set_id: format!("set-{}", ver22.id().to_hex()),
+        shell_release: Some(ver22.id().to_hex()),
+        worker_release: None,
+        muxd_release: Some(ver21.id().to_hex()),
+        cored_release: None,
+        hook_release: Some(ver22.id().to_hex()),
+        verified_healthy_at: Some(now),
+    };
+    dep.current_runtime_set = Some(rt_set.clone());
+    dep.last_known_good_set = Some(rt_set);
+    dep.desired_release_id = Some(ver23.id());
+    dep.pending_shell_release_id = None;
+    dep.status_meta.has_managed_disk_bundle = true;
+    dep.status_meta.shell_code_matched_release_id = Some(ver23.id());
+    dep.installed_bundle_identity = Some(InstalledBundleIdentity {
+        path: target_app.to_string_lossy().into_owned(),
+        bundle_id: DEV_BUNDLE_ID.into(),
+        version: "0.1.10".into(),
+        build: 23,
+        tree_sha256: ver23.payload().bundle.tree_sha256.clone(),
+        release_id: Some(ver23.id()),
+        bootstrap_id: None,
+        verified_at: now,
+    });
+    engine.journal().save_deployment(&dep).unwrap();
+    engine.journal().mark_release_healthy(ver22.id(), now).unwrap();
+
+    let converged = engine
+        .journal()
+        .converge_open_attempts_for_applied_release(ver23.id(), Some("apply-win-23"), Some(note))
+        .unwrap();
+    assert!(converged >= 3, "expected all 3 residual open attempts to converge, got {converged}");
+    assert!(
+        engine.journal().list_open_attempts().unwrap().is_empty(),
+        "P02: zero open/waiting attempts may remain after target release applies"
+    );
+    let wait23_after = engine.journal().load_attempt("local-wait-23").unwrap().unwrap();
+    assert_eq!(wait23_after.phase, UpdatePhase::FullyApplied);
+    assert_eq!(wait23_after.status, AttemptStatus::Completed);
+    let old22_after = engine.journal().load_attempt("local-old-22").unwrap().unwrap();
+    assert_eq!(old22_after.status, AttemptStatus::Cancelled);
+    let leg21_after = engine.journal().load_attempt("apply-legacy-21").unwrap().unwrap();
+    assert_eq!(leg21_after.status, AttemptStatus::Completed);
+
+    // Append a periodic background `Check` attempt (even a failed offline check!) and assert
+    // `status` (`snapshot_from_journal_with_target`) and `doctor` (`doctor_report`) STILL agree 100%!
+    engine
+        .journal()
+        .save_attempt(&AttemptRow {
+            tx_id: "chk-offline-poll".into(),
+            target_release_id: None,
+            source_runtime_set_id: None,
+            operation: UpdateOperation::Check,
+            phase: UpdatePhase::Idle,
+            status: AttemptStatus::RetryableFailed,
+            retry_after: Some(now + 60),
+            created_at: now + 5,
+            updated_at: now + 5,
+            error_code: Some("network_unreachable".into()),
+            error_context: Some("offline check".into()),
+            cleanup_pending: false,
+        })
+        .unwrap();
+
+    let snap = engine
+        .snapshot_from_journal_with_target(1, true, Some(&target_app))
+        .unwrap();
+    let doc = engine
+        .doctor_report(Some(&target_app), &UpdateProxy::System, true)
+        .unwrap();
+
+    // P01: `status` == `doctor` parity!
+    assert_eq!(snap.phase, UpdatePhase::FullyApplied);
+    assert_eq!(snap.result, "installed_next_launch");
+    assert_eq!(snap.next_action, "none");
+    assert_eq!(doc["evaluated_status"]["phase"], "fully_applied");
+    assert_eq!(doc["evaluated_status"]["result"], "installed_next_launch");
+    assert_eq!(doc["evaluated_status"]["next_action"], "none");
+    assert_eq!(doc["open_attempts"].as_array().unwrap().len(), 0);
+
+    // P03: All 4 version identities strictly separated + protected from GC!
+    assert_eq!(snap.runtime_components.len(), 2, "must contain only 2-process roles");
+    let app_rt = snap
+        .runtime_components
+        .iter()
+        .find(|c| c.role == "shell")
+        .unwrap();
+    let mux_rt = snap
+        .runtime_components
+        .iter()
+        .find(|c| c.role == "muxd")
+        .unwrap();
+    assert_eq!(app_rt.build, 22);
+    assert_eq!(app_rt.release_id.as_deref(), Some(ver22.id().to_hex().as_str()));
+    assert_eq!(mux_rt.build, 21);
+    assert_eq!(mux_rt.release_id.as_deref(), Some(ver21.id().to_hex().as_str()));
+    assert_eq!(snap.installed_release.as_ref().unwrap().build, 23);
+    assert_eq!(
+        snap.installed_release.as_ref().unwrap().release_id,
+        ver23.id().to_hex()
+    );
+    assert_eq!(snap.code_compatible_release.as_ref().unwrap().build, 23);
+    assert_eq!(snap.desired_release.as_ref().unwrap().build, 23);
+    assert_eq!(doc["version_identities"]["disk_installed"]["build"], 23);
+    assert_eq!(doc["version_identities"]["code_compatible"]["build"], 23);
+    assert_eq!(doc["version_identities"]["target_desired"]["build"], 23);
+
+    // Run GC (`keep_recent_healthy = 1`) and verify ALL referenced versions (21, 22, 23) survive!
+    let _gc = engine.store().gc_unreferenced(engine.journal(), 1).unwrap();
+    assert!(engine.store().release_dir(ver21.id()).is_dir(), "GC must keep running muxd Build 21");
+    assert!(engine.store().release_dir(ver22.id()).is_dir(), "GC must keep running App Build 22");
+    assert!(engine.store().release_dir(ver23.id()).is_dir(), "GC must keep disk/compatible Build 23");
+
+    // Now simulate Build 24 real code-change relay completing (`App` = Build 24, `muxd` = Build 21)!
+    let ver24 = stage_rel(&b24_dmg, &b24_env, "prep-24");
+    assert!(Command::new("/usr/bin/ditto")
+        .args([
+            b24_app.to_str().unwrap(),
+            target_app.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let b24_shell_hash = sha256_file_hex(&b24_app.join(ComponentId::Shell.bundle_rel_path())).unwrap();
+    engine
+        .journal()
+        .upsert_component_instance(&ComponentInstanceRow {
+            role: ComponentId::Shell,
+            release_id: Some(ver24.id()),
+            bootstrap_id: None,
+            component_hash: b24_shell_hash,
+            build_id: "app-0.1.10-b24".into(),
+            pid: std::process::id(),
+            pid_start_identity: current_pid_start_identity(),
+            exec_generation: 0,
+            protocol_json: "{\"control\":[1,1],\"mux\":[1,1]}".into(),
+            writer_epoch: 1,
+            health: "healthy".into(),
+            tx_id: Some("relay-24".into()),
+            updated_at: now + 10,
+        })
+        .unwrap();
+    let mut dep24 = engine.journal().load_deployment().unwrap();
+    dep24.desired_release_id = Some(ver24.id());
+    dep24.status_meta.shell_code_matched_release_id = Some(ver24.id());
+    dep24.current_runtime_set = Some(RuntimeSetRecord {
+        set_id: format!("set-{}", ver24.id().to_hex()),
+        shell_release: Some(ver24.id().to_hex()),
+        worker_release: None,
+        muxd_release: Some(ver21.id().to_hex()),
+        cored_release: None,
+        hook_release: Some(ver24.id().to_hex()),
+        verified_healthy_at: Some(now + 10),
+    });
+    dep24.installed_bundle_identity = Some(InstalledBundleIdentity {
+        path: target_app.to_string_lossy().into_owned(),
+        bundle_id: DEV_BUNDLE_ID.into(),
+        version: "0.1.10".into(),
+        build: 24,
+        tree_sha256: ver24.payload().bundle.tree_sha256.clone(),
+        release_id: Some(ver24.id()),
+        bootstrap_id: None,
+        verified_at: now + 10,
+    });
+    engine.journal().save_deployment(&dep24).unwrap();
+    let snap24 = engine
+        .snapshot_from_journal_with_target(2, true, Some(&target_app))
+        .unwrap();
+    let doc24 = engine
+        .doctor_report(Some(&target_app), &UpdateProxy::System, true)
+        .unwrap();
+    assert_eq!(snap24.phase, UpdatePhase::FullyApplied);
+    assert_eq!(snap24.result, "fully_applied");
+    assert_eq!(doc24["evaluated_status"]["phase"], "fully_applied");
+    assert_eq!(doc24["evaluated_status"]["result"], "fully_applied");
+
+    // P04: Corrupt 1 byte inside an un-resigned copy of `SnailDock Dev.app/Contents/MacOS/snaildock`
+    // and assert `spawn_standby_relay_candidate_app` rejects it cleanly BEFORE `execve` (zero SIGKILL crash!).
+    let corrupt_app = dir.join("Corrupt/SnailDock Dev.app");
+    fs::create_dir_all(corrupt_app.parent().unwrap()).unwrap();
+    assert!(Command::new("/usr/bin/ditto")
+        .args([
+            b24_app.to_str().unwrap(),
+            corrupt_app.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let corrupt_exe = corrupt_app.join(ComponentId::Shell.bundle_rel_path());
+    let mut bad_bytes = fs::read(&corrupt_exe).unwrap();
+    // Mutate the embedded code-FP marker without re-signing so Mach-O code signature becomes invalid.
+    const MARK: &[u8] = b"@@SNAILDOCK_SHELL_CODE_FP_V1:";
+    let pos = bad_bytes
+        .windows(MARK.len())
+        .position(|w| w == MARK)
+        .expect("marker present");
+    bad_bytes[pos + MARK.len()] ^= 0x01;
+    write_macho_fresh_inode(&corrupt_exe, &bad_bytes);
+
+    let spawn_err = spawn_standby_relay_candidate_app(
+        &corrupt_app,
+        &dir.join("unused-relay.sock"),
+        "tx-bad-codesign",
+        "nonce-bad",
+        HandoffRelayMode::Windowed,
+        true,
+    )
+    .expect_err("must refuse to exec standby candidate with invalid Mach-O code signature");
+    let err_msg = format!("{spawn_err:#}");
+    assert!(
+        err_msg.contains("invalid macOS code signature"),
+        "unexpected error message: {err_msg}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
