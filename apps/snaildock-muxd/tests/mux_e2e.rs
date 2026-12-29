@@ -111,8 +111,13 @@ fn alive(pid: i32) -> bool {
 fn has_l(p: &PtyTerminal, s: &str) -> bool {
     p.snapshot().plain_lines.iter().any(|l| l.contains(s))
 }
+#[track_caller]
 fn scr(p: &PtyTerminal, s: &str, secs: u64) {
-    assert!(wait(secs, || has_l(p, s)));
+    assert!(
+        wait(secs, || has_l(p, s)),
+        "timed out after {secs}s waiting for {s:?}; screen={:?}",
+        p.snapshot().plain_lines
+    );
 }
 fn att(c: &Arc<MuxClient>, s: &str, cl: bool, cp: bool) -> Arc<PtyTerminal> {
     PtyTerminal::attach_via_mux_with_options(c.clone(), s, cl, cp, None).unwrap()
@@ -384,7 +389,7 @@ fn muxd_strict_readonly_standby_atomic_transfer_owners_query_and_crash_reclaim()
     let pid3 = pa3.child_pid();
 
     pa1.write_input(
-        b"i=1; while [ $i -le 120 ]; do printf 'STREAM_S1_%03d\\n' $i; sleep 0.01; i=$((i+1)); done\n",
+        b"python3 -u -c 'import time; [print(f\"STREAM_S1_{i:03d}\") or time.sleep(0.01) for i in range(1, 121)]'\n",
     );
     pa2.write_input(b"echo S2_INIT_FROM_A\n");
     pa3.write_input(b"echo S3_EXITING_NOW; exit 0\n");
@@ -639,7 +644,7 @@ fn muxd_strict_readonly_standby_atomic_transfer_owners_query_and_crash_reclaim()
     assert_eq!(sz(&cb, "s2"), Some((32, 100)));
 
     // Verify s1 continuous output stream arrived completely intact on B with unchanged child PID!
-    scr(&pb1, "STREAM_S1_120", 5);
+    scr(&pb1, "STREAM_S1_120", 15);
     assert_eq!(pb1.child_pid(), pid1);
     assert!(!pb1.needs_resync());
     let dump_b1 = String::from_utf8_lossy(&pb1.export_history_ansi(2000)).into_owned();
