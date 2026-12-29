@@ -192,18 +192,12 @@ fn adhoc_sign_app(app: &Path, bundle_id: &str, hook_id_override: Option<&str>) {
 
 fn create_real_udzo_dmg(stage_dir: &Path, dmg_out: &Path, vol_name: &str) {
     let _ = fs::remove_file(dmg_out);
-    let out = Command::new("/usr/bin/hdiutil")
-        .args([
-            "create",
-            "-volname",
-            vol_name,
-            "-srcfolder",
-            stage_dir.to_str().unwrap(),
-            "-ov",
-            "-format",
-            "UDZO",
-            dmg_out.to_str().unwrap(),
-        ])
+    let out = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/create_dmg.py"))
+        .arg(vol_name)
+        .arg(stage_dir)
+        .arg("UDZO")
+        .arg(dmg_out)
         .output()
         .expect("invoke hdiutil create");
     assert!(
@@ -2574,18 +2568,12 @@ fn stage05_verify_isolated_upgrade_executes_ab_online_discovery_staging_and_roll
         symlink("/Applications", dmg_stage.join("Applications")).unwrap();
         let dmg_name = format!("SnailDock-Dev-{ver}-{build}-macos-arm64.dmg");
         let dmg_path = rel_dir.join(&dmg_name);
-        let hdi_out = Command::new("/usr/bin/hdiutil")
-            .args([
-                "create",
-                "-volname",
-                "SnailDock Dev",
-                "-srcfolder",
-                dmg_stage.to_str().unwrap(),
-                "-ov",
-                "-format",
-                "ULFO",
-                dmg_path.to_str().unwrap(),
-            ])
+        let hdi_out = Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/create_dmg.py"))
+            .arg("SnailDock Dev")
+            .arg(&dmg_stage)
+            .arg("ULFO")
+            .arg(&dmg_path)
             .output()
             .unwrap();
         assert!(
@@ -2742,8 +2730,11 @@ fn stage05_verify_isolated_upgrade_executes_ab_online_discovery_staging_and_roll
         .output()
         .unwrap();
     assert!(
-        !out_rb.status.success(),
-        "candidate BootReady failure + LKG rollback MUST exit non-zero to block publishing a broken candidate!"
+        out_rb.status.code() == Some(2) && rep_rb.is_file(),
+        "expected injected boot failure with rollback report, got {}\nstdout: {}\nstderr: {}",
+        out_rb.status,
+        String::from_utf8_lossy(&out_rb.stdout),
+        String::from_utf8_lossy(&out_rb.stderr)
     );
     let rep_rb_v: serde_json::Value = serde_json::from_slice(&fs::read(&rep_rb).unwrap()).unwrap();
     assert_eq!(

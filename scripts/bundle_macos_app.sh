@@ -591,12 +591,7 @@ rm -rf "${DMG_STAGE}" "${DMG_PATH}"
 mkdir -p "${DMG_STAGE}"
 /usr/bin/ditto "${APP_BUNDLE}" "${DMG_STAGE}/${APP_NAME}.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
-/usr/bin/hdiutil create \
-  -volname "${APP_NAME}" \
-  -srcfolder "${DMG_STAGE}" \
-  -ov \
-  -format UDZO \
-  "${DMG_PATH}" >/dev/null
+python3 "${ROOT_DIR}/scripts/create_dmg.py" "${APP_NAME}" "${DMG_STAGE}" UDZO "${DMG_PATH}" >/dev/null
 rm -rf "${DMG_STAGE}"
 
 if [[ "${CODESIGN_ID}" != "-" ]]; then

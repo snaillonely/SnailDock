@@ -237,18 +237,12 @@ fn assemble_3comp_dev_app_and_dmg(
     symlink("/Applications", dmg_stage.join("Applications")).unwrap();
 
     let dmg_path = work_dir.join(format!("SnailDock-Dev-{ver}-{build}-macos-arm64.dmg"));
-    let hdi = Command::new("/usr/bin/hdiutil")
-        .args([
-            "create",
-            "-volname",
-            "SnailDock Dev",
-            "-srcfolder",
-            dmg_stage.to_str().unwrap(),
-            "-ov",
-            "-format",
-            "UDRO",
-            dmg_path.to_str().unwrap(),
-        ])
+    let hdi = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/create_dmg.py"))
+        .arg("SnailDock Dev")
+        .arg(&dmg_stage)
+        .arg("UDRO")
+        .arg(&dmg_path)
         .output()
         .unwrap();
     assert!(

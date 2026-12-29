@@ -1501,8 +1501,14 @@ PY
       exit 1
     fi
     FEED1_PORT="$(cat "${FEED1_PORT_FILE}")"
-    ONLINE_CHK_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED1_PORT}" run_candidate_scrubbed "${VERIFY_BIN}" update check --data-dir "${READBACK_DATA_DIR}" --shell-ctl-socket "${READBACK_SOCK}" --json)"
-    ONLINE_PREP_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED1_PORT}" run_candidate_scrubbed "${VERIFY_BIN}" update prepare --data-dir "${READBACK_DATA_DIR}" --shell-ctl-socket "${READBACK_SOCK}" --json)"
+    ONLINE_CHK_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED1_PORT}" run_candidate_scrubbed "${VERIFY_BIN}" update check --data-dir "${READBACK_DATA_DIR}" --shell-ctl-socket "${READBACK_SOCK}" --json)" || {
+      echo "Error: ONLINE_CHK_JSON request failed: $ONLINE_CHK_JSON" >&2
+      exit 1
+    }
+    ONLINE_PREP_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED1_PORT}" run_candidate_scrubbed "${VERIFY_BIN}" update prepare --data-dir "${READBACK_DATA_DIR}" --shell-ctl-socket "${READBACK_SOCK}" --json)" || {
+      echo "Error: ONLINE_PREP_JSON request failed: $ONLINE_PREP_JSON" >&2
+      exit 1
+    }
     kill "${FEED1_PID}" >/dev/null 2>&1 || true
     wait "${FEED1_PID}" 2>/dev/null || true
     FEED1_PID=""
@@ -1606,10 +1612,11 @@ PY
     BASE_VER="0.0.${BASE_BUILD}"
 
     # Build two genuinely distinct Mach-O bundles (App A & App B) from the current build's 3 binaries.
-    AB_META_JSON="$(python3 - "${EXTRACTED_APP}" "${VERIFY_BIN}" "${AB_ROOT}" "${AB_BUNDLE_ID}" "${AB_KEY_ID}" "${AB_PRIV_KEY}" "${BASE_VER}" "${BASE_BUILD}" "${CAND_VER}" "${CAND_TEST_BUILD}" "${CAND_COMMIT}" <<'PY'
+    AB_META_JSON="$(python3 - "${ROOT_DIR}/scripts/create_dmg.py" "${EXTRACTED_APP}" "${VERIFY_BIN}" "${AB_ROOT}" "${AB_BUNDLE_ID}" "${AB_KEY_ID}" "${AB_PRIV_KEY}" "${BASE_VER}" "${BASE_BUILD}" "${CAND_VER}" "${CAND_TEST_BUILD}" "${CAND_COMMIT}" <<'PY'
 import json, os, pathlib, plistlib, shutil, subprocess, sys
 
 (
+    create_dmg,
     src_app_s,
     verify_bin,
     ab_root_s,
@@ -1693,7 +1700,8 @@ def make_pkg(label: str, ver: str, build: int, commit: str):
     os.symlink("/Applications", stage_dir / "Applications")
     dmg_name = f"SnailDock-Gate-{ver}-{build}-macos-arm64.dmg"
     dmg_path = pkg_dir / dmg_name
-    subprocess.run(["/usr/bin/hdiutil", "create", "-volname", "SnailDock Gate", "-srcfolder", str(stage_dir), "-ov", "-format", "ULFO", str(dmg_path)], check=True, capture_output=True)
+    subprocess.run([sys.executable, create_dmg, "SnailDock Gate", str(stage_dir), "ULFO", str(dmg_path)],
+                   check=True, stdout=subprocess.DEVNULL)
     shutil.rmtree(stage_dir)
     env_path = pkg_dir / "snaildock-release.json"
     out = subprocess.check_output([
@@ -1770,8 +1778,14 @@ PY
     FEED2_PID="${LAST_FEED_PID}"
     FEED2_PORT="$(cat "${FEED2_PORT_FILE}")"
 
-    AB_CHK_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED2_PORT}" run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update check --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)"
-    AB_PREP_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED2_PORT}" run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update prepare --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)"
+    AB_CHK_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED2_PORT}" run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update check --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)" || {
+      echo "Error: AB_CHK_JSON request failed: $AB_CHK_JSON" >&2
+      exit 1
+    }
+    AB_PREP_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED2_PORT}" run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update prepare --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)" || {
+      echo "Error: AB_PREP_JSON request failed: $AB_PREP_JSON" >&2
+      exit 1
+    }
     set +e
     AB_APPLY_JSON="$(run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update apply --no-launch --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)"
     AB_APPLY_RC=$?
@@ -1820,9 +1834,15 @@ with open(dst_p, "w", encoding="utf-8") as f:
     json.dump(prof, f, indent=2)
 os.chmod(dst_p, 0o600)
 PY
-    set +e
-    run_candidate_scrubbed "${VERIFY_BIN}" update import-local "${A_DMG}" "${A_ENV}" --no-launch --data-dir "${RB_DATA_DIR}" --shell-ctl-socket "${RB_SOCK}" --json >/dev/null
-    set -e
+    import_rollback_fixture() {
+      local result rc=0
+      result="$(run_candidate_scrubbed "${VERIFY_BIN}" update import-local "$1" "$2" --no-launch --data-dir "${RB_DATA_DIR}" --shell-ctl-socket "${RB_SOCK}" --json)" || rc=$?
+      if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+        echo "Error: rollback fixture import failed ($rc) for $1: $result" >&2
+        return 1
+      fi
+    }
+    import_rollback_fixture "${A_DMG}" "${A_ENV}"
     # Confirm App A as healthy baseline in RB ledger by retiring its initial bootstrap pending_install_json,
     # then apply App B and run `snaildock update rollback` to verify 1-time bounded LKG rollback + loop prevention!
     B_DMG="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["b"]["dmg_path"])' "${AB_META_JSON}")"
@@ -1856,9 +1876,7 @@ conn.execute(
 conn.commit()
 conn.close()
 PY
-    set +e
-    run_candidate_scrubbed "${VERIFY_BIN}" update import-local "${B_DMG}" "${B_ENV}" --no-launch --data-dir "${RB_DATA_DIR}" --shell-ctl-socket "${RB_SOCK}" --json >/dev/null
-    set -e
+    import_rollback_fixture "${B_DMG}" "${B_ENV}"
     RB_TX_ID="$(python3 - "${RB_DATA_DIR}/update-v2/state.db" <<'PY'
 import json, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
