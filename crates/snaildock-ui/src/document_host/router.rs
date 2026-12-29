@@ -473,7 +473,8 @@ impl DocumentWorkbench {
 
     pub fn is_writable(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.lock().can_edit())
-            && !snaildock_runtime::is_tier2_shadow_readonly()
+            && !snaildock_runtime::is_standby_relay_mode()
+            && !snaildock_storage::is_storage_standby_readonly()
     }
 
     pub fn current_text_string(&self) -> String {

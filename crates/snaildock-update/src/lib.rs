@@ -10,12 +10,13 @@ pub mod transport;
 pub mod trust;
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use snaildock_domain::{
-    ComponentRuntimeDto, DeferredComponentDto, ReleaseSummaryDto, UpdateErrorDto, UpdatePhase,
+    ComponentRuntimeDto, ReleaseSummaryDto, UpdateErrorDto, UpdateOperation, UpdatePhase,
     UpdateSnapshotDto,
 };
 
@@ -25,43 +26,44 @@ pub use bundle::{
 };
 pub use contract::{
     compare_dotted_version, compute_bundle_tree_seal, decode_hex_32, encode_hex_lower,
-    extract_shell_code_fingerprint, parse_json_strict_no_duplicate_keys, parse_release_envelope,
-    sha256_bytes_hex, sha256_file_bytes, sha256_file_hex, validate_internal_relative_symlink,
+    extract_app_code_fingerprint, extract_muxd_code_fingerprint,
+    parse_json_strict_no_duplicate_keys, parse_release_envelope, sha256_bytes_hex,
+    sha256_file_bytes, sha256_file_hex, validate_internal_relative_symlink,
     validate_sha256_hex_strict, ArchiveSpec, BundleSpec, BundleTreeSeal, ComponentId,
     ComponentSpec, EnvelopeSignature, ProtocolRange, ReleaseChannel, ReleaseEnvelope, ReleaseId,
-    ReleasePayload, DEV_BUNDLE_ID, ENVELOPE_FORMAT_V1, MAX_ARCHIVE_BYTES, MAX_BUNDLE_ENTRY_COUNT,
-    MAX_BUNDLE_TOTAL_BYTES, MAX_ENVELOPE_BYTES, MIN_EXTRA_FREE_SPACE_BYTES, PRODUCT_NAME,
-    RELEASE_ENVELOPE_ASSET_NAME, RELEASE_SIGNING_DOMAIN_V1, SHELL_CODE_FP_MARKER_PREFIX,
-    SHELL_CODE_FP_MARKER_SUFFIX, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
+    ReleasePayload, APP_CODE_FP_MARKER_PREFIX, CODE_FP_MARKER_SUFFIX, DEV_BUNDLE_ID,
+    ENVELOPE_FORMAT_V2, MAX_ARCHIVE_BYTES, MAX_BUNDLE_ENTRY_COUNT, MAX_BUNDLE_TOTAL_BYTES,
+    MAX_ENVELOPE_BYTES, MIN_EXTRA_FREE_SPACE_BYTES, MUXD_CODE_FP_MARKER_PREFIX, PRODUCT_NAME,
+    RELEASE_ENVELOPE_ASSET_NAME, RELEASE_SIGNING_DOMAIN_V2, STABLE_BUNDLE_ID,
+    UPDATE_ENGINE_SCHEMA_V2, UPDATE_LEDGER_SUBDIR,
 };
 pub use errors::{ErrorStage, QuarantinePolicy, UpdateError, UpdateErrorCode, UpdateResult};
 pub use install::{
     attempt_bounded_rollback_to_backup, bind_restart_tx_to_synced_install_intent,
-    current_pid_start_identity, execute_install_request, has_verified_boot_receipt,
-    inspect_target_install_artifacts, is_app_translocated, is_controlled_install_artifact_path,
-    is_target_parent_writable, read_pid_start_identity, reconcile_interrupted_install,
-    record_relaunch_boot_verification_failure, revoke_linked_restart_tx_from_install_intent,
-    rollback_installed_bundle_to_backup, verify_and_confirm_boot_ready,
-    wait_for_process_exit_by_identity, BootReadyOutcome, BootVerificationEvidence,
-    DurableInstallIntent, InstallArtifactEntry, InstallFaultPoint, InstallIntentState, InstallMode,
-    InstallOutcome, InstallReconciliation, InstallRequest, InstallerReadyAck,
+    clear_pending_install_intent, current_pid_start_identity, execute_install_request,
+    has_verified_boot_receipt, inspect_target_install_artifacts, is_app_translocated,
+    is_controlled_install_artifact_path, is_target_parent_writable, read_pid_start_identity,
+    reconcile_interrupted_install, record_relaunch_boot_verification_failure,
+    revoke_linked_restart_tx_from_install_intent, rollback_installed_bundle_to_backup,
+    save_pending_install_intent, verify_and_confirm_boot_ready, wait_for_process_exit_by_identity,
+    BootReadyOutcome, BootVerificationEvidence, DurableInstallIntent, InstallArtifactEntry,
+    InstallFaultPoint, InstallIntentState, InstallOutcome, InstallReconciliation, InstallRequest,
     LinkedRestartAuthorization, ReplacedUnconfirmedSnapshot, SupersededInstallRecord,
     TargetInstallArtifactDiagnostics,
 };
 pub use journal::{
     is_lease_live_at, AttemptRow, AttemptStatus, BootReceiptRow, BootstrapAnchor,
     ComponentInstanceRow, DeploymentRecord, DeploymentStatusMeta, GcJournalSnapshot,
-    InstallRecoveryStateRow, InstalledBundleIdentity, JournalFaultHook, JournalFaultPoint,
-    LeaseGuard, LeaseRow, QuarantineRow, RuntimeCommitBatch, RuntimeSetRecord, StepRow,
-    StoredReleaseRow, StoredReleaseState, UpdateJournal, DEFAULT_LEASE_TTL_SECS,
+    InstallRecoveryStateRow, InstalledBundleIdentity, LeaseGuard, LeaseRow, QuarantineRow,
+    RuntimeSetRecord, StoredReleaseRow, StoredReleaseState, UpdateJournal, DEFAULT_LEASE_TTL_SECS,
     JOURNAL_SCHEMA_VERSION,
 };
 pub use planner::{
-    check_hot_activity_deferral, check_shell_restart_safepoint, evaluate_deployment_outcome,
-    plan_activation, plan_activation_with_shell_fp, shell_code_matches, ActivationPlan,
-    ActivationStep, ActivityInventory, DeferredComponentReason, DeploymentStatusInput,
-    DiskInventory, EvaluatedDeploymentStatus, LiveComponentInventory, PlanOptions,
-    RollbackSetSpec, RuntimeInventory, SessionPreservationContract,
+    check_interaction_deferral, check_relay_safepoint, component_code_matches,
+    evaluate_deployment_outcome, plan_activation, plan_activation_with_fingerprints,
+    ActivationPlan, ActivityInventory, DeploymentStatusInput, DiskInventory,
+    EvaluatedDeploymentStatus, LiveComponentInventory, MuxdProbeState, PlanOptions,
+    RuntimeInventory,
 };
 pub use source::{
     validate_github_repo_slug, CandidateArchiveLocation, GitHubReleaseSource, LocalFileSource,
@@ -90,7 +92,6 @@ pub use trust::{
 pub struct UpdatePolicy {
     pub auto_check: bool,
     pub auto_install: bool,
-    pub allow_background_shell_restart: bool,
     pub check_interval_secs: u64,
     pub keep_recent_healthy_releases: usize,
 }
@@ -100,44 +101,10 @@ impl Default for UpdatePolicy {
         Self {
             auto_check: true,
             auto_install: false,
-            allow_background_shell_restart: true,
             check_interval_secs: 600,
             keep_recent_healthy_releases: 2,
         }
     }
-}
-
-/// Live runtime probe for a single component used during startup recovery to reconcile
-/// open step intents against ground-truth OS/RPC state (R02, Doc 07 §11.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObservedStepProbe {
-    pub role: ComponentId,
-    pub pid: Option<u32>,
-    pub pid_start_identity: Option<String>,
-    pub component_hash: Option<String>,
-    pub build_id: Option<String>,
-    pub exec_generation: Option<u64>,
-    pub writer_epoch: Option<u64>,
-    pub last_tx_id: Option<String>,
-    pub healthy: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepRecoveryDisposition {
-    AlreadyRecorded,
-    NotExecuted { reason: String },
-    ExecutedUnrecordedBackfilled { reason: String },
-    CommittedCleanupRetried { reason: String },
-    AmbiguousRecoveryRequired { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepRecoveryDecision {
-    pub tx_id: String,
-    pub step_no: u32,
-    pub step_kind: String,
-    pub disposition: StepRecoveryDisposition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +120,6 @@ pub enum AttemptRecoveryOutcome {
 pub struct AttemptRecoveryRecord {
     pub tx_id: String,
     pub outcome: AttemptRecoveryOutcome,
-    pub steps: Vec<StepRecoveryDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,7 +132,7 @@ pub struct RecoveryPlan {
     pub summary: String,
 }
 
-/// Cryptographically proven origin of a measured running/installed component binary (R07).
+/// Cryptographically proven origin of a measured running/installed component binary (`App`, `Muxd`, `Hook`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedComponentProvenance {
     pub release_id: Option<ReleaseId>,
@@ -175,17 +141,11 @@ pub struct ResolvedComponentProvenance {
     pub build: u64,
     pub build_id: String,
     pub protocols: BTreeMap<String, ProtocolRange>,
-    pub activation_epoch: Option<u32>,
     pub handoff_read: Option<ProtocolRange>,
     pub handoff_write: Option<u32>,
-    pub db_read: Option<ProtocolRange>,
-    pub db_write: Option<u32>,
 }
 
-/// Unified Rust Update Engine facade (Doc 07 §2.2).
-///
-/// Decouples software delivery (discover, download, verify, stage, durable ledger, disk install)
-/// from runtime activation (owned exclusively by Tier 1 Shell's `UpgradeCoordinator`).
+/// Unified 2-process (`App + muxd`) Update Engine facade.
 pub struct UpdateEngine {
     data_dir: PathBuf,
     trust: TrustRoot,
@@ -236,7 +196,7 @@ impl UpdateEngine {
         self.store.try_acquire_engine_lock()
     }
 
-    /// First-boot import of the running signed `.app` bundle as a `BootstrapAnchor` (Doc 07 §6).
+    /// First-boot import of the running signed `.app` bundle as a `BootstrapAnchor`.
     /// Never impersonates a remote `VerifiedRelease` and never advances remote high-water build.
     pub fn import_bootstrap_anchor(&self, app_bundle: &Path) -> UpdateResult<BootstrapAnchor> {
         let check = self
@@ -286,8 +246,8 @@ impl UpdateEngine {
         Ok(anchor)
     }
 
-    /// Discover a cryptographically verified candidate from `source`, enforcing anti-downgrade
-    /// high-water monotonicity and security digest quarantines (Doc 07 §5.1).
+    /// Discover a cryptographically verified 3-component candidate from `source`, enforcing
+    /// anti-downgrade high-water monotonicity and security digest quarantines.
     pub fn discover(
         &self,
         source: &dyn ReleaseSource,
@@ -324,8 +284,7 @@ impl UpdateEngine {
     }
 
     /// Download/import, verify archive SHA-256 & size, extract read-only DMG, verify Apple signature
-    /// + Team ID + notarization + 5 component hashes + bundle tree seal, and stage into content-addressed
-    /// `ReleaseStore` (Doc 07 §5.2, §5.3).
+    /// + Team ID + notarization + 3 component hashes + bundle tree seal, and stage into `ReleaseStore`.
     pub fn prepare(
         &self,
         source: &dyn ReleaseSource,
@@ -349,8 +308,6 @@ impl UpdateEngine {
             payload.bundle.total_file_bytes,
         )?;
 
-        // Atomically acquire `PID + start_identity` download/prepare leases covering BOTH candidate
-        // ReleaseId AND archive digest BEFORE reading cache, downloading, or staging (R09).
         let _prep_leases = self.journal.acquire_source_and_candidate_leases_atomic(
             tx_id,
             Some(candidate.release_id),
@@ -359,7 +316,6 @@ impl UpdateEngine {
             "download",
         )?;
 
-        // Fast path: already verified & staged in ReleaseStore (0 network bytes!).
         if let Ok(existing) = self.open_verified(candidate.release_id) {
             on_progress(DownloadProgress {
                 downloaded_bytes: payload.archive.size,
@@ -383,13 +339,10 @@ impl UpdateEngine {
                     UpdateErrorCode::HashMismatch | UpdateErrorCode::SizeMismatch
                 ) =>
             {
-                // R11 Digest-Mismatch Boundary:
-                // 1. Ensure bad `.part`/`.meta` for this archive sha are deleted (never mix old bytes!).
                 let bad_sha = &candidate.payload().archive.sha256;
-                let _ = std::fs::remove_file(self.store.downloads_dir().join(format!("{bad_sha}.part")));
-                let _ = std::fs::remove_file(self.store.downloads_dir().join(format!("{bad_sha}.meta")));
+                let _ = fs::remove_file(self.store.downloads_dir().join(format!("{bad_sha}.part")));
+                let _ = fs::remove_file(self.store.downloads_dir().join(format!("{bad_sha}.meta")));
 
-                // 2. Re-discover and cryptographically re-verify the envelope BEFORE retrying!
                 let fresh_opt = self.discover(source, cancel)?;
                 let Some(fresh) = fresh_opt else {
                     let _ = self.journal.record_quarantine(
@@ -402,8 +355,6 @@ impl UpdateEngine {
                     return Err(first_err);
                 };
 
-                // 3. If remote metadata has moved to a NEW ReleaseId, require explicit replanning
-                //    (NEVER mix old bytes or silently substitute the already-bound target!).
                 if fresh.release_id != candidate.release_id {
                     self.journal.append_audit_event(&serde_json::json!({
                         "ts": chrono::Utc::now().to_rfc3339(),
@@ -423,7 +374,6 @@ impl UpdateEngine {
                     ));
                 }
 
-                // 4. Same verified ReleaseId: perform AT MOST ONE extra clean full download!
                 match source.fetch_archive(
                     &fresh,
                     &self.store.downloads_dir(),
@@ -433,13 +383,12 @@ impl UpdateEngine {
                 ) {
                     Ok(p) => p,
                     Err(second_err) => {
-                        let _ = std::fs::remove_file(
+                        let _ = fs::remove_file(
                             self.store.downloads_dir().join(format!("{bad_sha}.part")),
                         );
-                        let _ = std::fs::remove_file(
+                        let _ = fs::remove_file(
                             self.store.downloads_dir().join(format!("{bad_sha}.meta")),
                         );
-                        // Record bad archive diagnostic keyed by archive digest (NEVER ban valid candidate by version!).
                         let _ = self.journal.record_quarantine(
                             &format!("archive:{bad_sha}"),
                             "archive_digest",
@@ -517,8 +466,7 @@ impl UpdateEngine {
         Ok(staged)
     }
 
-    /// Verify a local `(dmg, envelope)` pair without installing or mutating deployment state
-    /// (`snaildock update verify-local`, Doc 07 §12.2).
+    /// Verify a local `(dmg, envelope)` pair without installing or mutating deployment state.
     pub fn verify_local_pair(
         &self,
         dmg_path: &Path,
@@ -534,7 +482,6 @@ impl UpdateEngine {
             )
         })?;
         let payload = candidate.payload();
-        // Verify archive SHA-256 directly on local file before mounting!
         let actual_sha = sha256_file_hex(dmg_path)?;
         if actual_sha != payload.archive.sha256 {
             return Err(UpdateError::new(
@@ -561,33 +508,33 @@ impl UpdateEngine {
         res
     }
 
-    /// Re-open a stored release and re-verify it from disk before activation or installation.
     pub fn open_verified(&self, id: ReleaseId) -> UpdateResult<VerifiedRelease> {
         self.store
             .open_verified(id, &self.trust, self.adapter.as_ref())
     }
 
-    /// Pure compatibility planning from a verified release + live runtime inventory.
+    /// Pure 2-process upgrade planning extracting both `SNAILDOCK_APP_CODE_FP` and
+    /// `SNAILDOCK_MUXD_CODE_FP` from the verified candidate bundle (`B5`).
     pub fn plan(
         &self,
         release: &VerifiedRelease,
         inventory: &RuntimeInventory,
         opts: PlanOptions,
     ) -> ActivationPlan {
-        let target_shell_fp =
-            extract_shell_code_fingerprint(&release.component_path(ComponentId::Shell));
-        plan_activation_with_shell_fp(
+        let target_app_fp =
+            extract_app_code_fingerprint(&release.component_path(ComponentId::App));
+        let target_muxd_fp =
+            extract_muxd_code_fingerprint(&release.component_path(ComponentId::Muxd));
+        plan_activation_with_fingerprints(
             release.payload(),
             release.id(),
             inventory,
             opts,
-            target_shell_fp.as_deref(),
+            target_app_fp.as_deref(),
+            target_muxd_fp.as_deref(),
         )
     }
 
-    /// Re-open and cryptographically verify a staged release while ATOMICALLY holding a live
-    /// `PID + start_identity` lease on both the candidate and current source runtime set BEFORE
-    /// reading from `ReleaseStore` (eliminates TOCTOU vs concurrent GC; R09).
     pub fn open_verified_with_lease(
         &self,
         id: ReleaseId,
@@ -602,16 +549,9 @@ impl UpdateEngine {
         Ok((verified, guard))
     }
 
-    /// Startup crash recovery — MUST run before any new activation (Doc 07 §11.2, R02).
+    /// Startup crash recovery — reconciles interrupted disk installs, sweeps abandoned staging,
+    /// and converges open attempts under single-writer lock before normal operation.
     pub fn recover(&self) -> UpdateResult<RecoveryPlan> {
-        self.recover_with_probes(&[])
-    }
-
-    /// Startup crash recovery with live OS/RPC probes for open hot-upgrade steps (R02).
-    /// Idempotent: calling twice yields stable recovery decisions and never repeats side-effects.
-    pub fn recover_with_probes(&self, probes: &[ObservedStepProbe]) -> UpdateResult<RecoveryPlan> {
-        // Hold atomic recovery leases on all deployment/open-attempt releases while reconciling (R09);
-        // released automatically before return so clean recovery leaves no lingering leases.
         let open_rows_pre = self.journal.list_open_attempts()?;
         let open_targets: Vec<String> = open_rows_pre
             .iter()
@@ -641,7 +581,7 @@ impl UpdateEngine {
         let mut any_attempt_needs_manual_recovery = false;
 
         for att in open_rows {
-            let rec = self.reconcile_open_attempt(&att, probes)?;
+            let rec = self.reconcile_open_attempt(&att)?;
             if matches!(rec.outcome, AttemptRecoveryOutcome::RecoveryRequired { .. }) {
                 any_attempt_needs_manual_recovery = true;
             }
@@ -649,7 +589,10 @@ impl UpdateEngine {
         }
 
         let needs_manual_recovery = any_attempt_needs_manual_recovery
-            || matches!(install_reconciliation, InstallReconciliation::RecoveryRequired { .. });
+            || matches!(
+                install_reconciliation,
+                InstallReconciliation::RecoveryRequired { .. }
+            );
         let summary = match &install_reconciliation {
             InstallReconciliation::NonePending => {
                 if any_attempt_needs_manual_recovery {
@@ -699,25 +642,29 @@ impl UpdateEngine {
         })
     }
 
-    fn reconcile_open_attempt(
-        &self,
-        att: &AttemptRow,
-        probes: &[ObservedStepProbe],
-    ) -> UpdateResult<AttemptRecoveryRecord> {
-        use snaildock_domain::UpdateOperation;
-
+    fn reconcile_open_attempt(&self, att: &AttemptRow) -> UpdateResult<AttemptRecoveryRecord> {
         let now = chrono::Utc::now().timestamp();
         let dep = self.journal.load_deployment()?;
-        let steps = self.journal.list_steps(&att.tx_id)?;
 
-        // 1. Non-mutating read/stage operations interrupted by restart -> close cleanly.
+        if att.status == AttemptStatus::Recovering || att.phase == UpdatePhase::RecoveryRequired {
+            let reason = att
+                .error_context
+                .clone()
+                .unwrap_or_else(|| "manual recovery required".into());
+            return Ok(AttemptRecoveryRecord {
+                tx_id: att.tx_id.clone(),
+                outcome: AttemptRecoveryOutcome::RecoveryRequired { reason },
+            });
+        }
+
         if matches!(
             att.operation,
             UpdateOperation::Check
                 | UpdateOperation::Prepare
                 | UpdateOperation::ImportLocal
                 | UpdateOperation::Cancel
-        ) {
+        ) && att.status != AttemptStatus::Waiting
+        {
             let mut closed = att.clone();
             closed.phase = UpdatePhase::Idle;
             closed.status = AttemptStatus::RetryableFailed;
@@ -730,574 +677,69 @@ impl UpdateEngine {
             return Ok(AttemptRecoveryRecord {
                 tx_id: att.tx_id.clone(),
                 outcome: AttemptRecoveryOutcome::AbortedBeforeMutation,
-                steps: Vec::new(),
             });
         }
 
-        // 2. Waiting safe-point / awaiting shell restart -> leave stable unless explicitly mutated.
         if att.status == AttemptStatus::Waiting && !att.cleanup_pending {
             return Ok(AttemptRecoveryRecord {
                 tx_id: att.tx_id.clone(),
                 outcome: AttemptRecoveryOutcome::BackfilledAndResumable {
                     next_phase: att.phase,
                 },
-                steps: steps
-                    .into_iter()
-                    .map(|s| StepRecoveryDecision {
-                        tx_id: s.tx_id,
-                        step_no: s.step_no,
-                        step_kind: s.step_kind,
-                        disposition: StepRecoveryDisposition::AlreadyRecorded,
-                    })
-                    .collect(),
             });
         }
 
-        // 3. Already durably committed runtime set -> NEVER roll back or re-exec; retry cleanup only!
-        let runtime_committed_for_tx = dep
-            .current_runtime_set
-            .as_ref()
-            .is_some_and(|set| set.set_id == format!("rt-{}", att.tx_id));
-        if att.status == AttemptStatus::Committed || runtime_committed_for_tx || att.cleanup_pending {
-            let mut decisions = Vec::with_capacity(steps.len());
-            for s in &steps {
-                if s.outcome_json.is_some() {
-                    decisions.push(StepRecoveryDecision {
-                        tx_id: s.tx_id.clone(),
-                        step_no: s.step_no,
-                        step_kind: s.step_kind.clone(),
-                        disposition: StepRecoveryDisposition::AlreadyRecorded,
-                    });
-                } else {
-                    let _ = self.journal.record_step_outcome(
-                        &s.tx_id,
-                        s.step_no,
-                        &serde_json::json!({
-                            "ok": true,
-                            "recovered": "post_commit_cleanup_retried"
-                        }),
-                        None,
-                    );
-                    decisions.push(StepRecoveryDecision {
-                        tx_id: s.tx_id.clone(),
-                        step_no: s.step_no,
-                        step_kind: s.step_kind.clone(),
-                        disposition: StepRecoveryDisposition::CommittedCleanupRetried {
-                            reason: "runtime already durably committed; retried post-commit cleanup only".into(),
-                        },
-                    });
-                }
-            }
+        if att.status == AttemptStatus::Committed || att.cleanup_pending {
             let _ = self.journal.release_leases_for_tx(&att.tx_id);
-            let mut dep_mut = self.journal.load_deployment()?;
+            let mut dep_mut = dep;
             if dep_mut.inflight_tx_id.as_deref() == Some(att.tx_id.as_str()) {
                 dep_mut.inflight_tx_id = None;
                 self.journal.save_deployment(&dep_mut)?;
             }
             let disk_sync_pending = dep_mut.pending_install_json.is_some()
-                || dep_mut.pending_shell_release_id.is_some()
+                || dep_mut.pending_app_release_id.is_some()
                 || att.phase == UpdatePhase::RuntimeCommitted
-                || att.phase == UpdatePhase::AwaitingShellRestart
-                || att.target_release_id.is_some_and(|rid| {
-                    dep_mut
-                        .installed_bundle_identity
-                        .as_ref()
-                        .and_then(|inst| inst.release_id)
-                        != Some(rid)
-                });
-            let mut updated = att.clone();
-            updated.cleanup_pending = false;
-            updated.updated_at = now;
-            if !disk_sync_pending && att.operation != UpdateOperation::RestartShell {
-                updated.phase = UpdatePhase::FullyApplied;
-                updated.status = AttemptStatus::Completed;
+                || att.phase == UpdatePhase::AwaitingShellRestart;
+            if !disk_sync_pending {
+                let mut done = att.clone();
+                done.phase = UpdatePhase::FullyApplied;
+                done.status = AttemptStatus::Completed;
+                done.cleanup_pending = false;
+                done.updated_at = now;
+                self.journal.save_attempt(&done)?;
             }
-            self.journal.save_attempt(&updated)?;
             return Ok(AttemptRecoveryRecord {
                 tx_id: att.tx_id.clone(),
                 outcome: AttemptRecoveryOutcome::CommittedCleanupCompleted { disk_sync_pending },
-                steps: decisions,
-            });
-        }
-
-        // 4. Open `Running` / `Recovering` mutating attempt: probe every step intent in order!
-        let mut decisions = Vec::with_capacity(steps.len());
-        let mut any_ambiguous: Option<String> = None;
-        let mut any_backfilled = false;
-        let mut any_previous_succeeded = false;
-
-        for s in &steps {
-            if let Some(ref outcome_raw) = s.outcome_json {
-                if s.step_kind != "plan"
-                    && serde_json::from_str::<serde_json::Value>(outcome_raw)
-                        .ok()
-                        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-                        == Some(true)
-                {
-                    any_previous_succeeded = true;
-                }
-                decisions.push(StepRecoveryDecision {
-                    tx_id: s.tx_id.clone(),
-                    step_no: s.step_no,
-                    step_kind: s.step_kind.clone(),
-                    disposition: StepRecoveryDisposition::AlreadyRecorded,
-                });
-                continue;
-            }
-
-            let intent: serde_json::Value =
-                serde_json::from_str(&s.intent_json).unwrap_or_default();
-            let disp = match s.step_kind.as_str() {
-                "plan" => {
-                    self.journal.record_step_outcome(
-                        &s.tx_id,
-                        s.step_no,
-                        &serde_json::json!({"ok": false, "recovered": "aborted_before_mutation"}),
-                        None,
-                    )?;
-                    StepRecoveryDisposition::NotExecuted {
-                        reason: "planning step interrupted before runtime mutation".into(),
-                    }
-                }
-                "standby_cleanup" => {
-                    let _ = self.journal.release_leases_for_tx(&s.tx_id);
-                    self.journal.record_step_outcome(
-                        &s.tx_id,
-                        s.step_no,
-                        &serde_json::json!({"ok": true, "recovered": "cleanup_retried"}),
-                        None,
-                    )?;
-                    StepRecoveryDisposition::CommittedCleanupRetried {
-                        reason: "retried post-commit standby/lease cleanup".into(),
-                    }
-                }
-                "handoff_muxd" | "handoff_cored" => {
-                    let role = if s.step_kind == "handoff_muxd" {
-                        ComponentId::Muxd
-                    } else {
-                        ComponentId::Cored
-                    };
-                    self.probe_and_reconcile_daemon_step(att, s, role, &intent, probes, now)?
-                }
-                "cutover_worker" => {
-                    self.probe_and_reconcile_worker_step(att, s, &intent, probes)?
-                }
-                other => StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                    reason: format!("unknown open step kind '{other}' without outcome"),
-                },
-            };
-
-            match &disp {
-                StepRecoveryDisposition::ExecutedUnrecordedBackfilled { .. } => {
-                    any_backfilled = true;
-                }
-                StepRecoveryDisposition::AmbiguousRecoveryRequired { reason } => {
-                    if any_ambiguous.is_none() {
-                        any_ambiguous = Some(reason.clone());
-                    }
-                }
-                _ => {}
-            }
-            decisions.push(StepRecoveryDecision {
-                tx_id: s.tx_id.clone(),
-                step_no: s.step_no,
-                step_kind: s.step_kind.clone(),
-                disposition: disp,
-            });
-        }
-
-        if let Some(reason) = any_ambiguous {
-            let mut failed = att.clone();
-            failed.phase = UpdatePhase::RecoveryRequired;
-            failed.status = AttemptStatus::Recovering;
-            failed.updated_at = now;
-            failed.error_code = Some(UpdateErrorCode::RecoveryRequired.as_str().to_string());
-            failed.error_context = Some(reason.clone());
-            self.journal.save_attempt(&failed)?;
-            return Ok(AttemptRecoveryRecord {
-                tx_id: att.tx_id.clone(),
-                outcome: AttemptRecoveryOutcome::RecoveryRequired { reason },
-                steps: decisions,
             });
         }
 
         let _ = self.journal.release_leases_for_tx(&att.tx_id);
-        let mut dep_mut = self.journal.load_deployment()?;
+        let mut dep_mut = dep;
         if dep_mut.inflight_tx_id.as_deref() == Some(att.tx_id.as_str()) {
             dep_mut.inflight_tx_id = None;
             self.journal.save_deployment(&dep_mut)?;
         }
-
-        if any_backfilled || any_previous_succeeded {
-            // Preserve newly recovered daemon ReleaseId(s) in `current_runtime_set` so GC never
-            // reclaims a slot actively backing a live mixed-generation daemon (R07).
-            if let Ok(instances) = self.journal.list_component_instances() {
-                let mut rt = dep_mut
-                    .current_runtime_set
-                    .clone()
-                    .unwrap_or(RuntimeSetRecord {
-                        set_id: format!("rt-rec-{}", att.tx_id),
-                        shell_release: None,
-                        worker_release: None,
-                        muxd_release: None,
-                        cored_release: None,
-                        hook_release: None,
-                        verified_healthy_at: None,
-                    });
-                let mut changed = false;
-                for ci in &instances {
-                    if let Some(ref_str) = ci
-                        .release_id
-                        .map(|r| r.to_hex())
-                        .or_else(|| ci.bootstrap_id.clone())
-                    {
-                        let slot = match ci.role {
-                            ComponentId::Shell => &mut rt.shell_release,
-                            ComponentId::UiWorker => &mut rt.worker_release,
-                            ComponentId::Muxd => &mut rt.muxd_release,
-                            ComponentId::Cored => &mut rt.cored_release,
-                            ComponentId::Hook => &mut rt.hook_release,
-                        };
-                        if slot.as_deref() != Some(ref_str.as_str()) {
-                            *slot = Some(ref_str);
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    dep_mut.current_runtime_set = Some(rt);
-                }
-                if !dep_mut
-                    .status_meta
-                    .deferred_components
-                    .iter()
-                    .any(|d| d.role == ComponentId::UiWorker.as_str())
-                {
-                    dep_mut.status_meta.deferred_components.push(DeferredComponentDto {
-                        role: ComponentId::UiWorker.as_str().into(),
-                        reason: "daemon step(s) recovered from live probe; remaining components pending".into(),
-                    });
-                }
-                let _ = self.journal.save_deployment(&dep_mut);
-            }
-            let mut closed = att.clone();
-            closed.phase = UpdatePhase::PartialCompatible;
-            closed.status = AttemptStatus::RetryableFailed;
-            closed.cleanup_pending = false;
-            closed.updated_at = now;
-            closed.error_code = Some(UpdateErrorCode::DaemonPartialCompatible.as_str().to_string());
-            closed.error_context = Some(
-                "recovered completed daemon step(s) from live probe; re-plan remaining components without repeating handoff"
-                    .into(),
-            );
-            self.journal.save_attempt(&closed)?;
-            Ok(AttemptRecoveryRecord {
-                tx_id: att.tx_id.clone(),
-                outcome: AttemptRecoveryOutcome::BackfilledAndResumable {
-                    next_phase: UpdatePhase::PartialCompatible,
-                },
-                steps: decisions,
-            })
+        let mut closed = att.clone();
+        closed.phase = if dep_mut.desired_release_id.is_some() {
+            UpdatePhase::Ready
         } else {
-            let mut closed = att.clone();
-            closed.phase = UpdatePhase::Ready;
-            closed.status = AttemptStatus::RetryableFailed;
-            closed.cleanup_pending = false;
-            closed.updated_at = now;
-            closed.error_code = Some(UpdateErrorCode::Timeout.as_str().to_string());
-            closed.error_context = Some("aborted unexecuted open attempt during startup recovery".into());
-            self.journal.save_attempt(&closed)?;
-            Ok(AttemptRecoveryRecord {
-                tx_id: att.tx_id.clone(),
-                outcome: AttemptRecoveryOutcome::AbortedBeforeMutation,
-                steps: decisions,
-            })
-        }
-    }
-
-    fn probe_and_reconcile_daemon_step(
-        &self,
-        att: &AttemptRow,
-        step: &StepRow,
-        role: ComponentId,
-        intent: &serde_json::Value,
-        probes: &[ObservedStepProbe],
-        now: i64,
-    ) -> UpdateResult<StepRecoveryDisposition> {
-        let Some(probe) = probes.iter().find(|p| p.role == role) else {
-            return Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                reason: format!(
-                    "open {} intent without outcome and no live probe available to prove actual state",
-                    step.step_kind
-                ),
-            });
+            UpdatePhase::Idle
         };
-        if !probe.healthy {
-            return Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                reason: format!(
-                    "open {} intent without outcome and live {} probe reports unhealthy",
-                    step.step_kind,
-                    role.as_str()
-                ),
-            });
-        }
-        let Some(probe_pid) = probe.pid.filter(|&p| p > 0) else {
-            return Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                reason: format!(
-                    "open {} intent without outcome and live {} probe lacks verifiable PID",
-                    step.step_kind,
-                    role.as_str()
-                ),
-            });
-        };
-        let Some(probe_start) = probe
-            .pid_start_identity
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                reason: format!(
-                    "open {} intent without outcome and live {} probe lacks pid_start_identity",
-                    step.step_kind,
-                    role.as_str()
-                ),
-            });
-        };
-
-        if let Some(intent_tx) = intent
-            .get("tx_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if intent_tx != att.tx_id {
-                return Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                    reason: format!(
-                        "open {} intent tx_id '{}' conflicts with attempt tx_id '{}'",
-                        step.step_kind, intent_tx, att.tx_id
-                    ),
-                });
-            }
-        }
-
-        let target_hash = intent
-            .get("target_component_hash")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        let source_hash = intent
-            .get("source_component_hash")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        let expected_epoch = intent.get("expected_epoch").and_then(|v| v.as_u64());
-        let source_pid = intent
-            .get("source_pid")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
-        let source_pid_start = intent
-            .get("source_pid_start_identity")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        let target_rid = intent
-            .get("release_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| ReleaseId::from_hex(s).ok())
-            .or(att.target_release_id);
-
-        let tx_matched = probe.last_tx_id.as_deref() == Some(att.tx_id.as_str());
-        let tx_conflicts_with_target = !tx_matched;
-        let hash_matches_target =
-            target_hash.is_some() && probe.component_hash.as_deref() == target_hash;
-
-        // P1-05: Multi-field zero-conflict target verification!
-        // Never backfill success based on a single matching field if PID, pid_start_identity,
-        // component_hash, last_tx_id, exec_generation, or writer_epoch conflicts or is unverified!
-        let target_identity_consistent = match role {
-            ComponentId::Muxd => {
-                // `muxd` upgrades via in-place `execv`, preserving exact PID + pid_start_identity
-                // while advancing `exec_generation` by +1 (`exp -> exp + 1`).
-                let pid_preserved = source_pid.is_none_or(|sp| probe_pid == sp)
-                    && source_pid_start.is_none_or(|ss| probe_start == ss);
-                let exec_gen_advanced = match expected_epoch {
-                    Some(exp) => probe.exec_generation == Some(exp + 1),
-                    None => probe.exec_generation.is_some_and(|g| g > 0),
-                };
-                let writer_epoch_ok = probe.writer_epoch.is_none_or(|w| w == 0);
-                pid_preserved && exec_gen_advanced && writer_epoch_ok
-            }
-            ComponentId::Cored => {
-                // `cored` upgrades via blue-green socket takeover: `(pid, pid_start_identity)` must
-                // transition away from `(source_pid, source_pid_start)` while preserving the active
-                // writer authority generation (`writer_epoch == expected_epoch`).
-                let process_transitioned = match (source_pid, source_pid_start) {
-                    (Some(sp), Some(ss)) => !(probe_pid == sp && probe_start == ss),
-                    (Some(sp), None) => probe_pid != sp,
-                    _ => true,
-                };
-                let writer_epoch_consistent = probe.writer_epoch.is_some()
-                    && expected_epoch.is_none_or(|exp| probe.writer_epoch == Some(exp));
-                let exec_gen_ok = probe.exec_generation.is_none_or(|g| g == 0);
-                process_transitioned && writer_epoch_consistent && exec_gen_ok
-            }
-            _ => false,
-        };
-
-        // Case A: Live probe proves target daemon handoff ALREADY succeeded with ZERO conflicts!
-        if hash_matches_target && !tx_conflicts_with_target && target_identity_consistent {
-            let obs = serde_json::json!({
-                "pid": probe_pid,
-                "pid_start_identity": probe_start,
-                "component_hash": probe.component_hash,
-                "exec_generation": probe.exec_generation,
-                "writer_epoch": probe.writer_epoch,
-                "last_tx_id": probe.last_tx_id,
-            });
-            let inst = ComponentInstanceRow {
-                role,
-                release_id: target_rid,
-                bootstrap_id: None,
-                component_hash: probe
-                    .component_hash
-                    .clone()
-                    .or_else(|| target_hash.map(str::to_string))
-                    .unwrap_or_default(),
-                build_id: probe
-                    .build_id
-                    .clone()
-                    .unwrap_or_else(|| format!("{}-recovered", role.as_str())),
-                pid: probe_pid,
-                pid_start_identity: probe_start.to_string(),
-                exec_generation: probe.exec_generation.unwrap_or(0),
-                protocol_json: "{}".into(),
-                writer_epoch: probe.writer_epoch.unwrap_or(0),
-                health: "healthy".into(),
-                tx_id: Some(att.tx_id.clone()),
-                updated_at: now,
-            };
-            self.journal.record_step_outcome_with_component(
-                &step.tx_id,
-                step.step_no,
-                &serde_json::json!({
-                    "ok": true,
-                    "recovered_from_live_probe": true
-                }),
-                Some(&obs),
-                Some(&inst),
-            )?;
-            return Ok(StepRecoveryDisposition::ExecutedUnrecordedBackfilled {
-                reason: format!(
-                    "live {} probe confirmed all target identity/epoch/tx fields after missing outcome; backfilled without re-exec",
-                    role.as_str()
-                ),
-            });
-        }
-
-        // Case B: Live probe proves daemon is STILL running the exact pre-step source process
-        // (same PID, same pid_start_identity — catching PID reuse!, same source hash, same epoch,
-        // and not bearing this transaction's `last_tx_id`).
-        let hash_matches_source =
-            source_hash.is_some() && probe.component_hash.as_deref() == source_hash;
-        let same_process_and_epoch = match role {
-            ComponentId::Muxd => {
-                expected_epoch.is_some_and(|exp| probe.exec_generation == Some(exp))
-                    && source_pid.is_some_and(|sp| probe_pid == sp)
-                    && source_pid_start.is_none_or(|ss| probe_start == ss)
-                    && probe.writer_epoch.is_none_or(|w| w == 0)
-            }
-            ComponentId::Cored => {
-                source_pid.is_some_and(|sp| probe_pid == sp)
-                    && source_pid_start.is_none_or(|ss| probe_start == ss)
-                    && expected_epoch.is_none_or(|exp| probe.writer_epoch == Some(exp))
-                    && probe.exec_generation.is_none_or(|g| g == 0)
-            }
-            _ => false,
-        };
-        if hash_matches_source && same_process_and_epoch && !tx_matched {
-            self.journal.record_step_outcome(
-                &step.tx_id,
-                step.step_no,
-                &serde_json::json!({
-                    "ok": false,
-                    "recovered": "not_executed"
-                }),
-                Some(&serde_json::json!({
-                    "pid": probe_pid,
-                    "pid_start_identity": probe_start,
-                    "component_hash": probe.component_hash,
-                    "exec_generation": probe.exec_generation,
-                    "writer_epoch": probe.writer_epoch,
-                })),
-            )?;
-            return Ok(StepRecoveryDisposition::NotExecuted {
-                reason: format!(
-                    "live {} probe still on pre-step source identity/epoch; marked not executed",
-                    role.as_str()
-                ),
-            });
-        }
-
-        // Case C: Ambiguous or conflicting observation (PID reuse, hash/tx/epoch conflict) -> stop!
-        Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-            reason: format!(
-                "live {} probe conflicts with both pre-step source and target identity/epoch/tx (probe={probe:?})",
-                role.as_str()
-            ),
-        })
-    }
-
-    fn probe_and_reconcile_worker_step(
-        &self,
-        _att: &AttemptRow,
-        step: &StepRow,
-        intent: &serde_json::Value,
-        probes: &[ObservedStepProbe],
-    ) -> UpdateResult<StepRecoveryDisposition> {
-        let cand_pid = intent
-            .get("candidate_pid")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
-        let cand_start = intent
-            .get("candidate_pid_start_identity")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-
-        // If the candidate UI worker process from the interrupted attempt is STILL alive with
-        // the exact same PID+start_identity without a durable commit, authority is ambiguous!
-        if let (Some(pid), Some(start_id)) = (cand_pid, cand_start) {
-            if read_pid_start_identity(pid).as_deref() == Some(start_id) {
-                return Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                    reason: format!(
-                        "candidate UI worker pid={pid} ({start_id}) is still alive without durable commit"
-                    ),
-                });
-            }
-        }
-        if let Some(wp) = probes.iter().find(|p| p.role == ComponentId::UiWorker) {
-            if wp.healthy && cand_pid.is_some_and(|p| wp.pid == Some(p)) {
-                return Ok(StepRecoveryDisposition::AmbiguousRecoveryRequired {
-                    reason: format!(
-                        "live candidate UI worker pid={:?} still active without durable commit",
-                        wp.pid
-                    ),
-                });
-            }
-        }
-
-        self.journal.record_step_outcome(
-            &step.tx_id,
-            step.step_no,
-            &serde_json::json!({
-                "ok": false,
-                "recovered": "worker_cutover_not_committed"
-            }),
-            None,
-        )?;
-        Ok(StepRecoveryDisposition::NotExecuted {
-            reason: "cutover_worker did not reach durable SQLite commit before Shell exit; previous valid set preserved".into(),
+        closed.status = AttemptStatus::RetryableFailed;
+        closed.cleanup_pending = false;
+        closed.updated_at = now;
+        closed.error_code = Some(UpdateErrorCode::Timeout.as_str().to_string());
+        closed.error_context = Some("aborted unexecuted open attempt during startup recovery".into());
+        self.journal.save_attempt(&closed)?;
+        Ok(AttemptRecoveryRecord {
+            tx_id: att.tx_id.clone(),
+            outcome: AttemptRecoveryOutcome::AbortedBeforeMutation,
         })
     }
 
     /// Match a measured component binary SHA-256 against verified `ReleaseStore` envelopes first,
-    /// then against the verified `BootstrapAnchor` (Doc 07 §6, R07). Returns `None` if unverified
-    /// — callers MUST NEVER fabricate a `ReleaseId` or fake `build` number.
+    /// then against the verified `BootstrapAnchor`. Never fabricates a `ReleaseId` or fake `build`.
     pub fn resolve_component_provenance_by_hash(
         &self,
         role: ComponentId,
@@ -1318,11 +760,8 @@ impl UpdateEngine {
                                 build: env.payload.build,
                                 build_id: spec.build_id.clone(),
                                 protocols: spec.protocols.clone(),
-                                activation_epoch: spec.activation_epoch,
                                 handoff_read: spec.handoff_read,
                                 handoff_write: spec.handoff_write,
-                                db_read: spec.db_read,
-                                db_write: spec.db_write,
                             });
                         }
                     }
@@ -1343,11 +782,8 @@ impl UpdateEngine {
                         build: anchor.build,
                         build_id: format!("{}-{}-b{}", role.as_str(), anchor.version, anchor.build),
                         protocols: BTreeMap::new(),
-                        activation_epoch: None,
                         handoff_read: None,
                         handoff_write: None,
-                        db_read: None,
-                        db_write: None,
                     });
                 }
             }
@@ -1355,9 +791,7 @@ impl UpdateEngine {
         None
     }
 
-    /// Resolve an installed `.app` bundle's provenance (`release_id`, `bootstrap_id`, `version`, `build`)
-    /// strictly from its measured `tree_sha256` against verified releases and the bootstrap anchor,
-    /// without ever borrowing the running App process's `release_id` (`P03`).
+    /// Resolve an installed `.app` bundle's provenance strictly from its measured `tree_sha256`.
     pub fn resolve_bundle_provenance_by_tree_sha256(
         &self,
         tree_sha256: &str,
@@ -1382,9 +816,7 @@ impl UpdateEngine {
         None
     }
 
-    /// Evaluate the authoritative deployment status purely from persisted SQLite journal state
-    /// (and optional read-only disk inspection when `target_app` is given) using the EXACT SAME
-    /// [`evaluate_deployment_outcome`] function as online `UpgradeCoordinator` (R07).
+    /// Evaluate deployment status purely from persisted SQLite journal state (zero writes!).
     pub fn evaluate_journal_outcome(
         &self,
         target_app: Option<&Path>,
@@ -1401,11 +833,6 @@ impl UpdateEngine {
             .and_then(|rid| self.store.load_verified_envelope(rid, &self.trust).ok())
             .map(|e| e.payload);
 
-        let is_two_process_target = target_payload.as_ref().is_some_and(|p| {
-            p.component(ComponentId::UiWorker).is_none()
-                && p.component(ComponentId::Cored).is_none()
-        });
-
         let role_matches = |role: ComponentId| -> Option<bool> {
             let target_spec = target_payload.as_ref()?.component(role)?;
             let inst = instances.iter().find(|c| c.role == role)?;
@@ -1415,30 +842,28 @@ impl UpdateEngine {
             Some(inst.component_hash == target_spec.sha256)
         };
 
-        let shell_binary_matches_target = role_matches(ComponentId::Shell).unwrap_or(false);
-        let shell_code_compat_matches_target = dep.desired_release_id.is_some()
-            && dep.status_meta.shell_code_matched_release_id == dep.desired_release_id;
-        let shell_matches_target =
-            shell_binary_matches_target || shell_code_compat_matches_target;
-        let worker_matches_target = if is_two_process_target {
-            None
-        } else {
-            role_matches(ComponentId::UiWorker)
-        };
-        let muxd_matches_target = if is_two_process_target {
-            match (
-                target_payload
-                    .as_ref()
-                    .and_then(|p| p.component(ComponentId::Muxd)),
-                instances.iter().find(|c| c.role == ComponentId::Muxd),
-            ) {
-                (Some(target_spec), Some(inst)) => {
-                    let hash_eq =
-                        !inst.component_hash.is_empty() && inst.component_hash == target_spec.sha256;
-                    let proto_compat = inst.health != "unreachable"
-                        && serde_json::from_str::<BTreeMap<String, ProtocolRange>>(
-                            &inst.protocol_json,
-                        )
+        let app_binary_matches_target = role_matches(ComponentId::App).unwrap_or(false);
+        let app_code_compat_matches_target = dep.desired_release_id.is_some()
+            && dep.status_meta.app_code_matched_release_id == dep.desired_release_id;
+        let app_matches_target = app_binary_matches_target || app_code_compat_matches_target;
+
+        let muxd_matches_target = match (
+            target_payload
+                .as_ref()
+                .and_then(|p| p.component(ComponentId::Muxd)),
+            instances.iter().find(|c| c.role == ComponentId::Muxd),
+        ) {
+            (Some(target_spec), Some(inst)) => {
+                let hash_eq =
+                    !inst.component_hash.is_empty() && inst.component_hash == target_spec.sha256;
+                let mux_deferred = dep
+                    .status_meta
+                    .deferred_components
+                    .iter()
+                    .any(|d| d.role == ComponentId::Muxd.as_str());
+                let proto_compat = !mux_deferred
+                    && inst.health != "unreachable"
+                    && serde_json::from_str::<BTreeMap<String, ProtocolRange>>(&inst.protocol_json)
                         .ok()
                         .and_then(|m| {
                             let cur = m.get("mux")?;
@@ -1446,17 +871,9 @@ impl UpdateEngine {
                             Some(cur.highest_overlap(*tgt).is_some())
                         })
                         .unwrap_or(false);
-                    Some(hash_eq || proto_compat)
-                }
-                _ => None,
+                Some(hash_eq || proto_compat)
             }
-        } else {
-            role_matches(ComponentId::Muxd)
-        };
-        let cored_matches_target = if is_two_process_target {
-            None
-        } else {
-            role_matches(ComponentId::Cored)
+            _ => None,
         };
 
         let has_managed_disk_bundle = dep.status_meta.has_managed_disk_bundle
@@ -1489,11 +906,11 @@ impl UpdateEngine {
         });
         let boot_receipt_pending = dep.pending_install_json.as_deref().is_some_and(|raw| {
             serde_json::from_str::<DurableInstallIntent>(raw).is_ok_and(|intent| {
-                let needs_shell_boot_confirm = !shell_matches_target
-                    || dep.pending_shell_release_id.is_some()
-                    || intent.mode == InstallMode::InstallAfterShellExit
+                let needs_boot_confirm = intent.await_boot_receipt
+                    || !app_matches_target
+                    || dep.pending_app_release_id.is_some()
                     || intent.linked_restart.is_some();
-                needs_shell_boot_confirm
+                needs_boot_confirm
                     && self
                         .journal
                         .load_boot_receipt(&intent.tx_id)
@@ -1531,14 +948,14 @@ impl UpdateEngine {
         });
 
         let runtime_committed = dep.current_runtime_set.is_some()
-            && (shell_code_compat_matches_target
+            && (app_code_compat_matches_target
                 || (dep.desired_release_id.is_some()
                     && dep
                         .installed_bundle_identity
                         .as_ref()
                         .and_then(|i| i.release_id)
                         == dep.desired_release_id
-                    && shell_binary_matches_target)
+                    && app_binary_matches_target)
                 || latest.as_ref().is_some_and(|a| {
                     matches!(
                         a.phase,
@@ -1550,7 +967,7 @@ impl UpdateEngine {
                         || a.status == AttemptStatus::Completed
                 }));
 
-        let shell_update_required = dep.pending_shell_release_id.is_some()
+        let app_relay_required = dep.pending_app_release_id.is_some()
             || latest
                 .as_ref()
                 .is_some_and(|a| a.phase == UpdatePhase::AwaitingShellRestart);
@@ -1573,23 +990,21 @@ impl UpdateEngine {
             waiting_safe_reason,
             has_target_release: dep.desired_release_id.is_some(),
             runtime_committed,
-            shell_matches_target,
-            worker_matches_target,
+            app_matches_target,
             muxd_matches_target,
-            cored_matches_target,
             has_managed_disk_bundle,
             disk_matches_target,
             disk_writable,
             disk_sync_error,
-            shell_update_required,
+            app_relay_required,
             boot_receipt_pending,
             cleanup_pending,
             deferred_components: dep.status_meta.deferred_components.clone(),
         };
         let mut evaluated = evaluate_deployment_outcome(&input);
         if evaluated.phase == UpdatePhase::FullyApplied
-            && !shell_binary_matches_target
-            && shell_code_compat_matches_target
+            && !app_binary_matches_target
+            && app_code_compat_matches_target
         {
             evaluated.result = "installed_next_launch".into();
             if evaluated.deferred_reason.is_none() {
@@ -1601,7 +1016,7 @@ impl UpdateEngine {
                     .or_else(|| {
                         target_payload.as_ref().map(|p| {
                             format!(
-                                "已安装 v{} (build {})，当前运行代码一致，下次启动生效",
+                                "已安装 v{} (build {})，App 功能代码一致，下次启动生效",
                                 p.version, p.build
                             )
                         })
@@ -1611,10 +1026,6 @@ impl UpdateEngine {
         Ok(evaluated)
     }
 
-    /// Build a read-only `UpdateSnapshotDto` from the authoritative SQLite journal (works even
-    /// when Shell is offline, marking live status as not probed per Doc 07 §12.2).
-    /// Shares the EXACT SAME [`evaluate_deployment_outcome`] logic as online `UpgradeCoordinator`
-    /// and `doctor_report` (R07).
     pub fn snapshot_from_journal(&self, seq: u64, live_probed: bool) -> UpdateResult<UpdateSnapshotDto> {
         self.snapshot_from_journal_with_target(seq, live_probed, None)
     }
@@ -1635,13 +1046,6 @@ impl UpdateEngine {
         };
         let instances = self.journal.list_component_instances()?;
         let evaluated = self.evaluate_journal_outcome(target_app)?;
-        let is_two_proc = dep
-            .desired_release_id
-            .and_then(|rid| self.store.load_verified_envelope(rid, &self.trust).ok())
-            .is_some_and(|e| {
-                e.payload.component(ComponentId::UiWorker).is_none()
-                    && e.payload.component(ComponentId::Cored).is_none()
-            });
 
         let summarize = |id: Option<ReleaseId>| -> Option<ReleaseSummaryDto> {
             let rid = id?;
@@ -1675,9 +1079,6 @@ impl UpdateEngine {
 
         let runtime_components = instances
             .into_iter()
-            .filter(|c| {
-                !is_two_proc || !matches!(c.role, ComponentId::UiWorker | ComponentId::Cored)
-            })
             .map(|c| {
                 let prov = self.resolve_component_provenance_by_hash(c.role, &c.component_hash);
                 let rel_row = c
@@ -1745,9 +1146,6 @@ impl UpdateEngine {
             None => (None, None, None, None, None, None),
         };
 
-        // Preserve actively running transient phases (e.g. Downloading/Installing), or non-target
-        // operations (Check/ReloadUi with no desired_release_id); for every settled target state,
-        // use the exact shared `evaluate_deployment_outcome` result!
         let (phase, result_str, next_action) = if let Some(ap) = att_phase {
             if ap.is_busy() && !evaluated.recovery_required {
                 (
@@ -1757,12 +1155,6 @@ impl UpdateEngine {
                         .unwrap_or_else(|| "running".into()),
                     "in_progress".into(),
                 )
-            } else if dep.desired_release_id.is_none()
-                && !evaluated.recovery_required
-                && ap == UpdatePhase::FullyApplied
-                && operation == Some(snaildock_domain::UpdateOperation::ReloadUi)
-            {
-                (UpdatePhase::FullyApplied, "ui_reloaded".into(), "none".into())
             } else {
                 (
                     evaluated.phase,
@@ -1778,11 +1170,13 @@ impl UpdateEngine {
             )
         };
 
-        let hide_pending_release = phase == UpdatePhase::FullyApplied
-            || (phase == UpdatePhase::Idle && result_str == "already_latest");
+        let hide_pending_release = matches!(
+            phase,
+            UpdatePhase::FullyApplied | UpdatePhase::PartialCompatible
+        ) || (phase == UpdatePhase::Idle && result_str == "already_latest");
 
         Ok(UpdateSnapshotDto {
-            schema_version: UPDATE_ENGINE_SCHEMA_V1,
+            schema_version: UPDATE_ENGINE_SCHEMA_V2,
             seq,
             live_probed,
             tx_id,
@@ -1813,17 +1207,14 @@ impl UpdateEngine {
                 UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Preparing
             ),
             error,
-            unknown_side_effects: Vec::new(),
             deferred_components: evaluated.deferred_components,
             partial_compatible: evaluated.partial_compatible,
             next_action,
-            code_compatible_release: summarize(dep.status_meta.shell_code_matched_release_id),
+            code_compatible_release: summarize(dep.status_meta.app_code_matched_release_id),
         })
     }
 
-    /// Read-only diagnostic report (`snaildock update doctor`, Doc 07 §12.2).
-    /// Includes `evaluated_status` computed by the exact same [`evaluate_deployment_outcome`]
-    /// function as online `UpgradeCoordinator` and offline `snapshot_from_journal` (R07).
+    /// Read-only diagnostic report (`snaildock update doctor`).
     pub fn doctor_report(
         &self,
         target_app: Option<&Path>,
@@ -1902,7 +1293,7 @@ impl UpdateEngine {
         let version_identities = serde_json::json!({
             "actual_running": running_identities,
             "disk_installed": disk_identity,
-            "code_compatible": summarize_rel_json(dep.status_meta.shell_code_matched_release_id),
+            "code_compatible": summarize_rel_json(dep.status_meta.app_code_matched_release_id),
             "target_desired": summarize_rel_json(dep.desired_release_id),
         });
 
@@ -1951,7 +1342,7 @@ impl UpdateEngine {
         }
 
         Ok(serde_json::json!({
-            "schema_version": UPDATE_ENGINE_SCHEMA_V1,
+            "schema_version": UPDATE_ENGINE_SCHEMA_V2,
             "journal_schema_version": JOURNAL_SCHEMA_VERSION,
             "live_probed": live_probed,
             "evaluated_status": evaluated,
@@ -1982,7 +1373,10 @@ impl UpdateEngine {
         }))
     }
 
-    fn validate_candidate_trust_and_high_water(&self, candidate: &ReleaseCandidate) -> UpdateResult<()> {
+    fn validate_candidate_trust_and_high_water(
+        &self,
+        candidate: &ReleaseCandidate,
+    ) -> UpdateResult<()> {
         let id_hex = candidate.release_id.to_hex();
         if let Some(q) = self.journal.get_quarantine(&id_hex)? {
             if q.retry_policy == "reject_digest" {
@@ -2041,5 +1435,3 @@ impl UpdateEngine {
         Ok(())
     }
 }
-
-use std::fs;

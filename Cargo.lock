@@ -6215,7 +6215,6 @@ dependencies = [
  "snaildock-domain",
  "snaildock-platform",
  "snaildock-runtime",
- "snaildock-shell",
  "snaildock-storage",
  "snaildock-sys",
  "snaildock-terminal",
@@ -6409,30 +6408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "snaildock-shell"
-version = "0.1.12"
-dependencies = [
- "anyhow",
- "block2",
- "chrono",
- "libc",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "parking_lot",
- "serde",
- "serde_json",
- "snaildock-domain",
- "snaildock-platform",
- "snaildock-runtime",
- "snaildock-storage",
- "snaildock-sys",
- "snaildock-terminal",
- "snaildock-update",
- "uuid",
-]
-
-[[package]]
 name = "snaildock-storage"
 version = "0.1.12"
 dependencies = [
@@ -6455,8 +6430,6 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "libc",
- "lz4_flex",
- "postcard",
  "serde",
  "serde_json",
  "sha2 0.10.9",

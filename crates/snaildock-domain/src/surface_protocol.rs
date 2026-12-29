@@ -1,48 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-pub const HOST_SURFACE_PROTOCOL_VERSION: u32 = 1;
-pub const SHELL_ABI_VERSION: u32 = 1;
-pub const SHELL_ACTIVATION_EPOCH: u32 = 1;
 pub const HANDOFF_ENVELOPE_SCHEMA_VERSION: u32 = 1;
-
-pub const SHELL_CAP_MENUS_V1: &str = "menus_v1";
-pub const SHELL_CAP_UNIFIED_UPDATE_V1: &str = "unified_update_v1";
-pub const SHELL_CAP_INPUT_WATERMARK_V2: &str = "input_watermark_v2";
-pub const SHELL_CAP_SHADOW_FRAME_GATE_V2: &str = "shadow_frame_gate_v2";
-pub const SHELL_CAP_ACTIVITY_REPORT_V1: &str = "activity_report_v1";
-pub const SHELL_CAP_UPDATE_SNAPSHOT_V2: &str = "update_snapshot_v2";
-pub const SHELL_CAP_FILE_DIALOG_V1: &str = "file_dialog_v1";
-pub const SHELL_DEFAULT_CAPS: &str =
-    "menus_v1,unified_update_v1,input_watermark_v2,shadow_frame_gate_v2,activity_report_v1,update_snapshot_v2,file_dialog_v1";
 
 pub const SECTION_WINDOWS_LAYOUT: u16 = 1;
 pub const SECTION_COMPOSER_DRAFTS: u16 = 2;
 pub const SECTION_TERMINAL_SCROLLS: u16 = 3;
 pub const SECTION_DECK_DRAFTS: u16 = 5;
 pub const SECTION_DOCUMENT_WORKBENCH_V2: u16 = 8;
-
-/// Align physical surface dimensions up to 128px buckets to avoid reallocating GPU IOSurfaces
-/// and transferring Mach ports on every pixel of a 120Hz live window drag-resize.
-pub fn bucket_surface_dimension(logical_px: f32, scale_factor: f32) -> u32 {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
-    let phys = (logical_px.max(1.0) * scale).ceil() as u32;
-    let bucketed = (phys.saturating_add(127)) & !127;
-    bucketed.clamp(128, 16_384)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerRole {
-    Shadow,
-    Active,
-    Standby,
-}
 
 /// Machine-readable build & protocol contract emitted by `<binary> --release-info` (Doc 07 §3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +204,6 @@ pub enum UpdateOperation {
     Prepare,
     ImportLocal,
     Apply,
-    ReloadUi,
     RestartShell,
     Retry,
     Cancel,
@@ -317,47 +282,19 @@ pub struct UpdateSnapshotDto {
     pub deferred_reason: Option<String>,
     pub can_cancel: bool,
     pub error: Option<UpdateErrorDto>,
-    /// Side-effect inputs whose external execution outcome could not be proven on rollback (R04).
-    #[serde(default)]
-    pub unknown_side_effects: Vec<UnknownSideEffectNotice>,
-    /// Deferred or un-upgraded runtime components with explicit per-role reasons (R07).
+    /// Deferred or un-upgraded runtime components with explicit per-role reasons.
     #[serde(default)]
     pub deferred_components: Vec<DeferredComponentDto>,
-    /// Independent flag: true whenever runtime components are in a legal mixed-generation state (R07).
+    /// Independent flag: true whenever runtime components are in a legal mixed-generation state.
     #[serde(default)]
     pub partial_compatible: bool,
-    /// Explicit machine-readable next step aligned with Doc 08 R07's status table (R07).
+    /// Explicit machine-readable next step.
     #[serde(default)]
     pub next_action: String,
-    /// Optional release whose App source-code fingerprint (`SNAILDOCK_SHELL_CODE_FP`) matches the
-    /// currently running App binary when disk was updated in-place without relaunching (P03).
+    /// Optional release whose App source-code fingerprint (`SNAILDOCK_APP_CODE_FP`) matches the
+    /// currently running App binary when disk was updated in-place without relaunching.
     #[serde(default)]
     pub code_compatible_release: Option<ReleaseSummaryDto>,
-}
-
-impl UpdateSnapshotDto {
-    /// Downgrade a snapshot for legacy HSPv1 Workers that do NOT advertise
-    /// `SHELL_CAP_UPDATE_SNAPSHOT_V2` so they never observe unknown `UpdatePhase::PartialCompatible`
-    /// while still seeing `result = "partial_compatible"` and per-role reasons in `deferred_reason`.
-    pub fn downgrade_for_legacy_receiver(&self) -> Self {
-        let mut out = self.clone();
-        if out.phase == UpdatePhase::PartialCompatible {
-            out.phase = UpdatePhase::RuntimeCommitted;
-            if out.result.is_empty() || out.result == "fully_applied" {
-                out.result = "partial_compatible".into();
-            }
-            if out.deferred_reason.is_none() && !out.deferred_components.is_empty() {
-                let summary = out
-                    .deferred_components
-                    .iter()
-                    .map(|d| format!("{}: {}", d.role, d.reason))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                out.deferred_reason = Some(summary);
-            }
-        }
-        out
-    }
 }
 
 /// User-configurable update preferences synced from GPUI settings to Tier 1 Shell (Doc 07 §12.1).
@@ -366,14 +303,12 @@ impl UpdateSnapshotDto {
 pub struct UpdatePolicyDto {
     pub auto_check: bool,
     pub auto_install: bool,
-    pub allow_background_shell_restart: bool,
     pub check_interval_secs: u64,
     pub proxy_mode: String,
     pub proxy_custom_url: String,
 }
 
-/// Explicit intent messages sent by GPUI UI Worker to Tier 1 Shell (UI never downloads/stages/writes).
-/// Uses standard externally-tagged Serde encoding so `postcard` (`HSP1`) can round-trip every variant.
+/// Explicit intent messages sent by GPUI UI to UnifiedAppUpdateManager (UI never downloads/stages/writes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerUpdateAction {
     Check,
@@ -385,7 +320,6 @@ pub enum WorkerUpdateAction {
     Retry {
         tx_id: Option<String>,
     },
-    ReloadUi,
     RestartShell {
         #[serde(default)]
         silent: bool,
@@ -393,122 +327,7 @@ pub enum WorkerUpdateAction {
     SyncPolicy(UpdatePolicyDto),
 }
 
-/// Explicit per-window render completion proof for Shadow/Promote cutover (Doc 07 §9.1 step 6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadyToPresentToken {
-    pub tx_id: String,
-    pub handoff_revision: u64,
-    pub window_id: u64,
-    pub topology_epoch: u64,
-    pub resize_token: u64,
-    pub surface_generation: u64,
-    pub frame_seq: u64,
-    /// Swapchain slot index actually rendered for this ready token (R05).
-    #[serde(default)]
-    pub slot_index: u8,
-    /// Whether this window actually consumed the queued `HandoffEnvelope` for `handoff_revision` (R05).
-    #[serde(default)]
-    pub handoff_consumed: bool,
-}
-
-/// Classification of an input event for cutover / rollback safety (R04, Doc 07 §9.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputSideEffectClass {
-    /// Editable text / navigation / scroll / IME composition state safe to preserve or replay.
-    EditableState,
-    /// Command submit, shortcut, mouse click, menu action, close request, or newline paste that may
-    /// trigger PTY execution, disk writes, or external side effects. NEVER treated as plain text.
-    SideEffectCandidate,
-}
-
-/// Classify a [`RemoteInputEvent`] into editable state vs potential external side effect (R04).
-pub fn classify_input_event(ev: &RemoteInputEvent) -> InputSideEffectClass {
-    match ev {
-        RemoteInputEvent::KeyDown {
-            key,
-            key_char,
-            modifiers,
-            ..
-        } => {
-            if modifiers.control || modifiers.platform || modifiers.alt {
-                return InputSideEffectClass::SideEffectCandidate;
-            }
-            if key.eq_ignore_ascii_case("enter")
-                || key.eq_ignore_ascii_case("return")
-                || key.eq_ignore_ascii_case("escape")
-                || key.eq_ignore_ascii_case("tab")
-                || key_char
-                    .as_deref()
-                    .is_some_and(|s| s.contains('\n') || s.contains('\r'))
-            {
-                return InputSideEffectClass::SideEffectCandidate;
-            }
-            InputSideEffectClass::EditableState
-        }
-        RemoteInputEvent::KeyUp { modifiers, .. } => {
-            if modifiers.control || modifiers.platform || modifiers.alt {
-                InputSideEffectClass::SideEffectCandidate
-            } else {
-                InputSideEffectClass::EditableState
-            }
-        }
-        RemoteInputEvent::Ime(RemoteImeEvent::InsertText { text }) => {
-            if text.contains('\n') || text.contains('\r') {
-                InputSideEffectClass::SideEffectCandidate
-            } else {
-                InputSideEffectClass::EditableState
-            }
-        }
-        RemoteInputEvent::MouseDown { .. }
-        | RemoteInputEvent::MouseUp { .. }
-        | RemoteInputEvent::MenuAction { .. }
-        | RemoteInputEvent::CloseRequested => InputSideEffectClass::SideEffectCandidate,
-        RemoteInputEvent::Ime(RemoteImeEvent::SetMarkedText { .. } | RemoteImeEvent::UnmarkText)
-        | RemoteInputEvent::MouseMove { .. }
-        | RemoteInputEvent::MouseExited { .. }
-        | RemoteInputEvent::ScrollWheel { .. }
-        | RemoteInputEvent::ModifiersChanged { .. }
-        | RemoteInputEvent::FocusChanged { .. }
-        | RemoteInputEvent::FullscreenChanged { .. }
-        | RemoteInputEvent::WindowMoved { .. } => InputSideEffectClass::EditableState,
-    }
-}
-
-/// Business-operation commit status reported across `Worker <-> Shell` (R04).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpCommitStatus {
-    /// Durably committed / confirmed by daemon (`muxd` full PTY write, `cored`, or atomic file save).
-    Committed,
-    /// Confirmed NOT executed (e.g., rejected pre-mutation by fencing token or preflight); safe to resubmit.
-    ConfirmedNotExecuted,
-    /// Outcome cannot be proven (e.g., crash between write and ACK); MUST NOT blind replay.
-    UnknownExternalEffect,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpAckRecord {
-    pub op_id: String,
-    #[serde(default)]
-    pub input_seq: u64,
-    #[serde(default)]
-    pub window_id: u64,
-    pub status: OpCommitStatus,
-    #[serde(default)]
-    pub detail: Option<String>,
-}
-
-/// User-visible notice when a side-effect input's external outcome could not be confirmed after rollback (R04).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnknownSideEffectNotice {
-    pub window_id: u64,
-    pub input_seq: u64,
-    pub event_id: String,
-    pub summary: String,
-}
-
-/// Live worker UI activity snapshot reported to Shell for safe-point decisions (R06).
+/// Live in-process GPUI UI activity snapshot reported for safe-point decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct WorkerActivityReport {
@@ -519,213 +338,6 @@ pub struct WorkerActivityReport {
     pub window_ids: Vec<u64>,
     pub report_revision: u64,
     pub captured_at_mono_ms: u64,
-}
-
-/// Tracks dispatched vs applied input sequence numbers both globally and per-window,
-/// strictly advancing contiguous watermarks without ever skipping gaps or losing out-of-order ACKs (R04).
-#[derive(Debug, Clone, Default)]
-pub struct ContiguousInputTracker {
-    global_pending: BTreeSet<u64>,
-    global_out_of_order_applied: BTreeSet<u64>,
-    global_contiguous: u64,
-    global_received_max: u64,
-    windows: HashMap<u64, WindowInputTracker>,
-    seq_to_window: HashMap<u64, u64>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct WindowInputTracker {
-    pending: BTreeSet<u64>,
-    out_of_order_applied: BTreeSet<u64>,
-    contiguous: u64,
-    received_max: u64,
-}
-
-impl WindowInputTracker {
-    fn record_dispatched(&mut self, seq: u64) {
-        if seq == 0 {
-            return;
-        }
-        self.received_max = self.received_max.max(seq);
-        if seq > self.contiguous {
-            self.pending.insert(seq);
-            self.drain_contiguous();
-        }
-    }
-
-    fn record_applied(&mut self, seq: u64) {
-        if seq == 0 || seq <= self.contiguous {
-            return;
-        }
-        self.out_of_order_applied.insert(seq);
-        self.drain_contiguous();
-    }
-
-    fn drain_contiguous(&mut self) {
-        while let Some(&next) = self.pending.first() {
-            if self.out_of_order_applied.remove(&next) {
-                self.pending.pop_first();
-                self.contiguous = self.contiguous.max(next);
-            } else {
-                break;
-            }
-        }
-        // Prune any stale out-of-order entries already covered by `contiguous`.
-        self.out_of_order_applied.retain(|&s| s > self.contiguous);
-    }
-}
-
-impl ContiguousInputTracker {
-    pub fn record_dispatched(&mut self, window_id: u64, seq: u64) {
-        if seq == 0 {
-            return;
-        }
-        self.global_received_max = self.global_received_max.max(seq);
-        if seq > self.global_contiguous {
-            self.global_pending.insert(seq);
-            self.seq_to_window.insert(seq, window_id);
-            self.drain_global();
-        }
-        self.windows
-            .entry(window_id)
-            .or_default()
-            .record_dispatched(seq);
-    }
-
-    /// Record that a single input sequence number finished processing on the main thread.
-    /// Duplicate and out-of-order ACKs are handled idempotently and NEVER advance the
-    /// contiguous watermark across an unapplied gap.
-    pub fn record_applied(&mut self, window_id: Option<u64>, seq: u64) {
-        if seq == 0 {
-            return;
-        }
-        let resolved_wid = window_id.or_else(|| self.seq_to_window.get(&seq).copied());
-        if let Some(wid) = resolved_wid {
-            self.windows.entry(wid).or_default().record_applied(seq);
-        }
-        if seq > self.global_contiguous {
-            self.global_out_of_order_applied.insert(seq);
-            self.drain_global();
-        }
-    }
-
-    /// Seed inherited handoff watermarks on a newly promoted candidate worker so it knows
-    /// all inputs up to the handoff cutover point were already applied by its predecessor (R04).
-    pub fn seed_baseline(&mut self, global_seq: u64, by_window: &BTreeMap<u64, u64>) {
-        if global_seq > self.global_contiguous {
-            self.global_contiguous = global_seq;
-            self.global_received_max = self.global_received_max.max(global_seq);
-            self.global_pending.retain(|&s| s > global_seq);
-            self.global_out_of_order_applied.retain(|&s| s > global_seq);
-            self.seq_to_window.retain(|&s, _| s > global_seq);
-        }
-        for (&wid, &wseq) in by_window {
-            let w = self.windows.entry(wid).or_default();
-            if wseq > w.contiguous {
-                w.contiguous = wseq;
-                w.received_max = w.received_max.max(wseq);
-                w.pending.retain(|&s| s > wseq);
-                w.out_of_order_applied.retain(|&s| s > wseq);
-            }
-        }
-    }
-
-    /// Account for a sequence number that was settled (committed or explicitly withheld) on
-    /// another worker generation during rollback so it never leaves a permanent watermark gap (R04).
-    pub fn record_settled_skipped(&mut self, window_id: u64, seq: u64) {
-        if seq == 0 {
-            return;
-        }
-        self.record_dispatched(window_id, seq);
-        self.record_applied(Some(window_id), seq);
-    }
-
-    /// Legacy monotonic watermark update for workers that do not advertise `input_watermark_v2`.
-    pub fn record_legacy_applied_watermark(&mut self, watermark: u64) {
-        if watermark <= self.global_contiguous {
-            return;
-        }
-        self.global_contiguous = watermark;
-        self.global_pending.retain(|&s| s > watermark);
-        self.global_out_of_order_applied.retain(|&s| s > watermark);
-        self.seq_to_window.retain(|&s, _| s > watermark);
-        for w in self.windows.values_mut() {
-            w.contiguous = w.contiguous.max(w.received_max.min(watermark));
-            w.pending.retain(|&s| s > watermark);
-            w.out_of_order_applied.retain(|&s| s > watermark);
-        }
-    }
-
-    fn drain_global(&mut self) {
-        while let Some(&next) = self.global_pending.first() {
-            if self.global_out_of_order_applied.remove(&next) {
-                self.global_pending.pop_first();
-                self.seq_to_window.remove(&next);
-                self.global_contiguous = self.global_contiguous.max(next);
-            } else {
-                break;
-            }
-        }
-        self.global_out_of_order_applied
-            .retain(|&s| s > self.global_contiguous);
-    }
-
-    pub fn global_contiguous_applied(&self) -> u64 {
-        self.global_contiguous
-    }
-
-    pub fn global_received_max(&self) -> u64 {
-        self.global_received_max
-    }
-
-    pub fn pending_count(&self) -> usize {
-        self.global_pending
-            .iter()
-            .filter(|s| !self.global_out_of_order_applied.contains(s))
-            .count()
-    }
-
-    pub fn window_contiguous_applied(&self, window_id: u64) -> u64 {
-        self.windows.get(&window_id).map_or(0, |w| w.contiguous)
-    }
-
-    pub fn window_contiguous_applied_map(&self) -> BTreeMap<u64, u64> {
-        self.windows
-            .iter()
-            .map(|(&wid, w)| (wid, w.contiguous))
-            .collect()
-    }
-
-    pub fn window_received_max_map(&self) -> BTreeMap<u64, u64> {
-        self.windows
-            .iter()
-            .map(|(&wid, w)| (wid, w.received_max))
-            .collect()
-    }
-
-    /// Return true iff all inputs up to `expected_global` (and every per-window expectation)
-    /// have been contiguously applied with zero pending gaps.
-    pub fn is_caught_up(
-        &self,
-        expected_global: u64,
-        expected_by_window: &BTreeMap<u64, u64>,
-    ) -> bool {
-        if self.global_contiguous < expected_global {
-            return false;
-        }
-        if self.global_pending.iter().any(|&s| s <= expected_global) {
-            return false;
-        }
-        if self.global_received_max > self.global_contiguous {
-            return false;
-        }
-        for (&wid, &exp) in expected_by_window {
-            if exp > 0 && self.window_contiguous_applied(wid) < exp {
-                return false;
-            }
-        }
-        true
-    }
 }
 
 /// Per-window placement & display identity saved before a controlled Tier 1 Shell restart (R06).
@@ -805,10 +417,6 @@ pub enum ShellControlRequest {
         silent: bool,
     },
     UpdateDoctor,
-    ReloadUi {
-        #[serde(default)]
-        tx_id: Option<String>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -992,480 +600,12 @@ pub struct TerminalScrollSnapshot {
     pub scrolls_by_session: HashMap<String, usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct RemoteModifiers {
-    pub control: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub platform: bool,
-    pub function: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RemoteMouseButton {
-    Left,
-    Right,
-    Middle,
-    NavigateBack,
-    NavigateForward,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum RemoteCursorStyle {
-    #[default]
-    Arrow,
-    IBeam,
-    PointingHand,
-    ClosedHand,
-    OpenHand,
-    ResizeLeftRight,
-    ResizeUpDown,
-    ResizeColumn,
-    ResizeRow,
-    OperationNotAllowed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum SurfaceBackingKind {
-    #[default]
-    IoSurfaceMachPort,
-    ShmFd,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RemoteDisplayInfo {
-    pub display_id: u32,
-    pub uuid: String,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub scale_factor: f32,
-    pub is_primary: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RemoteWindowDescriptor {
-    pub window_id: u64,
-    pub kind: String,
-    pub title: String,
-    pub x: f32,
-    pub y: f32,
-    pub logical_width: f32,
-    pub logical_height: f32,
-    pub scale_factor: f32,
-    pub is_fullscreen: bool,
-    pub is_borderless_fullscreen: bool,
-    pub is_active: bool,
-    pub is_minimized: bool,
-    pub is_dark_mode: bool,
-    pub display_id: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum RemoteImeEvent {
-    SetMarkedText {
-        text: String,
-        selected_start: usize,
-        selected_end: usize,
-    },
-    InsertText {
-        text: String,
-    },
-    UnmarkText,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum RemoteInputEvent {
-    MouseDown {
-        button: RemoteMouseButton,
-        x: f32,
-        y: f32,
-        click_count: usize,
-        modifiers: RemoteModifiers,
-    },
-    MouseUp {
-        button: RemoteMouseButton,
-        x: f32,
-        y: f32,
-        click_count: usize,
-        modifiers: RemoteModifiers,
-    },
-    MouseMove {
-        x: f32,
-        y: f32,
-        pressed_button: Option<RemoteMouseButton>,
-        modifiers: RemoteModifiers,
-    },
-    MouseExited {
-        x: f32,
-        y: f32,
-        modifiers: RemoteModifiers,
-    },
-    ScrollWheel {
-        x: f32,
-        y: f32,
-        delta_x: f32,
-        delta_y: f32,
-        precise: bool,
-        modifiers: RemoteModifiers,
-    },
-    KeyDown {
-        key: String,
-        key_char: Option<String>,
-        is_held: bool,
-        modifiers: RemoteModifiers,
-    },
-    KeyUp {
-        key: String,
-        modifiers: RemoteModifiers,
-    },
-    ModifiersChanged {
-        modifiers: RemoteModifiers,
-        caps_lock: bool,
-    },
-    Ime(RemoteImeEvent),
-    FocusChanged {
-        active: bool,
-    },
-    FullscreenChanged {
-        fullscreen: bool,
-        borderless: bool,
-    },
-    WindowMoved {
-        x: f32,
-        y: f32,
-        display_id: u32,
-    },
-    CloseRequested,
-    MenuAction {
-        action_id: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SequencedInputEvent {
-    pub input_seq: u64,
-    pub window_id: u64,
-    pub event: RemoteInputEvent,
-    /// Stable deduplication / business-op correlation ID assigned by Tier 1 Shell (R04).
-    #[serde(default)]
-    pub event_id: String,
-    /// Writer authority generation epoch active when this event was dispatched (R04).
-    #[serde(default)]
-    pub epoch: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RemoteWindowAction {
-    Activate,
-    Minimize,
-    Zoom,
-    ToggleFullscreen,
-    ToggleBorderlessFullscreen,
-    StartMove,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SurfaceSlotMeta {
-    pub slot_index: u8,
-    pub mach_tag: u32,
-    pub bucket_width: u32,
-    pub bucket_height: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteMenu {
-    pub name: String,
-    pub items: Vec<RemoteMenuItem>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RemoteMenuItem {
-    Separator,
-    Action {
-        name: String,
-        action_id: u32,
-        key_equivalent: Option<String>,
-        modifiers: RemoteModifiers,
-    },
-    Submenu(RemoteMenu),
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ShellToWorker {
-    HelloAck {
-        protocol_version: u32,
-        shell_version: String,
-        shell_abi_version: u32,
-        worker_role: WorkerRole,
-        generation_id: u64,
-        backing_kind: SurfaceBackingKind,
-        displays: Vec<RemoteDisplayInfo>,
-        windows: Vec<RemoteWindowDescriptor>,
-    },
-    SurfaceAllocated {
-        window_id: u64,
-        logical_width: f32,
-        logical_height: f32,
-        scale_factor: f32,
-        resize_token: u64,
-        /// Monotonic per-window swapchain allocation generation (R05).
-        #[serde(default)]
-        surface_generation: u64,
-        slots: Vec<SurfaceSlotMeta>,
-    },
-    Input(SequencedInputEvent),
-    Resize {
-        window_id: u64,
-        logical_width: f32,
-        logical_height: f32,
-        scale_factor: f32,
-        bucket_width: u32,
-        bucket_height: u32,
-        resize_token: u64,
-        is_live_resize: bool,
-    },
-    RequestFrame {
-        window_id: u64,
-        vsync_ns: u64,
-    },
-    WindowOpened {
-        request_id: u64,
-        descriptor: RemoteWindowDescriptor,
-    },
-    FreezeAndExportHandoff {
-        tx_id: String,
-        handoff_revision: u64,
-        last_input_seq: u64,
-        /// Per-window dispatched input seq expectations so Worker verifies every window caught up (R04).
-        #[serde(default)]
-        expected_window_seqs: BTreeMap<u64, u64>,
-    },
-    /// Read-only shadow pre-import before cutover barrier (Doc 07 §9.1 step 5).
-    PrepareShadowHandoff {
-        tx_id: String,
-        handoff_revision: u64,
-        topology_epoch: u64,
-        handoff: HandoffEnvelope,
-    },
-    PromoteToActive {
-        tx_id: String,
-        handoff_revision: u64,
-        topology_epoch: u64,
-        generation_id: u64,
-        handoff: Option<HandoffEnvelope>,
-        replay_inputs: Vec<SequencedInputEvent>,
-        #[serde(default)]
-        baseline_input_seq: u64,
-        #[serde(default)]
-        baseline_window_seqs: BTreeMap<u64, u64>,
-    },
-    /// Deliver buffered cutover inputs strictly once AFTER authority ACK and flip (R05).
-    DeliverBufferedInputs {
-        tx_id: String,
-        generation_id: u64,
-        replay_inputs: Vec<SequencedInputEvent>,
-    },
-    /// Query live worker activity (modal/draft/in-flight save) for safe-point decisions (R06).
-    QueryActivityState {
-        request_id: u64,
-    },
-    EnterStandby,
-    RestoreFromStandby {
-        generation_id: u64,
-        replay_inputs: Vec<SequencedInputEvent>,
-        /// `(window_id, input_seq)` pairs settled on the crashed candidate (committed or withheld)
-        /// and intentionally NOT replayed to standby (R04).
-        #[serde(default)]
-        settled_skipped_seqs: Vec<(u64, u64)>,
-    },
-    Shutdown,
-    InvokeMenuAction {
-        action_id: u32,
-    },
-    ProbeMainThread {
-        probe_id: u64,
-    },
-    /// Authoritative read-only update snapshot pushed by Tier 1 Shell (Doc 07 §12.1).
-    UpdateSnapshot(UpdateSnapshotDto),
-    /// Result of a native open-file/folder dialog (`SHELL_CAP_FILE_DIALOG_V1`).
-    PromptForPathsResult {
-        request_id: u64,
-        paths: Option<Vec<String>>,
-    },
-    /// Result of a native save-file dialog (`SHELL_CAP_FILE_DIALOG_V1`).
-    PromptForNewPathResult {
-        request_id: u64,
-        path: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum WorkerToShell {
-    Hello {
-        worker_version: String,
-        build_id: String,
-        protocol_version: u32,
-        worker_pid: u32,
-    },
-    FrameReady {
-        window_id: u64,
-        slot_index: u8,
-        frame_seq: u64,
-        resize_token: u64,
-        logical_width: f32,
-        logical_height: f32,
-        is_first_frame: bool,
-    },
-    /// Explicit per-window ready proof tied to `(tx_id, handoff_revision, topology_epoch, frame_seq)`.
-    ReadyToPresent(ReadyToPresentToken),
-    UpdateImeAnchor {
-        window_id: u64,
-        focused: bool,
-        caret_x: f32,
-        caret_y: f32,
-        caret_w: f32,
-        caret_h: f32,
-        has_marked_text: bool,
-    },
-    SetCursor {
-        style: RemoteCursorStyle,
-    },
-    SetWindowTitle {
-        window_id: u64,
-        title: String,
-    },
-    OpenWindow {
-        request_id: u64,
-        kind: String,
-        title: String,
-        width: f32,
-        height: f32,
-        fullscreen: bool,
-        borderless_fullscreen: bool,
-    },
-    CloseWindow {
-        window_id: u64,
-    },
-    WindowAction {
-        window_id: u64,
-        action: RemoteWindowAction,
-    },
-    SyncWebView {
-        window_id: u64,
-        visible: bool,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        url: Option<String>,
-        dark: bool,
-    },
-    ClipboardWrite {
-        text: String,
-    },
-    HapticFeedback,
-    OpenExternalUrl {
-        url: String,
-    },
-    RevealInFinder {
-        path: String,
-    },
-    HandoffExported {
-        tx_id: String,
-        handoff_revision: u64,
-        /// Contiguous globally applied input seq (NEVER inflated with received/requested seq!).
-        last_input_seq: u64,
-        /// Contiguous applied input seq per window (R04).
-        #[serde(default)]
-        applied_seq_by_window: BTreeMap<u64, u64>,
-        /// Highest received (not necessarily applied) input seq for gap detection (R04).
-        #[serde(default)]
-        last_received_input_seq: u64,
-        /// `false` if the GPUI main-queue barrier, pending inputs, or in-flight save drain timed out.
-        coherent: bool,
-        #[serde(default)]
-        incoherence_reason: Option<String>,
-        #[serde(default)]
-        op_acks: Vec<OpAckRecord>,
-        envelope: HandoffEnvelope,
-    },
-    Heartbeat {
-        mono_ms: u64,
-        frame_count: u64,
-        generation_id: u64,
-    },
-    RequestQuit,
-    SetMenus {
-        menus: Vec<RemoteMenu>,
-    },
-    /// Unified update intent forwarded to Tier 1 Shell (UI never downloads or stages packages).
-    UpdateAction(WorkerUpdateAction),
-    /// Confirm inputs applied on GPUI's main thread plus executed side-effect op IDs.
-    InputApplied {
-        last_applied_seq: u64,
-        /// Window whose input completed on the main thread (R04).
-        #[serde(default)]
-        window_id: Option<u64>,
-        /// Exact individual input seq that just completed (allows strict gap detection in Shell).
-        #[serde(default)]
-        applied_seq: Option<u64>,
-        /// Contiguous applied watermark for `window_id` (R04).
-        #[serde(default)]
-        applied_window_seq: Option<u64>,
-        op_acks: Vec<String>,
-        #[serde(default)]
-        op_outcomes: Vec<OpAckRecord>,
-    },
-    /// Reply to [`ShellToWorker::ProbeMainThread`] from the GPUI main thread.
-    MainThreadPong {
-        probe_id: u64,
-        frame_count: u64,
-        last_applied_input_seq: u64,
-        #[serde(default)]
-        applied_seq_by_window: BTreeMap<u64, u64>,
-    },
-    /// Explicit authority activation acknowledgement before delivering buffered inputs (R05).
-    AuthorityAck {
-        tx_id: String,
-        generation_id: u64,
-        ok: bool,
-        #[serde(default)]
-        detail: Option<String>,
-    },
-    /// Live worker activity state pushed or returned in response to `QueryActivityState` (R06).
-    ActivityState {
-        #[serde(default)]
-        request_id: Option<u64>,
-        report: WorkerActivityReport,
-    },
-    /// Ask Tier 1 Shell to present a native open-file/folder dialog (`SHELL_CAP_FILE_DIALOG_V1`).
-    PromptForPaths {
-        request_id: u64,
-        files: bool,
-        directories: bool,
-        multiple: bool,
-        prompt: Option<String>,
-    },
-    /// Ask Tier 1 Shell to present a native save-file dialog (`SHELL_CAP_FILE_DIALOG_V1`).
-    PromptForNewPath {
-        request_id: u64,
-        directory: String,
-        suggested_name: Option<String>,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bucketed_resize_and_handoff_tlv_roundtrip() {
-        assert_eq!(bucket_surface_dimension(1200.0, 2.0), 2432);
-        assert_eq!(bucket_surface_dimension(1210.0, 2.0), 2432);
-        assert_eq!(bucket_surface_dimension(1.0, 1.0), 128);
-
+    fn handoff_tlv_roundtrip() {
         let mut env = HandoffEnvelope::default();
         let draft = ComposerDraftSnapshot {
             session_id: "s1".into(),
@@ -1540,7 +680,7 @@ mod tests {
         );
 
         let snap = UpdateSnapshotDto {
-            schema_version: 1,
+            schema_version: 2,
             seq: 3,
             live_probed: true,
             tx_id: Some("tx-1".into()),
@@ -1553,35 +693,28 @@ mod tests {
         let encoded = serde_json::to_string(&snap).unwrap();
         let parsed: UpdateSnapshotDto = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed, snap);
-        assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_UNIFIED_UPDATE_V1));
-        assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_INPUT_WATERMARK_V2));
-        assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_SHADOW_FRAME_GATE_V2));
-        assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_ACTIVITY_REPORT_V1));
-        assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_UPDATE_SNAPSHOT_V2));
-        assert!(SHELL_DEFAULT_CAPS.contains(SHELL_CAP_FILE_DIALOG_V1));
 
-        // R07: PartialCompatible + extended ComponentRuntimeDto round-trip & legacy downgrade.
         let partial = UpdateSnapshotDto {
-            schema_version: 1,
+            schema_version: 2,
             seq: 9,
             live_probed: true,
-            tx_id: Some("tx-r07".into()),
+            tx_id: Some("tx-2proc".into()),
             operation: Some(UpdateOperation::Apply),
             phase: UpdatePhase::PartialCompatible,
             result: "partial_compatible".into(),
             partial_compatible: true,
-            bundle_sync_pending: true,
-            shell_restart_required: true,
-            next_action: "apply_missing_steps".into(),
+            bundle_sync_pending: false,
+            shell_restart_required: false,
+            next_action: "wait_for_idle_muxd".into(),
             deferred_components: vec![DeferredComponentDto {
                 role: "muxd".into(),
                 reason: "compatible older muxd kept while PTYs active".into(),
             }],
             runtime_components: vec![ComponentRuntimeDto {
-                role: "ui_worker".into(),
+                role: "app".into(),
                 version: "0.2.0".into(),
                 build: 70,
-                build_id: "ui_worker-0.2.0-b70".into(),
+                build_id: "app-0.2.0-b70".into(),
                 component_hash: "abc".into(),
                 pid: Some(42),
                 exec_generation: 0,
@@ -1597,134 +730,5 @@ mod tests {
         let json_partial = serde_json::to_string(&partial).unwrap();
         let parsed_partial: UpdateSnapshotDto = serde_json::from_str(&json_partial).unwrap();
         assert_eq!(parsed_partial, partial);
-
-        // Legacy JSON missing new R07 fields deserializes cleanly via #[serde(default)].
-        let legacy_json = r#"{"schema_version":1,"seq":2,"live_probed":false,"phase":"ready","result":"ready","runtime_components":[{"role":"shell","version":"0.1.6","build":1,"build_id":"b1","component_hash":"h1","pid":10,"exec_generation":0,"health":"live_not_probed","protocol_summary":"{}"}]}"#;
-        let parsed_legacy: UpdateSnapshotDto = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(parsed_legacy.phase, UpdatePhase::Ready);
-        assert!(parsed_legacy.deferred_components.is_empty());
-        assert!(!parsed_legacy.partial_compatible);
-        assert_eq!(parsed_legacy.runtime_components[0].release_id, None);
-        assert_eq!(parsed_legacy.runtime_components[0].writer_epoch, 0);
-
-        // Legacy HSPv1 receiver downgrade maps PartialCompatible -> RuntimeCommitted with summary.
-        let downgraded = partial.downgrade_for_legacy_receiver();
-        assert_eq!(downgraded.phase, UpdatePhase::RuntimeCommitted);
-        assert_eq!(downgraded.result, "partial_compatible");
-        assert!(downgraded.partial_compatible);
-        assert!(downgraded.bundle_sync_pending);
-        assert!(downgraded.shell_restart_required);
-        assert!(downgraded
-            .deferred_reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("muxd"));
-    }
-
-    #[test]
-    fn contiguous_input_tracker_handles_gaps_duplicates_out_of_order_and_windows() {
-        let mut t = ContiguousInputTracker::default();
-        // Dispatch seqs 1..=12 across 2 windows: odd -> win 1, even -> win 2.
-        for s in 1..=12 {
-            let wid = if s % 2 == 1 { 1 } else { 2 };
-            t.record_dispatched(wid, s);
-        }
-        assert_eq!(t.global_received_max(), 12);
-        assert_eq!(t.global_contiguous_applied(), 0);
-
-        // Apply 1..=10 cleanly.
-        for s in 1..=10 {
-            let wid = if s % 2 == 1 { 1 } else { 2 };
-            t.record_applied(Some(wid), s);
-        }
-        assert_eq!(t.global_contiguous_applied(), 10);
-        assert_eq!(t.window_contiguous_applied(1), 9);
-        assert_eq!(t.window_contiguous_applied(2), 10);
-
-        // Duplicate ACK for 10 & out-of-order ACK for 12 while 11 is still delayed!
-        t.record_applied(Some(2), 10);
-        t.record_applied(Some(2), 12);
-        t.record_applied(Some(2), 12);
-        // Global contiguous MUST NOT jump past 10 because 11 is unapplied!
-        assert_eq!(t.global_contiguous_applied(), 10);
-        assert_eq!(t.pending_count(), 1);
-        // Window 2 has no gap between 10 and 12 (11 belongs to win 1), so win 2 advances to 12,
-        // while win 1 stays at 9!
-        assert_eq!(t.window_contiguous_applied(2), 12);
-        assert_eq!(t.window_contiguous_applied(1), 9);
-
-        let exp = BTreeMap::from([(1, 11), (2, 12)]);
-        assert!(!t.is_caught_up(12, &exp));
-
-        // Now delayed seq 11 finishes -> global jumps cleanly 10 -> 12 and win 1 advances 9 -> 11!
-        t.record_applied(Some(1), 11);
-        assert_eq!(t.global_contiguous_applied(), 12);
-        assert_eq!(t.window_contiguous_applied(1), 11);
-        assert_eq!(t.window_contiguous_applied(2), 12);
-        assert_eq!(t.pending_count(), 0);
-        assert!(t.is_caught_up(12, &exp));
-    }
-
-    #[test]
-    fn classify_input_event_separates_editable_text_from_side_effect_candidates() {
-        assert_eq!(
-            classify_input_event(&RemoteInputEvent::KeyDown {
-                key: "a".into(),
-                key_char: Some("a".into()),
-                is_held: false,
-                modifiers: RemoteModifiers::default(),
-            }),
-            InputSideEffectClass::EditableState
-        );
-        assert_eq!(
-            classify_input_event(&RemoteInputEvent::Ime(RemoteImeEvent::InsertText {
-                text: "中文草稿".into(),
-            })),
-            InputSideEffectClass::EditableState
-        );
-        // Enter, shortcuts, mouse clicks, menu actions, newline pastes are NEVER plain editable text.
-        assert_eq!(
-            classify_input_event(&RemoteInputEvent::KeyDown {
-                key: "enter".into(),
-                key_char: Some("\n".into()),
-                is_held: false,
-                modifiers: RemoteModifiers::default(),
-            }),
-            InputSideEffectClass::SideEffectCandidate
-        );
-        assert_eq!(
-            classify_input_event(&RemoteInputEvent::KeyDown {
-                key: "s".into(),
-                key_char: None,
-                is_held: false,
-                modifiers: RemoteModifiers {
-                    platform: true,
-                    ..Default::default()
-                },
-            }),
-            InputSideEffectClass::SideEffectCandidate
-        );
-        assert_eq!(
-            classify_input_event(&RemoteInputEvent::MouseDown {
-                button: RemoteMouseButton::Left,
-                x: 10.0,
-                y: 20.0,
-                click_count: 1,
-                modifiers: RemoteModifiers::default(),
-            }),
-            InputSideEffectClass::SideEffectCandidate
-        );
-        assert_eq!(
-            classify_input_event(&RemoteInputEvent::Ime(RemoteImeEvent::InsertText {
-                text: "echo hi\n".into(),
-            })),
-            InputSideEffectClass::SideEffectCandidate
-        );
-        assert_eq!(
-            classify_input_event(&RemoteInputEvent::MenuAction {
-                action_id: "save".into(),
-            }),
-            InputSideEffectClass::SideEffectCandidate
-        );
     }
 }

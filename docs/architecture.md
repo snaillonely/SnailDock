@@ -35,7 +35,7 @@ SnailDock 采用 `App + muxd` 双常驻进程架构。每个数据目录在常�
 | `session_worktrees.json` | 会话与 Worktree 的关联 |
 | `usage-index.db` | 用量及提示词索引 |
 | `hooks/` | 离线 Hook 持久队列（`pending_hooks.ndjson`）与事件去重账本 |
-| `update/` | 更新账本、候选版本、下载缓存、接力耗时指标（`relay_timings.jsonl`）和恢复信息 |
+| `update-v2/` | 独立双进程更新账本（`state.db`）、候选版本仓库、下载缓存、接力耗时指标（`relay_timings.jsonl`）和恢复信息 |
 
 本地数据可能含有项目路径、提示词和账号信息。排查问题时仅分享必要且已脱敏的诊断字段。各 Agent 的登录、网络请求和服务端数据处理还取决于对应 CLI 的配置。
 

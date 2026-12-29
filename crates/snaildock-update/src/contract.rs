@@ -13,9 +13,10 @@ use sha2::{Digest, Sha256};
 
 use crate::errors::{ErrorStage, UpdateError, UpdateErrorCode, UpdateResult};
 
-pub const ENVELOPE_FORMAT_V1: &str = "snaildock-release-envelope-v1";
-pub const RELEASE_SIGNING_DOMAIN_V1: &[u8] = b"SnailDock.Release.v1\0";
-pub const UPDATE_ENGINE_SCHEMA_V1: u32 = 1;
+pub const ENVELOPE_FORMAT_V2: &str = "snaildock-release-envelope-v2";
+pub const RELEASE_SIGNING_DOMAIN_V2: &[u8] = b"SnailDock.Release.v2\0";
+pub const UPDATE_ENGINE_SCHEMA_V2: u32 = 2;
+pub const UPDATE_LEDGER_SUBDIR: &str = "update-v2";
 pub const RELEASE_ENVELOPE_ASSET_NAME: &str = "snaildock-release.json";
 
 pub const MAX_ENVELOPE_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -115,59 +116,49 @@ impl ReleaseChannel {
     }
 }
 
-/// The five fixed components required inside every signed SnailDock `.app` bundle.
+/// The three fixed components required inside every signed SnailDock `.app` bundle (`App + muxd + hook`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentId {
-    Shell,
-    UiWorker,
+    App,
     Muxd,
-    Cored,
     Hook,
 }
 
 impl ComponentId {
-    /// Canonical 2-process (`App + muxd`) bundle component set: unified GPUI `App` (`Shell`),
-    /// independent PTY daemon (`Muxd`), and short-lived CLI helper (`Hook`).
-    pub const REQUIRED_TWO_PROCESS: [Self; 3] = [Self::Shell, Self::Muxd, Self::Hook];
-
-    /// Full enum variant list including legacy 5-component roles (`UiWorker`, `Cored`) retained
-    /// for backward deserialization and archived upgrade verification.
-    pub const ALL: [Self; 5] = [
-        Self::Shell,
-        Self::UiWorker,
-        Self::Muxd,
-        Self::Cored,
-        Self::Hook,
-    ];
+    /// Strict 3-component set required in every 2-process (`App + muxd`) release bundle.
+    pub const ALL: [Self; 3] = [Self::App, Self::Muxd, Self::Hook];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Shell => "shell",
-            Self::UiWorker => "ui_worker",
+            Self::App => "app",
             Self::Muxd => "muxd",
-            Self::Cored => "cored",
             Self::Hook => "hook",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "app" => Some(Self::App),
+            "muxd" => Some(Self::Muxd),
+            "hook" => Some(Self::Hook),
+            _ => None,
         }
     }
 
     /// Exact canonical relative path inside `SnailDock.app`.
     pub fn bundle_rel_path(self) -> &'static str {
         match self {
-            Self::Shell => "Contents/MacOS/snaildock",
-            Self::UiWorker => "Contents/Helpers/snaildock-ui-worker",
+            Self::App => "Contents/MacOS/snaildock",
             Self::Muxd => "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd",
-            Self::Cored => "Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored",
             Self::Hook => "Contents/MacOS/snaildock-hook",
         }
     }
 
     pub fn expected_code_id(self, bundle_id: &str) -> String {
         match self {
-            Self::Shell => bundle_id.to_string(),
-            Self::UiWorker => format!("{bundle_id}.worker"),
+            Self::App => bundle_id.to_string(),
             Self::Muxd => format!("{bundle_id}.muxd"),
-            Self::Cored => format!("{bundle_id}.cored"),
             Self::Hook => format!("{bundle_id}.hook"),
         }
     }
@@ -236,15 +227,9 @@ pub struct ComponentSpec {
     pub build_id: String,
     pub protocols: BTreeMap<String, ProtocolRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activation_epoch: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_read: Option<ProtocolRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_write: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub db_read: Option<ProtocolRange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub db_write: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,32 +279,26 @@ impl ReleasePayload {
         })
     }
 
-    pub fn shell_activation_epoch(&self) -> u32 {
-        self.component(ComponentId::Shell)
-            .and_then(|c| c.activation_epoch)
-            .unwrap_or(1)
-    }
-
     /// Strict semantic validation of every field in a signed payload.
     /// Zero implicit defaults for security/contract fields.
     pub fn validate(&self) -> UpdateResult<()> {
-        if self.schema != UPDATE_ENGINE_SCHEMA_V1 {
+        if self.schema != UPDATE_ENGINE_SCHEMA_V2 {
             return Err(UpdateError::new(
                 ErrorStage::Verify,
                 UpdateErrorCode::SchemaUnsupported,
                 format!(
-                    "unsupported release payload schema {} (engine supports {})",
-                    self.schema, UPDATE_ENGINE_SCHEMA_V1
+                    "unsupported release payload schema {} (engine requires {})",
+                    self.schema, UPDATE_ENGINE_SCHEMA_V2
                 ),
             ));
         }
-        if self.min_update_engine_schema > UPDATE_ENGINE_SCHEMA_V1 {
+        if self.min_update_engine_schema > UPDATE_ENGINE_SCHEMA_V2 {
             return Err(UpdateError::new(
                 ErrorStage::Verify,
                 UpdateErrorCode::SchemaUnsupported,
                 format!(
                     "release requires update engine schema >= {} (current: {})",
-                    self.min_update_engine_schema, UPDATE_ENGINE_SCHEMA_V1
+                    self.min_update_engine_schema, UPDATE_ENGINE_SCHEMA_V2
                 ),
             ));
         }
@@ -427,13 +406,10 @@ impl ReleasePayload {
             ));
         }
 
-        // Components: must match either the 2-process 3-component set [Shell, Muxd, Hook]
-        // or the legacy 5-component set [Shell, UiWorker, Muxd, Cored, Hook], with no duplicates.
-        if self.bundle.components.len() != ComponentId::REQUIRED_TWO_PROCESS.len()
-            && self.bundle.components.len() != ComponentId::ALL.len()
-        {
+        // Components: strictly the 3-component set [App, Muxd, Hook], with no duplicates.
+        if self.bundle.components.len() != ComponentId::ALL.len() {
             return Err(invalid_env(format!(
-                "bundle.components must declare 3 (2-process) or 5 (legacy) components, got {}",
+                "bundle.components must declare exactly 3 components [app, muxd, hook], got {}",
                 self.bundle.components.len()
             )));
         }
@@ -489,60 +465,22 @@ impl ReleasePayload {
             if let Some(r) = comp.handoff_read {
                 r.validate(&format!("{}.handoff_read", comp.id.as_str()))?;
             }
-            if let Some(r) = comp.db_read {
-                r.validate(&format!("{}.db_read", comp.id.as_str()))?;
-            }
             match comp.id {
-                ComponentId::Shell => {
-                    if comp.activation_epoch.unwrap_or(0) == 0 {
-                        return Err(invalid_env("shell component must declare activation_epoch >= 1"));
-                    }
-                    if self.bundle.components.len() == ComponentId::ALL.len() {
-                        require_protocol(comp, "surface")?;
-                    }
+                ComponentId::App => {
                     require_protocol(comp, "control")?;
-                }
-                ComponentId::UiWorker => {
-                    require_protocol(comp, "surface")?;
                     require_protocol(comp, "mux")?;
-                    require_protocol(comp, "cored")?;
-                    if comp.handoff_read.is_none() || comp.handoff_write.unwrap_or(0) == 0 {
-                        return Err(invalid_env("ui_worker must declare handoff_read and handoff_write"));
-                    }
                 }
                 ComponentId::Muxd => {
                     require_protocol(comp, "mux")?;
-                    if comp.handoff_read.is_none() || comp.handoff_write.unwrap_or(0) == 0 {
-                        return Err(invalid_env("muxd must declare handoff_read and handoff_write"));
-                    }
-                }
-                ComponentId::Cored => {
-                    require_protocol(comp, "cored")?;
-                    if comp.handoff_read.is_none()
-                        || comp.handoff_write.unwrap_or(0) == 0
-                        || comp.db_read.is_none()
-                        || comp.db_write.unwrap_or(0) == 0
-                    {
-                        return Err(invalid_env(
-                            "cored must declare handoff_read, handoff_write, db_read, and db_write",
-                        ));
-                    }
                 }
                 ComponentId::Hook => {
-                    require_protocol(comp, "cored")?;
+                    require_protocol(comp, "hook")?;
                 }
             }
         }
-        let is_two_proc = seen_ids.len() == ComponentId::REQUIRED_TWO_PROCESS.len()
-            && ComponentId::REQUIRED_TWO_PROCESS
-                .iter()
-                .all(|c| seen_ids.contains(c));
-        let is_legacy_five = seen_ids.len() == ComponentId::ALL.len()
-            && ComponentId::ALL.iter().all(|c| seen_ids.contains(c));
-        if !is_two_proc && !is_legacy_five {
+        if !ComponentId::ALL.iter().all(|c| seen_ids.contains(c)) {
             return Err(invalid_env(
-                "bundle.components must be either [shell, muxd, hook] or [shell, ui_worker, muxd, cored, hook]"
-                    .to_string(),
+                "bundle.components must declare [app, muxd, hook]".to_string(),
             ));
         }
         Ok(())
@@ -731,12 +669,12 @@ impl<'de> Deserialize<'de> for UniqueJsonNode {
 pub fn parse_release_envelope(raw_envelope: &[u8]) -> UpdateResult<(ReleaseEnvelope, Vec<u8>)> {
     let env: ReleaseEnvelope =
         parse_json_strict_no_duplicate_keys(raw_envelope, MAX_ENVELOPE_BYTES)?;
-    if env.format != ENVELOPE_FORMAT_V1 {
+    if env.format != ENVELOPE_FORMAT_V2 {
         return Err(UpdateError::new(
             ErrorStage::Verify,
             UpdateErrorCode::SchemaUnsupported,
             format!(
-                "unsupported envelope format '{}' (expected '{ENVELOPE_FORMAT_V1}')",
+                "unsupported envelope format '{}' (expected '{ENVELOPE_FORMAT_V2}')",
                 env.format
             ),
         ));
@@ -1360,15 +1298,24 @@ fn normalize_collision_key(s: &str) -> String {
         .collect()
 }
 
-pub const SHELL_CODE_FP_MARKER_PREFIX: &[u8] = b"@@SNAILDOCK_SHELL_CODE_FP_V1:";
-pub const SHELL_CODE_FP_MARKER_SUFFIX: &[u8] = b"@@";
+pub const APP_CODE_FP_MARKER_PREFIX: &[u8] = b"@@SNAILDOCK_APP_CODE_FP_V2:";
+pub const MUXD_CODE_FP_MARKER_PREFIX: &[u8] = b"@@SNAILDOCK_MUXD_CODE_FP_V2:";
+pub const CODE_FP_MARKER_SUFFIX: &[u8] = b"@@";
 
-/// Scan a Shell executable binary for its deterministic `@@SNAILDOCK_SHELL_CODE_FP_V1:<64-hex>@@`
-/// source fingerprint marker (returns `None` for legacy binaries or synthetic non-Mach-O test shims).
-pub fn extract_shell_code_fingerprint(path: &Path) -> Option<String> {
+/// Scan an App executable binary for its deterministic `@@SNAILDOCK_APP_CODE_FP_V2:<64-hex>@@`
+/// functional source fingerprint marker (`B5`).
+pub fn extract_app_code_fingerprint(path: &Path) -> Option<String> {
+    extract_prefixed_64hex_marker(path, APP_CODE_FP_MARKER_PREFIX, CODE_FP_MARKER_SUFFIX)
+}
+
+/// Scan a `snaildock-muxd` executable binary for its deterministic
+/// `@@SNAILDOCK_MUXD_CODE_FP_V2:<64-hex>@@` functional source fingerprint marker (`B5`).
+pub fn extract_muxd_code_fingerprint(path: &Path) -> Option<String> {
+    extract_prefixed_64hex_marker(path, MUXD_CODE_FP_MARKER_PREFIX, CODE_FP_MARKER_SUFFIX)
+}
+
+fn extract_prefixed_64hex_marker(path: &Path, prefix: &[u8], suffix: &[u8]) -> Option<String> {
     let mut f = fs::File::open(path).ok()?;
-    let prefix = SHELL_CODE_FP_MARKER_PREFIX;
-    let suffix = SHELL_CODE_FP_MARKER_SUFFIX;
     let marker_len = prefix.len() + 64 + suffix.len();
     let mut buf = vec![0u8; 256 * 1024 + marker_len];
     let mut carry = 0usize;

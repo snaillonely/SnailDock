@@ -34,10 +34,10 @@ use snaildock_update::{
     BundleSpec, BundleVerificationReport, Cancellation, CandidateArchiveLocation, ComponentId,
     ComponentSpec, DownloadProgress, DownloadProgressMeta, DownloadStreamEvent,
     DurableInstallIntent, ErrorStage, HttpResponseMeta, HttpTransport, InstallIntentState,
-    InstallMode, InstalledBundleCheck, ProtocolRange, ReleaseCandidate, ReleaseChannel,
+    InstalledBundleCheck, ProtocolRange, ReleaseCandidate, ReleaseChannel,
     ReleasePayload, ReleaseSource, ReqwestTransport, TrustRoot, TrustedPublicKey, UpdateEngine,
     UpdateError, UpdateErrorCode, UpdateProxy, UpdateResult, LONG_TERM_RETRY_DELAYS_SECS,
-    PRODUCT_NAME, SHORT_RETRY_DELAYS_SECS, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
+    PRODUCT_NAME, SHORT_RETRY_DELAYS_SECS, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V2,
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -670,10 +670,18 @@ fn r11_digest_mismatch_rediscovers_envelope_replans_and_never_blacklists_version
             fs::write(&p, format!("#!/bin/sh\necho {name}-{build}-{}\n", cid.as_str())).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             let mut protos = BTreeMap::new();
-            protos.insert("surface".into(), ProtocolRange(1, 1));
-            protos.insert("mux".into(), ProtocolRange(1, 1));
-            protos.insert("cored".into(), ProtocolRange(1, 1));
-            protos.insert("control".into(), ProtocolRange(1, 1));
+            match cid {
+                ComponentId::App => {
+                    protos.insert("control".into(), ProtocolRange(1, 1));
+                    protos.insert("mux".into(), ProtocolRange(1, 1));
+                }
+                ComponentId::Muxd => {
+                    protos.insert("mux".into(), ProtocolRange(1, 1));
+                }
+                ComponentId::Hook => {
+                    protos.insert("hook".into(), ProtocolRange(1, 1));
+                }
+            }
             comps.push(ComponentSpec {
                 id: cid,
                 path: cid.bundle_rel_path().into(),
@@ -682,11 +690,8 @@ fn r11_digest_mismatch_rediscovers_envelope_replans_and_never_blacklists_version
                 code_id: cid.expected_code_id(STABLE_BUNDLE_ID),
                 build_id: format!("b{build}"),
                 protocols: protos,
-                activation_epoch: (cid == ComponentId::Shell).then_some(1),
-                handoff_read: Some(ProtocolRange(1, 1)),
-                handoff_write: Some(1),
-                db_read: Some(ProtocolRange(1, 1)),
-                db_write: Some(1),
+                handoff_read: None,
+                handoff_write: None,
             });
         }
         fs::write(
@@ -705,7 +710,7 @@ fn r11_digest_mismatch_rediscovers_envelope_replans_and_never_blacklists_version
         let dmg_sha = sha256_bytes(&dmg_bytes);
         adapter.apps.lock().insert(dmg_sha.clone(), app_dir);
         let payload = ReleasePayload {
-            schema: UPDATE_ENGINE_SCHEMA_V1,
+            schema: UPDATE_ENGINE_SCHEMA_V2,
             product: PRODUCT_NAME.into(),
             bundle_id: STABLE_BUNDLE_ID.into(),
             channel: ReleaseChannel::Stable,
@@ -718,7 +723,7 @@ fn r11_digest_mismatch_rediscovers_envelope_replans_and_never_blacklists_version
             published_at: "2026-12-26T00:00:00Z".into(),
             key_id: "r11-k".into(),
             min_macos: "14.0".into(),
-            min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V1,
+            min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V2,
             apple_team_id: "TEAM123456".into(),
             archive: ArchiveSpec {
                 format: "dmg".into(),
@@ -835,7 +840,7 @@ fn r11_digest_mismatch_rediscovers_envelope_replans_and_never_blacklists_version
             superseded_installs: Vec::new(),
             replaced_unconfirmed: None,
             linked_restart: None,
-            mode: InstallMode::InstallAfterShellExit,
+            await_boot_receipt: true,
             silent_relaunch: false,
             used_apfs_swap: true,
             state: InstallIntentState::InstalledAwaitingBootReady,

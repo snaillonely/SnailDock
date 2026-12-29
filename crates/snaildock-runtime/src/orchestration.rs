@@ -385,29 +385,13 @@ impl CtlIdentityRegistry {
     fn issue(&self, id: TrustedCtlIdentity) -> String {
         let tok = format!("ctl_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let hash = Self::hash(&tok);
-        let cored_rec = snaildock_domain::CoredCtlIdentityRecord {
-            session_id: id.session_id.clone(),
-            role: match id.role {
-                CtlRole::Lead => "lead".to_string(),
-                CtlRole::Worker => "worker".to_string(),
-            },
-            depth: id.depth,
-            run_id: id.run_id.clone(),
-            step_id: id.step_id.clone(),
-        };
         let snap = {
             let mut map = self.token_hashes.write();
             map.retain(|_, v| v.session_id != id.session_id);
-            map.insert(hash.clone(), id);
+            map.insert(hash, id);
             self.persist_path.is_some().then(|| map.clone())
         };
-        if let Some(cored) = crate::cored_client::active_cored_client() {
-            if !crate::cored_client::is_tier2_shadow_readonly() {
-                let _ = cored.register_ctl_identity(hash, cored_rec);
-            }
-        } else {
-            self.enqueue_persist(snap);
-        }
+        self.enqueue_persist(snap);
         tok
     }
 

@@ -5,7 +5,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::bundle::{BundleAdapter, BundleVerificationReport};
-use crate::contract::{ComponentId, ReleaseId, ReleasePayload};
+use crate::contract::{ComponentId, ReleaseId, ReleasePayload, UPDATE_LEDGER_SUBDIR};
 use crate::errors::{ErrorStage, UpdateError, UpdateErrorCode, UpdateResult};
 use crate::install::{current_pid_start_identity, DurableInstallIntent, InstallRequest};
 use crate::journal::{
@@ -90,7 +90,7 @@ pub struct ReleaseStore {
 
 impl ReleaseStore {
     pub fn new(data_dir: &Path) -> UpdateResult<Self> {
-        let root_dir = data_dir.join("update");
+        let root_dir = data_dir.join(UPDATE_LEDGER_SUBDIR);
         for sub in [
             "",
             "locks",
@@ -503,10 +503,10 @@ impl ReleaseStore {
         if let Some(id) = dep.desired_release_id {
             keep_releases.insert(id.to_hex());
         }
-        if let Some(id) = dep.pending_shell_release_id {
+        if let Some(id) = dep.pending_app_release_id {
             keep_releases.insert(id.to_hex());
         }
-        if let Some(id) = dep.status_meta.shell_code_matched_release_id {
+        if let Some(id) = dep.status_meta.app_code_matched_release_id {
             keep_releases.insert(id.to_hex());
         }
         if let Some(ref inst) = dep.installed_bundle_identity {
@@ -582,11 +582,6 @@ impl ReleaseStore {
             }
             if !att.status.is_terminal() {
                 open_running_txs.insert(att.tx_id.clone());
-            }
-        }
-        for step in &snap.open_steps {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&step.intent_json) {
-                collect_release_ids_from_json(&val, &mut keep_releases);
             }
         }
 
@@ -704,27 +699,6 @@ impl ReleaseStore {
     }
 }
 
-fn collect_release_ids_from_json(val: &serde_json::Value, keep: &mut HashSet<String>) {
-    match val {
-        serde_json::Value::String(s) => {
-            if ReleaseId::from_hex(s).is_ok() {
-                keep.insert(s.clone());
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for v in arr {
-                collect_release_ids_from_json(v, keep);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for v in map.values() {
-                collect_release_ids_from_json(v, keep);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn collect_runtime_set_refs(dep: &DeploymentRecord, keep: &mut HashSet<String>) {
     for set in [
         dep.current_runtime_set.as_ref(),
@@ -734,10 +708,8 @@ fn collect_runtime_set_refs(dep: &DeploymentRecord, keep: &mut HashSet<String>) 
     .flatten()
     {
         for r in [
-            set.shell_release.as_deref(),
-            set.worker_release.as_deref(),
+            set.app_release.as_deref(),
             set.muxd_release.as_deref(),
-            set.cored_release.as_deref(),
             set.hook_release.as_deref(),
         ]
         .into_iter()

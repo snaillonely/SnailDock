@@ -36,7 +36,7 @@ use snaildock_update::{
     ReleaseChannel, ReleaseId, ReleasePayload, RuntimeSetRecord, TrustRoot, TrustedPublicKey,
     UpdateEngine, UpdateErrorCode, DEV_BUNDLE_ID, MAX_ARCHIVE_BYTES, MAX_BUNDLE_ENTRY_COUNT,
     MAX_BUNDLE_TOTAL_BYTES, MAX_ENVELOPE_BYTES, PRODUCT_NAME, STABLE_BUNDLE_ID,
-    UPDATE_ENGINE_SCHEMA_V1,
+    UPDATE_ENGINE_SCHEMA_V2,
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -140,7 +140,7 @@ fn populate_macho_app(
         build,
         true,
     );
-    for cid in ComponentId::REQUIRED_TWO_PROCESS {
+    for cid in ComponentId::ALL {
         if omit_comp == Some(cid) {
             continue;
         }
@@ -229,13 +229,21 @@ fn build_signed_payload_and_envelope(
 ) -> (ReleasePayload, Vec<u8>, ReleaseId) {
     let seal = compute_bundle_tree_seal(app_for_specs).unwrap();
     let mut components = Vec::new();
-    for cid in ComponentId::REQUIRED_TWO_PROCESS {
+    for cid in ComponentId::ALL {
         let p = app_for_specs.join(cid.bundle_rel_path());
         let mut protocols = BTreeMap::new();
-        protocols.insert("surface".into(), ProtocolRange(1, 1));
-        protocols.insert("control".into(), ProtocolRange(1, 1));
-        protocols.insert("mux".into(), ProtocolRange(1, 1));
-        protocols.insert("cored".into(), ProtocolRange(1, 1));
+        match cid {
+            ComponentId::App => {
+                protocols.insert("control".into(), ProtocolRange(1, 1));
+                protocols.insert("mux".into(), ProtocolRange(1, 1));
+            }
+            ComponentId::Muxd => {
+                protocols.insert("mux".into(), ProtocolRange(1, 1));
+            }
+            ComponentId::Hook => {
+                protocols.insert("hook".into(), ProtocolRange(1, 1));
+            }
+        }
         components.push(ComponentSpec {
             id: cid,
             path: cid.bundle_rel_path().into(),
@@ -244,15 +252,12 @@ fn build_signed_payload_and_envelope(
             code_id: cid.expected_code_id(bundle_id),
             build_id: format!("b{build}"),
             protocols,
-            activation_epoch: (cid == ComponentId::Shell).then_some(1),
-            handoff_read: Some(ProtocolRange(1, 1)),
-            handoff_write: Some(1),
-            db_read: Some(ProtocolRange(1, 1)),
-            db_write: Some(1),
+            handoff_read: None,
+            handoff_write: None,
         });
     }
     let payload = ReleasePayload {
-        schema: UPDATE_ENGINE_SCHEMA_V1,
+        schema: UPDATE_ENGINE_SCHEMA_V2,
         product: PRODUCT_NAME.into(),
         bundle_id: bundle_id.into(),
         channel,
@@ -265,7 +270,7 @@ fn build_signed_payload_and_envelope(
         published_at: "2026-12-26T00:00:00Z".into(),
         key_id: key_id.into(),
         min_macos: "13.0".into(),
-        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V1,
+        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V2,
         apple_team_id: team_id.into(),
         archive: ArchiveSpec {
             format: "dmg".into(),
@@ -442,10 +447,8 @@ fn r12_sec01_to_sec04_real_macos_dmg_macho_signature_cache_escape_limits_and_rep
         let mut dep = engine.journal().load_deployment().unwrap();
         let rt = RuntimeSetRecord {
             set_id: "set-base-10".into(),
-            shell_release: Some(base_rel_id.to_hex()),
-            worker_release: Some(base_rel_id.to_hex()),
+            app_release: Some(base_rel_id.to_hex()),
             muxd_release: Some(base_rel_id.to_hex()),
-            cored_release: Some(base_rel_id.to_hex()),
             hook_release: Some(base_rel_id.to_hex()),
             verified_healthy_at: Some(100),
         };
@@ -481,7 +484,7 @@ fn r12_sec01_to_sec04_real_macos_dmg_macho_signature_cache_escape_limits_and_rep
         assert_eq!(
             dep.current_runtime_set
                 .as_ref()
-                .and_then(|s| s.worker_release.as_deref()),
+                .and_then(|s| s.app_release.as_deref()),
             Some(base_rel_id.to_hex().as_str()),
             "[{label}] current_runtime_set mutated on rejection!"
         );
@@ -1494,23 +1497,19 @@ elif tool == "stapler":
             .replace('"', "\\\"");
 
         for (cid, role_str, protos_json) in [
-            (
-                ComponentId::Shell,
-                "shell",
-                r#"{"surface":[1,1],"control":[1,1]}"#,
-            ),
+            (ComponentId::App, "app", r#"{"control":[1,1],"mux":[1,1]}"#),
             (ComponentId::Muxd, "muxd", r#"{"mux":[1,1]}"#),
-            (ComponentId::Hook, "hook", r#"{"cored":[1,1]}"#),
+            (ComponentId::Hook, "hook", r#"{"hook":[1,1]}"#),
         ] {
             let bin_out = app_dir.join(cid.bundle_rel_path());
             fs::create_dir_all(bin_out.parent().unwrap()).unwrap();
             let c_src = out_dir.join(format!("shim-{}.c", cid.as_str()));
             let ri_json = format!(
-                r#"{{"role":"{role_str}","version":"{ver}","build":{build},"protocols":{protos_json},"activation_epoch":1}}"#
+                r#"{{"role":"{role_str}","version":"{ver}","build":{build},"protocols":{protos_json}}}"#
             )
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-            let body = if cid == ComponentId::Shell {
+            let body = if cid == ComponentId::App {
                 format!(
                     r#"#include <stdio.h>
 #include <string.h>
@@ -1684,23 +1683,26 @@ int main(void) {{
         .current_dir(&clone_a)
         .args([
             "scripts/release_gate_macos.sh",
-            "verify-archived-upgrade",
+            "verify-isolated-upgrade",
             "--context",
             ctx100.to_str().unwrap(),
             "--downloaded-dir",
             dl100.to_str().unwrap(),
+            "--verify-bin",
+            snaildock_bin.to_str().unwrap(),
             "--report-out",
             rep100.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
+            "--allow-packaging-shim",
+            "--seed-trust-data-dir",
+            trust_data_dir.to_str().unwrap(),
         ])
         .status()
         .unwrap()
         .success());
     let rep100_v: serde_json::Value =
         serde_json::from_slice(&fs::read(&rep100).unwrap()).unwrap();
-    assert_eq!(rep100_v["mode"].as_str(), Some("bootstrap_first_v1_release"));
-    assert_eq!(rep100_v["one_time_manual_install_required"].as_bool(), Some(true));
+    assert_eq!(rep100_v["mode"].as_str(), Some("packaging_shim_rehearsal"));
+    assert_eq!(rep100_v["full_upgrade_verified"].as_bool(), Some(false));
 
     assert!(Command::new("bash")
         .current_dir(&clone_a)
@@ -1709,6 +1711,7 @@ int main(void) {{
             "publish-atomic",
             "--context",
             ctx100.to_str().unwrap(),
+            "--require-upgrade-gate",
             "--gh-bin",
             mock_gh.to_str().unwrap(),
         ])
@@ -1866,30 +1869,30 @@ int main(void) {{
         let ent = ent.unwrap();
         fs::copy(ent.path(), corrupted_dl.join(ent.file_name())).unwrap();
     }
-    // Corrupt the downloaded candidate envelope before running `verify-archived-upgrade`!
+    // Corrupt the downloaded candidate envelope before running `verify-isolated-upgrade`!
     fs::write(corrupted_dl.join("snaildock-release.json"), b"{corrupt}").unwrap();
     let failed_upg = Command::new("bash")
         .current_dir(&clone_a)
         .args([
             "scripts/release_gate_macos.sh",
-            "verify-archived-upgrade",
+            "verify-isolated-upgrade",
             "--context",
             ctx101.to_str().unwrap(),
             "--downloaded-dir",
             corrupted_dl.to_str().unwrap(),
+            "--verify-bin",
+            snaildock_bin.to_str().unwrap(),
             "--report-out",
             out101.join("bad_upg.json").to_str().unwrap(),
-            "--require-archived-old",
+            "--allow-packaging-shim",
             "--seed-trust-data-dir",
             trust_data_dir.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(
         !failed_upg.status.success(),
-        "corrupted/failing archived old->new upgrade MUST fail closed!"
+        "corrupted candidate in isolated upgrade gate MUST fail closed!"
     );
     assert_eq!(
         current_latest().as_deref(),
@@ -1897,24 +1900,23 @@ int main(void) {{
         "production latest MUST remain v0.1.7 when upgrade gate fails"
     );
 
-    // P1-06: Calling `verify-archived-upgrade` on a C packaging shim WITHOUT `--allow-packaging-shim`
-    // MUST fail closed so wrapper shims can NEVER masquerade as full archived upgrades!
+    // Calling `verify-isolated-upgrade` on a C packaging shim WITHOUT `--allow-packaging-shim`
+    // MUST fail closed so wrapper shims can NEVER masquerade as full isolated upgrades!
     let shim_rejected = Command::new("bash")
         .current_dir(&clone_a)
         .args([
             "scripts/release_gate_macos.sh",
-            "verify-archived-upgrade",
+            "verify-isolated-upgrade",
             "--context",
             ctx101.to_str().unwrap(),
             "--downloaded-dir",
             dl101.to_str().unwrap(),
+            "--verify-bin",
+            snaildock_bin.to_str().unwrap(),
             "--report-out",
             out101.join("shim_rejected.json").to_str().unwrap(),
-            "--require-archived-old",
             "--seed-trust-data-dir",
             trust_data_dir.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -1930,19 +1932,18 @@ int main(void) {{
         .current_dir(&clone_a)
         .args([
             "scripts/release_gate_macos.sh",
-            "verify-archived-upgrade",
+            "verify-isolated-upgrade",
             "--context",
             ctx101.to_str().unwrap(),
             "--downloaded-dir",
             dl101.to_str().unwrap(),
+            "--verify-bin",
+            snaildock_bin.to_str().unwrap(),
             "--report-out",
             rep101.to_str().unwrap(),
-            "--require-archived-old",
             "--allow-packaging-shim",
             "--seed-trust-data-dir",
             trust_data_dir.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -1957,8 +1958,6 @@ int main(void) {{
     assert_eq!(rep101_v["mode"].as_str(), Some("packaging_shim_rehearsal"));
     assert_eq!(rep101_v["full_upgrade_verified"].as_bool(), Some(false));
     assert_eq!(rep101_v["boot_receipt_verified"].as_bool(), Some(false));
-    assert_eq!(rep101_v["from_release"]["release_tag"].as_str(), Some("v0.1.7"));
-    assert_eq!(rep101_v["from_release"]["build"].as_u64(), Some(100));
     assert_eq!(rep101_v["high_water_build"].as_u64(), Some(101));
 
     // Atomically publish `v0.1.8` (build 101) -> becomes `latest`!
@@ -1969,6 +1968,7 @@ int main(void) {{
             "publish-atomic",
             "--context",
             ctx101.to_str().unwrap(),
+            "--require-upgrade-gate",
             "--gh-bin",
             mock_gh.to_str().unwrap(),
         ])
@@ -2451,8 +2451,8 @@ else:
 }
 
 #[test]
-fn p1_06_verify_archived_upgrade_executes_full_isolated_old_to_new_skip_and_rollback_with_honest_modes() {
-    let dir = tmp_dir("p1-06-full-archived-upg");
+fn stage05_verify_isolated_upgrade_executes_ab_online_discovery_staging_and_rollback_with_honest_headless_modes() {
+    let dir = tmp_dir("stage05-isolated-upg");
     let root_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -2465,7 +2465,7 @@ fn p1_06_verify_archived_upgrade_executes_full_isolated_old_to_new_skip_and_roll
     let muxd_bin = workspace_bin("snaildock-muxd");
     let hook_bin = workspace_bin("snaildock-hook");
 
-    // Isolated dev trust root for real UDZO DMG + Ed25519 envelope verification.
+    // Isolated dev trust root for real ULFO DMG + Ed25519 v2 envelope verification.
     let trust_data_dir = dir.join("trust-seed");
     let (dev_prof, _) = init_or_load_dev_trust_profile(
         &trust_data_dir,
@@ -2477,64 +2477,8 @@ fn p1_06_verify_archived_upgrade_executes_full_isolated_old_to_new_skip_and_roll
     let dev_key_id = dev_prof.key_id;
     let priv_key_path = trust_data_dir.join("dev-trust/dev-ed25519.pkcs8");
 
-    // Strict mock-gh registry (enforces gh 2.107.0 --json fields).
-    let gh_reg = dir.join("gh_registry.json");
-    fs::write(&gh_reg, r#"{"releases":{},"latest":null}"#).unwrap();
-    let mock_gh = dir.join("mock-gh");
-    fs::write(
-        &mock_gh,
-        format!(
-            r#"#!/usr/bin/env python3
-import fnmatch, json, pathlib, shutil, sys
-REG = pathlib.Path({reg:?})
-LIST_FIELDS = {{"createdAt","isDraft","isImmutable","isLatest","isPrerelease","name","publishedAt","tagName"}}
-VIEW_FIELDS = {{"apiUrl","assets","author","body","createdAt","databaseId","id","isDraft","isImmutable","isPrerelease","name","publishedAt","tagName","tarballUrl","targetCommitish","uploadUrl","url","zipballUrl"}}
-def check_fields(argv, allowed):
-    if "--json" not in argv:
-        return None
-    fields = [f.strip() for f in argv[argv.index("--json") + 1].split(",") if f.strip()]
-    for f in fields:
-        if f not in allowed:
-            sys.stderr.write(f'Unknown JSON field: "{{f}}"\n')
-            sys.exit(1)
-    return fields
-args = sys.argv[1:]
-sub = args[1]
-db = json.loads(REG.read_text(encoding="utf-8"))
-if sub == "list":
-    fields = check_fields(args, LIST_FIELDS)
-    out = []
-    for tag, r in db["releases"].items():
-        row = {{"tagName": tag, "isDraft": r["isDraft"], "isPrerelease": False, "isLatest": db.get("latest") == tag}}
-        out.append({{k: row[k] for k in fields}} if fields else row)
-    print(json.dumps(out))
-elif sub == "view":
-    fields = check_fields(args, VIEW_FIELDS)
-    tag = args[2]
-    r = db["releases"][tag]
-    row = {{"tagName": tag, "isDraft": r["isDraft"], "targetCommitish": r["targetCommitish"], "assets": [{{"name": n}} for n in sorted(r["assets"].keys())]}}
-    print(json.dumps({{k: row[k] for k in fields}} if fields else row))
-elif sub == "download":
-    tag = args[2]
-    r = db["releases"][tag]
-    out_dir = pathlib.Path(args[args.index("--dir") + 1])
-    patterns = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--pattern"]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for name, src in r["assets"].items():
-        if not patterns or any(fnmatch.fnmatch(name, p) for p in patterns):
-            shutil.copy2(src, out_dir / name)
-else:
-    sys.exit(2)
-"#,
-            reg = gh_reg.to_string_lossy(),
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&mock_gh, fs::Permissions::from_mode(0o755)).unwrap();
-
-    // Pre-strip our genuine compiled Rust binaries ONCE into `stripped-cache/` and stamp each release's
-    // fixed 160-byte `EMBEDDED_RELEASE_STAMP_SLOT` before ad-hoc signing so every version (`v0.1.7` b100,
-    // `v0.1.8` b101, `v0.1.10` b105) ships 5 genuinely distinct Mach-O binaries with native `(version, build, commit)`!
+    // Pre-strip our genuine compiled 3 Rust binaries ONCE into `stripped-cache/` and stamp the release
+    // `EMBEDDED_RELEASE_STAMP_SLOT` before ad-hoc signing so the candidate ships 3 genuinely stamped Mach-O binaries.
     let stripped_cache = dir.join("stripped-cache");
     fs::create_dir_all(&stripped_cache).unwrap();
     let cache_strip = |name: &str, src: &Path| -> PathBuf {
@@ -2546,7 +2490,7 @@ else:
             .status();
         dst
     };
-    let base_shell = cache_strip("snaildock", &snaildock_bin);
+    let base_app = cache_strip("snaildock", &snaildock_bin);
     let base_muxd = cache_strip("snaildock-muxd", &muxd_bin);
     let base_hook = cache_strip("snaildock-hook", &hook_bin);
 
@@ -2606,7 +2550,7 @@ else:
         .unwrap();
 
         for (cid, src_bin) in [
-            (ComponentId::Shell, &base_shell),
+            (ComponentId::App, &base_app),
             (ComponentId::Muxd, &base_muxd),
             (ComponentId::Hook, &base_hook),
         ] {
@@ -2646,7 +2590,7 @@ else:
             .unwrap();
         assert!(
             hdi_out.status.success(),
-            "hdiutil create UDZO failed: {}",
+            "hdiutil create ULFO failed: {}",
             String::from_utf8_lossy(&hdi_out.stderr)
         );
         let _ = fs::remove_dir_all(&dmg_stage);
@@ -2701,182 +2645,99 @@ else:
         ctx["app_bundle"] = serde_json::Value::String(app_dir.to_string_lossy().into_owned());
         ctx["dmg_path"] = serde_json::Value::String(dmg_path.to_string_lossy().into_owned());
         ctx["envelope_path"] = serde_json::Value::String(env_path.to_string_lossy().into_owned());
+        ctx["draft_readback_verified"] = serde_json::Value::Bool(true);
         let ctx_path = rel_dir.join("release_context.json");
         fs::write(&ctx_path, serde_json::to_vec_pretty(&ctx).unwrap()).unwrap();
         (rel_dir, ctx)
     };
 
-    let (dir100, ctx100) = build_genuine_release("0.1.7", 100, "a100c0ffee11");
-    let (dir101, ctx101) = build_genuine_release("0.1.8", 101, "b101c0ffee22");
-    let (dir105, ctx105) = build_genuine_release("0.1.10", 105, "c105c0ffee33");
-    assert_ne!(ctx100["tree_sha256"], ctx101["tree_sha256"]);
-    assert_ne!(ctx101["tree_sha256"], ctx105["tree_sha256"]);
+    let (dir101, _ctx101) = build_genuine_release("0.1.8", 101, "b101c0ffee22");
 
-    // --- Case 1: First-v1 bootstrap boundary (empty v1 history) -> explicit `bootstrap_first_v1_release`
-    //             (`full_upgrade_verified == false`, rejected when `--require-full-upgrade` is passed).
-    let rep_boot = dir.join("rep-bootstrap.json");
-    let boot_ok = Command::new("bash")
-        .args([
-            gate_script.to_str().unwrap(),
-            "verify-archived-upgrade",
-            "--context",
-            dir100.join("release_context.json").to_str().unwrap(),
-            "--downloaded-dir",
-            dir100.to_str().unwrap(),
-            "--report-out",
-            rep_boot.to_str().unwrap(),
-            "--seed-trust-data-dir",
-            trust_data_dir.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(boot_ok.status.success());
-    let boot_v: serde_json::Value = serde_json::from_slice(&fs::read(&rep_boot).unwrap()).unwrap();
-    assert_eq!(boot_v["mode"].as_str(), Some("bootstrap_first_v1_release"));
-    assert_eq!(boot_v["full_upgrade_verified"].as_bool(), Some(false));
-    assert_eq!(boot_v["boot_receipt_verified"].as_bool(), Some(false));
-    assert_eq!(boot_v["one_time_manual_install_required"].as_bool(), Some(true));
-
-    // --- Case 2: Direct previous release full upgrade (`v0.1.7` b100 -> `v0.1.8` b101) ---
-    let reg_v1 = serde_json::json!({
-        "latest": "v0.1.7",
-        "releases": {
-            "v0.1.7": {
-                "isDraft": false,
-                "targetCommitish": "a100c0ffee11",
-                "assets": {
-                    "snaildock-release.json": ctx100["envelope_path"],
-                    "SnailDock-Dev-0.1.7-100-macos-arm64.dmg": ctx100["dmg_path"],
-                }
-            }
-        }
-    });
-    fs::write(&gh_reg, serde_json::to_vec_pretty(&reg_v1).unwrap()).unwrap();
-
-    let rep101 = dir.join("rep-100-to-101.json");
+    // --- Case 1: Genuine current-build isolated `App A -> App B` online loopback discovery + staging + swap + muxd survival + rollback drill ---
+    let rep101 = dir.join("rep-isolated-101.json");
     let out101 = Command::new("bash")
         .args([
             gate_script.to_str().unwrap(),
-            "verify-archived-upgrade",
+            "verify-isolated-upgrade",
             "--context",
             dir101.join("release_context.json").to_str().unwrap(),
             "--downloaded-dir",
             dir101.to_str().unwrap(),
+            "--verify-bin",
+            snaildock_bin.to_str().unwrap(),
             "--report-out",
             rep101.to_str().unwrap(),
-            "--require-archived-old",
-            "--require-full-upgrade",
             "--seed-trust-data-dir",
             trust_data_dir.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(
         out101.status.success(),
-        "adjacent archived upgrade gate failed:\nstdout: {}\nstderr: {}",
+        "verify-isolated-upgrade failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out101.stdout),
         String::from_utf8_lossy(&out101.stderr)
     );
     let rep101_v: serde_json::Value = serde_json::from_slice(&fs::read(&rep101).unwrap()).unwrap();
-    assert_eq!(rep101_v["mode"].as_str(), Some("full_archived_upgrade_boot_verified"));
-    assert_eq!(rep101_v["full_upgrade_verified"].as_bool(), Some(true));
-    assert_eq!(rep101_v["boot_receipt_verified"].as_bool(), Some(true));
+    assert_eq!(
+        rep101_v["mode"].as_str(),
+        Some("isolated_ab_online_and_rollback_verified_no_gui")
+    );
+    assert_eq!(
+        rep101_v["full_upgrade_verified"].as_bool(),
+        Some(false),
+        "headless CLI gate MUST NOT masquerade as a live GUI WindowServer dual-window relay"
+    );
+    assert_eq!(rep101_v["boot_receipt_verified"].as_bool(), Some(false));
     assert_eq!(rep101_v["isolation_containment_verified"].as_bool(), Some(true));
+    assert_eq!(rep101_v["rolled_back_to_lkg"].as_bool(), Some(false));
     assert_eq!(rep101_v["from_release"]["build"].as_u64(), Some(100));
-    assert_eq!(rep101_v["from_release"]["commit"].as_str(), Some("a100c0ffee11"));
     assert_eq!(rep101_v["to_release"]["build"].as_u64(), Some(101));
-    assert_eq!(rep101_v["to_release"]["commit"].as_str(), Some("b101c0ffee22"));
-    assert!(rep101_v["transactions"]["check_tx_id"].as_str().is_some());
-    assert!(rep101_v["transactions"]["prepare_tx_id"].as_str().is_some());
-    assert!(rep101_v["transactions"]["apply_tx_id"].as_str().is_some());
-    assert!(rep101_v["transactions"]["restart_tx_id"].as_str().is_some());
-    assert_eq!(rep101_v["runtime_verification"]["restored_windows"].as_u64(), Some(2));
-    assert_eq!(rep101_v["runtime_verification"]["restored_on_worker_build"].as_u64(), Some(101));
-    assert_eq!(rep101_v["runtime_verification"]["backup_dirs_remaining"].as_u64(), Some(0));
+    assert_eq!(rep101_v["backup_dirs_remaining"].as_u64(), Some(0));
+    assert_eq!(rep101_v["high_water_build"].as_u64(), Some(101));
 
-    // --- Case 3: Skip-version full upgrade (`v0.1.7` b100 -> `v0.1.10` b105 over published `v0.1.8` b101) ---
-    let reg_v2 = serde_json::json!({
-        "latest": "v0.1.8",
-        "releases": {
-            "v0.1.7": {
-                "isDraft": false,
-                "targetCommitish": "a100c0ffee11",
-                "assets": {
-                    "snaildock-release.json": ctx100["envelope_path"],
-                    "SnailDock-Dev-0.1.7-100-macos-arm64.dmg": ctx100["dmg_path"],
-                }
-            },
-            "v0.1.8": {
-                "isDraft": false,
-                "targetCommitish": "b101c0ffee22",
-                "assets": {
-                    "snaildock-release.json": ctx101["envelope_path"],
-                    "SnailDock-Dev-0.1.8-101-macos-arm64.dmg": ctx101["dmg_path"],
-                }
-            }
-        }
-    });
-    fs::write(&gh_reg, serde_json::to_vec_pretty(&reg_v2).unwrap()).unwrap();
-
-    let rep_skip = dir.join("rep-100-skip-to-105.json");
-    let out_skip = Command::new("bash")
+    // --- Case 2: `--require-gui-relay` MUST fail closed in headless mode ---
+    let rep_gui = dir.join("rep-gui-rejected.json");
+    let out_gui = Command::new("bash")
         .args([
             gate_script.to_str().unwrap(),
-            "verify-archived-upgrade",
+            "verify-isolated-upgrade",
             "--context",
-            dir105.join("release_context.json").to_str().unwrap(),
+            dir101.join("release_context.json").to_str().unwrap(),
             "--downloaded-dir",
-            dir105.to_str().unwrap(),
+            dir101.to_str().unwrap(),
+            "--verify-bin",
+            snaildock_bin.to_str().unwrap(),
             "--report-out",
-            rep_skip.to_str().unwrap(),
-            "--from-tag",
-            "v0.1.7",
-            "--require-archived-old",
-            "--require-full-upgrade",
+            rep_gui.to_str().unwrap(),
+            "--require-gui-relay",
             "--seed-trust-data-dir",
             trust_data_dir.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(
-        out_skip.status.success(),
-        "skip-version archived upgrade gate failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out_skip.stdout),
-        String::from_utf8_lossy(&out_skip.stderr)
+        !out_gui.status.success(),
+        "--require-gui-relay MUST fail closed when running headless without a live GUI window relay!"
     );
-    let rep_skip_v: serde_json::Value = serde_json::from_slice(&fs::read(&rep_skip).unwrap()).unwrap();
-    assert_eq!(rep_skip_v["mode"].as_str(), Some("full_archived_upgrade_boot_verified"));
-    assert_eq!(rep_skip_v["full_upgrade_verified"].as_bool(), Some(true));
-    assert_eq!(rep_skip_v["from_release"]["build"].as_u64(), Some(100));
-    assert_eq!(rep_skip_v["to_release"]["build"].as_u64(), Some(105));
-    assert_eq!(rep_skip_v["to_release"]["commit"].as_str(), Some("c105c0ffee33"));
-    assert_eq!(rep_skip_v["runtime_verification"]["restored_on_worker_build"].as_u64(), Some(105));
-    assert_eq!(rep_skip_v["high_water_build"].as_u64(), Some(105));
 
-    // --- Case 4: Candidate BootReady failure -> automatic 1-time bounded LKG rollback (`v0.1.8` b101 -> failing b105 -> rolled back to b101) ---
-    let rep_rb = dir.join("rep-101-to-105-rollback.json");
+    // --- Case 3: `--inject-candidate-boot-failure` exercises 1-time bounded LKG rollback and exits non-zero to block publishing ---
+    let rep_rb = dir.join("rep-101-rollback.json");
     let out_rb = Command::new("bash")
         .args([
             gate_script.to_str().unwrap(),
-            "verify-archived-upgrade",
+            "verify-isolated-upgrade",
             "--context",
-            dir105.join("release_context.json").to_str().unwrap(),
+            dir101.join("release_context.json").to_str().unwrap(),
             "--downloaded-dir",
-            dir105.to_str().unwrap(),
+            dir101.to_str().unwrap(),
+            "--verify-bin",
+            snaildock_bin.to_str().unwrap(),
             "--report-out",
             rep_rb.to_str().unwrap(),
-            "--require-archived-old",
             "--inject-candidate-boot-failure",
             "--seed-trust-data-dir",
             trust_data_dir.to_str().unwrap(),
-            "--gh-bin",
-            mock_gh.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -2890,13 +2751,8 @@ else:
         Some("candidate_boot_failed_rolled_back_to_lkg")
     );
     assert_eq!(rep_rb_v["full_upgrade_verified"].as_bool(), Some(false));
-    assert_eq!(rep_rb_v["boot_receipt_verified"].as_bool(), Some(false));
     assert_eq!(rep_rb_v["rolled_back_to_lkg"].as_bool(), Some(true));
-    assert_eq!(rep_rb_v["restored_lkg_build"].as_u64(), Some(101));
-    assert_eq!(
-        rep_rb_v["restored_lkg_tree_sha256"].as_str(),
-        ctx101["tree_sha256"].as_str()
-    );
+    assert_eq!(rep_rb_v["restored_lkg_build"].as_u64(), Some(100));
     assert_eq!(rep_rb_v["backup_dirs_remaining"].as_u64(), Some(0));
 
     assert_no_mounted_volumes_under(&dir);

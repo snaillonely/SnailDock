@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Compute a deterministic SHA-256 fingerprint over ONLY the Tier 1 Shell runtime source files.
+/// Compute a deterministic SHA-256 functional code fingerprint over the unified GPUI App's
+/// actual source files, workspace crates, dependency lockfile, Cargo features/profile, full
+/// vendored GPUI sources, and embedded assets (`B5`).
 ///
-/// Intentionally EXCLUDES `snaildock-ui`, `SNAILDOCK_BUILD_NUMBER`, `SNAILDOCK_COMMIT_SHA`,
-/// `Info.plist`, and Apple `codesign` signatures so UI/Worker/Daemon/build-only releases never
-/// falsely mark the running Shell binary as outdated.
+/// Intentionally EXCLUDES `SNAILDOCK_BUILD_NUMBER`, `SNAILDOCK_RELEASE_VERSION`,
+/// `SNAILDOCK_COMMIT_SHA`, `Info.plist`, timestamps, Apple `codesign`, and `snaildock-muxd`
+/// so pure build/signature or muxd-only releases can swap on disk (`InstallOnly`) without
+/// restarting the running GPUI App window.
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir
@@ -15,8 +18,10 @@ fn main() {
         .to_path_buf();
 
     let watch_entries: &[&str] = &[
+        "Cargo.lock",
         "apps/snaildock/Cargo.toml",
         "apps/snaildock/src",
+        "assets",
         "crates/snaildock-adapters/Cargo.toml",
         "crates/snaildock-adapters/src",
         "crates/snaildock-code/Cargo.toml",
@@ -35,8 +40,6 @@ fn main() {
         "crates/snaildock-platform/src",
         "crates/snaildock-runtime/Cargo.toml",
         "crates/snaildock-runtime/src",
-        "crates/snaildock-shell/Cargo.toml",
-        "crates/snaildock-shell/src",
         "crates/snaildock-storage/Cargo.toml",
         "crates/snaildock-storage/src",
         "crates/snaildock-sys/Cargo.toml",
@@ -47,10 +50,8 @@ fn main() {
         "crates/snaildock-ui/src",
         "crates/snaildock-update/Cargo.toml",
         "crates/snaildock-update/src",
-        "vendor/gpui/src/platform.rs",
-        "vendor/gpui/src/platform/mac.rs",
-        "vendor/gpui/src/platform/mac/platform.rs",
-        "vendor/gpui/src/platform/mac/window.rs",
+        "vendor/gpui/Cargo.toml",
+        "vendor/gpui/src",
     ];
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
@@ -62,9 +63,18 @@ fn main() {
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
-    hasher.update(b"SnailDock.ShellCodeFp.v1\0");
+    hasher.update(b"SnailDock.AppCodeFp.v2\0");
+    let mut build_knobs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k == "PROFILE" || k == "TARGET" || k.starts_with("CARGO_FEATURE_"))
+        .collect();
+    build_knobs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in &build_knobs {
+        hasher.update(&(k.len() as u64).to_be_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update(&(v.len() as u64).to_be_bytes());
+        hasher.update(v.as_bytes());
+    }
     for (rel_key, path) in &files {
-        println!("cargo:rerun-if-changed={}", path.display());
         hasher.update(&(rel_key.len() as u64).to_be_bytes());
         hasher.update(rel_key.as_bytes());
         if let Ok(bytes) = fs::read(path) {
@@ -74,7 +84,7 @@ fn main() {
     }
     let digest = hasher.finalize();
     let hex = encode_hex_lower(&digest);
-    println!("cargo:rustc-env=SNAILDOCK_SHELL_CODE_FP={hex}");
+    println!("cargo:rustc-env=SNAILDOCK_APP_CODE_FP={hex}");
 }
 
 fn collect_files(root: &Path, path: &Path, out: &mut Vec<(String, PathBuf)>) {

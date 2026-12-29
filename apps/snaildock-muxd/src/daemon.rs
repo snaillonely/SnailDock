@@ -1,6 +1,5 @@
-use std::ffi::CString;
-use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::{fs::OpenOptionsExt, fs::PermissionsExt, io::*, net::*};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
+use std::os::unix::{fs::PermissionsExt, io::*, net::*};
 use std::panic::{catch_unwind, AssertUnwindSafe as AUW};
 use std::sync::atomic::{Ordering::*, *};
 use std::sync::mpsc::{self, TrySendError::*};
@@ -14,40 +13,34 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result};
 use snaildock_sys::{
-    clear_fd_cloexec as clear_cloexec, daemonize_double_fork, decode_lz4_handoff_postcard,
-    drain_wake_pipe as drain_pipe, encode_lz4_handoff_postcard, file_build_signature,
-    format_muxd_build_id, make_wake_pipe, preflight_daemon_self_check, set_fd_cloexec as cloexec,
+    daemonize_double_fork, drain_wake_pipe as drain_pipe, file_build_signature,
+    format_muxd_build_id, make_wake_pipe, set_fd_cloexec as cloexec,
     signal_wake_pipe as signal_pipe, try_flock_exclusive,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use snaildock_terminal::mux_protocol::{
-    encode_sequenced_session_bytes as enc_seq, encode_session_bytes as enc_raw,
-    FRAME_TAG_ATTACHED_BIN as T_BIN, FRAME_TAG_EVENT_JSON as T_EV, FRAME_TAG_PTY_OUTPUT as T_RAW,
-    FRAME_TAG_PTY_OUTPUT_SEQ as T_SEQ, FRAME_TAG_REQUEST_JSON as T_REQ,
-    FRAME_TAG_WRITE_INPUT as T_IN, *,
+    encode_sequenced_session_bytes as enc_seq, FRAME_TAG_ATTACHED_BIN as T_BIN,
+    FRAME_TAG_EVENT_JSON as T_EV, FRAME_TAG_PTY_OUTPUT_SEQ as T_SEQ,
+    FRAME_TAG_REQUEST_JSON as T_REQ, FRAME_TAG_WRITE_INPUT as T_IN, *,
 };
 use snaildock_terminal::{
     MuxEvent as E, MuxRequest as R, CAP_BINARY_CHECKPOINT as C_BIN, CAP_CLAIM_INPUT as C_CLM,
-    CAP_GRID_CHECKPOINT as C_GRID, CAP_HOT_EXEC_UPGRADE as C_EXEC,
-    CAP_IDEMPOTENT_WRITE_OP as C_WOP, CAP_INPUT_OWNERSHIP as C_OWN, CAP_SEQUENCED_OUTPUT as C_SEQ,
+    CAP_GRID_CHECKPOINT as C_GRID, CAP_IDEMPOTENT_WRITE_OP as C_WOP,
+    CAP_INPUT_OWNERSHIP as C_OWN, CAP_SEQUENCED_OUTPUT as C_SEQ,
     CAP_STRICT_READONLY_ATTACH as C_SRO, CAP_TRANSFER_OWNERS as C_XFER, *,
 };
 
 use crate::{ms, secs, ver};
 
-pub(crate) const EXEC_STATE_SCHEMA_VERSION: u32 = 1;
-const EXEC_STATE_MAGIC: &[u8; 4] = b"SMUX";
-const EXEC_CHECKPOINT_SB: usize = 5000;
 const CHECKPOINT_SB: usize = 1200;
 const EXITED_TTL: u64 = 600;
 const MAX_CLI_BYTES: usize = 12 << 20;
 const MAX_ALL_BYTES: usize = 64 << 20;
 const MAX_CLIENTS: usize = 64;
 const SAFE_CAP: usize = MAX_FRAME_LEN - 65_536;
-const CAP_SEQ: u8 = 1;
 const CAP_BIN: u8 = 2;
 const CAP_GRID: u8 = 4;
 
@@ -62,34 +55,6 @@ type JH = io::Result<thread::JoinHandle<()>>;
 
 fn spawn_t(n: impl Into<String>, f: impl FnOnce() + Send + 'static) -> JH {
     thread::Builder::new().name(n.into()).spawn(f)
-}
-#[derive(Serialize, Deserialize)]
-struct AdoptedMuxSession {
-    id: String,
-    child_pid: i32,
-    master_fd: i32,
-    exited: bool,
-    exit_code: i32,
-    created_at_ms: i64,
-    seq: u64,
-    checkpoint: GridCheckpoint,
-}
-#[derive(Serialize, Deserialize)]
-struct MuxExecHandoffState {
-    schema_version: u32,
-    sock_path: String,
-    listener_fd: i32,
-    lock_fd: i32,
-    idle_secs: u64,
-    watchdog_pid: Option<u32>,
-    daemon_generation: String,
-    sessions: Vec<AdoptedMuxSession>,
-}
-struct PendingExecUpgrade {
-    binary_path: PathBuf,
-    target_identity: String,
-    tx_id: Option<String>,
-    expected_exec_generation: Option<u64>,
 }
 struct ReservedBytes {
     client_bytes: AU,
@@ -133,8 +98,7 @@ impl ClientHandle {
     }
     fn set_caps(&self, c: &[String]) {
         let f = |k| u8::from(c.iter().any(|s| s == k));
-        self.3
-            .store(f(C_SEQ) | (f(C_BIN) << 1) | (f(C_GRID) << 2), Release);
+        self.3.store((f(C_BIN) << 1) | (f(C_GRID) << 2), Release);
     }
     fn reserve(&self, n: usize) -> Option<ReservedBytes> {
         if n == 0 {
@@ -195,18 +159,6 @@ impl ClientHandle {
 const MAX_EXECUTED_WRITE_OPS: usize = 2048;
 const MAX_MUX_TX_LEDGER: usize = 256;
 
-/// Control-plane exec handoff transaction receipt strictly separated from PTY business
-/// `executed_write_ops` (R08).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct MuxTxReceipt {
-    tx_id: String,
-    action: String,
-    target_identity: String,
-    expected_epoch: Option<u64>,
-    resulting_exec_generation: u64,
-    target_binary: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MuxTransferReceipt {
     tx_id: String,
@@ -215,21 +167,6 @@ struct MuxTransferReceipt {
     allow_recovery_reclaim: bool,
     request_spec: Vec<MuxOwnerTransferItem>,
     transferred: Vec<MuxTransferredSession>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct AdoptedSessionExtra {
-    input_generation: u64,
-    executed_write_ops: Vec<(String, usize)>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct MuxExecSidecarState {
-    sessions: HashMap<String, AdoptedSessionExtra>,
-    #[serde(default)]
-    tx_ledger: Vec<MuxTxReceipt>,
-    #[serde(default)]
-    transfer_ledger: Vec<MuxTransferReceipt>,
 }
 
 fn write_all_pty_fd_complete(fd: RawFd, data: &[u8], timeout: std::time::Duration) -> io::Result<usize> {
@@ -448,11 +385,7 @@ impl ManagedMuxSession {
                 title: i.grid.title().into(),
                 exited: ex,
                 exit_code: ec,
-                seed_history_b64: None,
-                seed_divider: None,
-                seed_scrollback_only: false,
                 replay_b64,
-                used_raw_only: false,
                 modes,
                 generation: i.input_generation.max(1),
                 seq: i.seq,
@@ -475,15 +408,13 @@ struct DaemonTiming {
 struct DaemonState {
     sock: PathBuf,
     gen: String,
-    exec_generation: u64,
-    last_tx_id: Option<String>,
-    tx_ledger: Mutex<VecDeque<MuxTxReceipt>>,
     transfer_lock: Mutex<()>,
     transfer_ledger: Mutex<VecDeque<MuxTransferReceipt>>,
     clients: Mutex<HashMap<u64, ClientHandle>>,
     build_id: String,
     startup_exe_sha256: Option<String>,
     startup_build: Option<u64>,
+    startup_code_fp: Option<String>,
     startup_bin: Option<(PathBuf, String)>,
     sessions: Mutex<HashMap<String, Arc<ManagedMuxSession>>>,
     permits: AtomicUsize,
@@ -491,21 +422,11 @@ struct DaemonState {
     global_bytes: AU,
     timing: Mutex<DaemonTiming>,
     shutdown: AtomicBool,
-    handing_off: AtomicBool,
-    exec_in_progress: AtomicBool,
-    active_pty_readers: AtomicUsize,
-    pending_exec: Mutex<Option<PendingExecUpgrade>>,
-    quiesce_pipe: (RawFd, RawFd),
     accept_wake_pipe: (RawFd, RawFd),
 }
 impl Drop for DaemonState {
     fn drop(&mut self) {
-        for fd in [
-            self.quiesce_pipe.0,
-            self.quiesce_pipe.1,
-            self.accept_wake_pipe.0,
-            self.accept_wake_pipe.1,
-        ] {
+        for fd in [self.accept_wake_pipe.0, self.accept_wake_pipe.1] {
             if fd >= 0 {
                 unsafe { libc::close(fd) };
             }
@@ -521,14 +442,6 @@ impl Drop for Permit {
 }
 impl DaemonState {
     fn new(sock: PathBuf) -> Self {
-        Self::new_with_generation(sock, None, 0, None)
-    }
-    fn new_with_generation(
-        sock: PathBuf,
-        preserved_gen: Option<String>,
-        exec_generation: u64,
-        last_tx_id: Option<String>,
-    ) -> Self {
         let exe = env::current_exe().ok();
         let v = ver();
         let f = |p: &Path| format_muxd_build_id(v, p);
@@ -536,6 +449,20 @@ impl DaemonState {
         let startup_exe_sha256 = exe
             .as_deref()
             .and_then(|p| snaildock_sys::sha256_file_hex(p).ok());
+        let startup_code_fp = exe
+            .as_deref()
+            .and_then(|p| {
+                const PFX: &[u8] = b"@@SNAILDOCK_MUXD_CODE_FP_V2:";
+                let bytes = fs::read(p).ok()?;
+                let pos = bytes.windows(PFX.len()).position(|w| w == PFX)?;
+                let rest = bytes.get(pos + PFX.len()..pos + PFX.len() + 66)?;
+                (rest.get(64..66) == Some(b"@@"))
+                    .then(|| std::str::from_utf8(&rest[..64]).ok())
+                    .flatten()
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_ascii_lowercase)
+            })
+            .or_else(|| Some(env!("SNAILDOCK_MUXD_CODE_FP").to_string()));
         let startup_build = exe
             .as_deref()
             .and_then(|p| p.parent()?.parent()?.parent())
@@ -544,21 +471,17 @@ impl DaemonState {
             .or_else(|| Some(snaildock_domain::compiled_build_number()).filter(|&b| b > 0));
         let startup_bin = exe.and_then(|p| file_build_signature(&p).map(|s| (p, s)));
         let ts = chrono::Utc::now().timestamp_millis();
-        let gen = preserved_gen
-            .filter(|g| !g.trim().is_empty())
-            .unwrap_or_else(|| format!("mux-{}-{ts}", std::process::id()));
+        let gen = format!("mux-{}-{ts}", std::process::id());
         Self {
             sock,
             gen,
-            exec_generation,
-            last_tx_id,
-            tx_ledger: Mutex::new(VecDeque::with_capacity(64)),
             transfer_lock: Mutex::new(()),
             transfer_ledger: Mutex::new(VecDeque::with_capacity(64)),
             clients: Mutex::new(HashMap::new()),
             build_id,
             startup_exe_sha256,
             startup_build,
+            startup_code_fp,
             startup_bin,
             sessions: Mutex::new(HashMap::new()),
             permits: AtomicUsize::new(0),
@@ -569,11 +492,6 @@ impl DaemonState {
                 idle_since: None,
             }),
             shutdown: AtomicBool::new(false),
-            handing_off: AtomicBool::new(false),
-            exec_in_progress: AtomicBool::new(false),
-            active_pty_readers: AtomicUsize::new(0),
-            pending_exec: Mutex::new(None),
-            quiesce_pipe: make_wake_pipe(),
             accept_wake_pipe: make_wake_pipe(),
         }
     }
@@ -657,14 +575,9 @@ struct PtyGuard {
     state: Arc<DaemonState>,
     session: Arc<ManagedMuxSession>,
     normal_eof: bool,
-    handed_off: bool,
 }
 impl Drop for PtyGuard {
     fn drop(&mut self) {
-        self.state.active_pty_readers.fetch_sub(1, AcqRel);
-        if self.handed_off {
-            return;
-        }
         let (st, s, ok) = (&self.state, &self.session, self.normal_eof);
         s.input_writer.close();
         let fd = s.master_fd.swap(-1, AcqRel);
@@ -726,20 +639,11 @@ fn feed_pty_chunk(s: &ManagedMuxSession, chunk: &[u8]) {
         drained.iter().for_each(|h| h.resync(sn, msg, seq));
         return;
     };
-    let (sn, c) = (&s.id, chunk);
-    let (mut sq, mut lg) = (None::<Arc<[u8]>>, None::<Arc<[u8]>>);
-    let get = |m: &mut Option<Arc<[u8]>>, f: &dyn Fn() -> Vec<u8>| -> Arc<[u8]> {
-        m.get_or_insert_with(|| f().into()).clone()
-    };
+    let payload: Arc<[u8]> = enc_seq(&s.id, seq, chunk).into();
     i.subscribers.retain(|_, h| {
-        let (tag, payload) = if h.cap(CAP_SEQ) {
-            (T_SEQ, get(&mut sq, &|| enc_seq(sn, seq, c)))
-        } else {
-            (T_RAW, get(&mut lg, &|| enc_raw(sn, c)))
-        };
-        let ok = h.try_enq_raw(tag, payload).is_ok();
+        let ok = h.try_enq_raw(T_SEQ, payload.clone()).is_ok();
         if !ok {
-            h.resync(sn, "subscriber backpressure cap exceeded", seq);
+            h.resync(&s.id, "subscriber backpressure cap exceeded", seq);
         }
         ok
     });
@@ -818,11 +722,9 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             st.clients.lock().insert(cid, tx.clone());
             muxlog!("client connected: id={cid} pid={pid} version={cv} standby_ro={standby_readonly} caps={caps:?}");
             let sessions = st.snapshot().iter().map(|s| s.summary()).collect();
-            let capabilities = [
-                C_GRID, C_BIN, C_SEQ, C_OWN, C_CLM, C_EXEC, C_WOP, C_SRO, C_XFER,
-            ]
-            .map(Into::into)
-            .into();
+            let capabilities = [C_GRID, C_BIN, C_SEQ, C_OWN, C_CLM, C_WOP, C_SRO, C_XFER]
+                .map(Into::into)
+                .into();
             send(E::Welcome {
                 protocol_version: MUX_PROTOCOL_VERSION,
                 daemon_version: ver().into(),
@@ -831,8 +733,8 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
                 daemon_generation: st.gen.clone(),
                 daemon_build_id: st.build_id.clone(),
                 capabilities,
-                exec_generation: st.exec_generation,
-                last_tx_id: st.last_tx_id.clone(),
+                exec_generation: 0,
+                last_tx_id: None,
                 client_id: cid,
             });
         }
@@ -846,10 +748,11 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
                 total_sessions,
                 daemon_generation: st.gen.clone(),
                 daemon_build_id: st.build_id.clone(),
-                exec_generation: st.exec_generation,
-                last_tx_id: st.last_tx_id.clone(),
+                exec_generation: 0,
+                last_tx_id: None,
                 daemon_exe_sha256: st.startup_exe_sha256.clone(),
                 daemon_build: st.startup_build,
+                daemon_code_fp: st.startup_code_fp.clone(),
             });
         }
         R::ListSessions => {
@@ -1380,141 +1283,26 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             tx.ack(id, a);
             let _ = (live == 0).then(|| st.request_shutdown());
         }
-        R::HotExecUpgrade {
-            binary_path,
-            expected_version,
-            tx_id,
-            expected_exec_generation,
-        } => {
-            if tx.is_standby_readonly() {
-                return tx.err(id, "hot_exec_upgrade", "standby_readonly_forbidden");
-            }
-            let target = PathBuf::from(&binary_path);
-            let target_identity = snaildock_sys::sha256_file_hex(&target)
-                .unwrap_or_else(|_| binary_path.clone());
-
-            // Strict `(tx_id, action, target_identity, expected_epoch)` idempotency & conflict check (R08):
-            // - Exact match returns the stored result idempotently WITHOUT a second execv.
-            // - Reusing `tx_id` with a conflicting binary or expected_exec_generation is REJECTED.
-            if let Some(ref tid) = tx_id {
-                let ledger = st.tx_ledger.lock();
-                if let Some(existing) = ledger.iter().find(|r| r.tx_id == *tid) {
-                    if existing.action == "hot_exec_upgrade"
-                        && existing.target_identity == target_identity
-                        && existing.expected_epoch == expected_exec_generation
-                    {
-                        let target_binary = existing.target_binary.clone();
-                        drop(ledger);
-                        let session_count = st.sessions.lock().len();
-                        send(E::HotExecScheduled {
-                            pid: std::process::id(),
-                            target_binary,
-                            session_count,
-                        });
-                        return;
-                    }
-                    let msg = format!(
-                        "tx_id_conflict: tx_id '{tid}' already committed for target='{}' expected_epoch={:?} (conflicting target='{target_identity}' expected_epoch={expected_exec_generation:?})",
-                        existing.target_identity, existing.expected_epoch
-                    );
-                    drop(ledger);
-                    return tx.err(id, "hot_exec_upgrade", msg);
-                }
-            }
-            if let Some(exp_gen) = expected_exec_generation {
-                if st.exec_generation != exp_gen {
-                    return tx.err(
-                        id,
-                        "hot_exec_upgrade",
-                        format!(
-                            "exec_generation fence mismatch: expected {exp_gen}, actual {}",
-                            st.exec_generation
-                        ),
-                    );
-                }
-            }
-            if let Err(err) = preflight_exec_binary(&target, expected_version.as_deref()) {
-                return tx.err(id, "hot_exec_upgrade", err.to_string());
-            }
-            if st
-                .exec_in_progress
-                .compare_exchange(false, true, AcqRel, Acquire)
-                .is_err()
-            {
-                return tx.err(
-                    id,
-                    "hot_exec_upgrade",
-                    "hot exec upgrade already in progress",
-                );
-            }
-            let session_count = st.sessions.lock().len();
-            *st.pending_exec.lock() = Some(PendingExecUpgrade {
-                binary_path: target,
-                target_identity,
-                tx_id,
-                expected_exec_generation,
-            });
-            muxlog!(
-                "scheduled in-place hot exec upgrade pid={} target={} sessions={session_count}",
-                std::process::id(),
-                binary_path
-            );
-            send(E::HotExecScheduled {
-                pid: std::process::id(),
-                target_binary: binary_path,
-                session_count,
-            });
-            let st_wake = st.clone();
-            // Immediately wake accept loop so v1 stops accepting new clients; incoming
-            // connections stay buffered in the kernel accept queue until v2 adopts listener_fd.
-            signal_pipe(st.accept_wake_pipe.1);
-            let _ = spawn_t("mux-exec-trigger", move || {
-                // Give the writer thread a brief window to flush HotExecScheduled to the caller.
-                thread::sleep(ms(30));
-                st_wake.handing_off.store(true, SeqCst);
-                signal_pipe(st_wake.quiesce_pipe.1);
-                signal_pipe(st_wake.accept_wake_pipe.1);
-            });
-        }
     }
 }
 fn spawn_pty_reader_thread(st: &Arc<DaemonState>, s: &Arc<ManagedMuxSession>, fd: RawFd) -> JH {
     let stc = st.clone();
     let s_th = s.clone();
     let pid = s.child_pid;
-    let qrd = st.quiesce_pipe.0;
-    st.active_pty_readers.fetch_add(1, AcqRel);
-    match spawn_t(format!("mux-pty-{pid}"), move || {
+    spawn_t(format!("mux-pty-{pid}"), move || {
         let mut g = PtyGuard {
-            state: stc.clone(),
+            state: stc,
             session: s_th.clone(),
             normal_eof: false,
-            handed_off: false,
         };
         let mut buf = [0u8; 16384];
         loop {
-            if stc.handing_off.load(Acquire) {
-                g.handed_off = true;
-                return;
-            }
-            let mut pfds = [
-                libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: qrd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let nfds: libc::nfds_t = if qrd >= 0 { 2 } else { 1 };
-            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 100) };
-            if stc.handing_off.load(Acquire) {
-                g.handed_off = true;
-                return;
-            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, 100) };
             if prc < 0 {
                 if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                     continue;
@@ -1524,8 +1312,7 @@ fn spawn_pty_reader_thread(st: &Arc<DaemonState>, s: &Arc<ManagedMuxSession>, fd
             if prc == 0 {
                 continue;
             }
-            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
-                != 0
+            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
             {
                 let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
@@ -1536,202 +1323,7 @@ fn spawn_pty_reader_thread(st: &Arc<DaemonState>, s: &Arc<ManagedMuxSession>, fd
             }
         }
         g.normal_eof = true;
-    }) {
-        Ok(h) => Ok(h),
-        Err(e) => {
-            st.active_pty_readers.fetch_sub(1, AcqRel);
-            Err(e)
-        }
-    }
-}
-fn preflight_exec_binary(binary: &Path, expected_version: Option<&str>) -> Result<()> {
-    preflight_daemon_self_check(
-        "muxd",
-        binary,
-        MUX_PROTOCOL_VERSION,
-        "state_schema_version",
-        EXEC_STATE_SCHEMA_VERSION,
-        expected_version,
-    )
-}
-fn encode_exec_state(state: &MuxExecHandoffState) -> Result<Vec<u8>> {
-    encode_lz4_handoff_postcard(EXEC_STATE_MAGIC, EXEC_STATE_SCHEMA_VERSION, state)
-}
-fn decode_exec_state(bytes: &[u8]) -> Result<MuxExecHandoffState> {
-    let st: MuxExecHandoffState =
-        decode_lz4_handoff_postcard("muxd", EXEC_STATE_MAGIC, EXEC_STATE_SCHEMA_VERSION, bytes)?;
-    ensure!(
-        st.schema_version == EXEC_STATE_SCHEMA_VERSION,
-        "inner exec state schema mismatch"
-    );
-    Ok(st)
-}
-fn write_anonymous_state_fd(bytes: &[u8]) -> Result<fs::File> {
-    let dir = crate::default_app_data_dir().join("handoff");
-    let _ = fs::create_dir_all(&dir);
-    let path = dir.join(format!(
-        ".mux-exec-state-{}-{}.bin",
-        std::process::id(),
-        snaildock_sys::monotonic_ms()
-    ));
-    let mut f = fs::OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("create anonymous exec state file {}", path.display()))?;
-    // Immediately unlink so the kernel reclaims the inode automatically on close/exit.
-    let _ = fs::remove_file(&path);
-    f.write_all(bytes).context("write exec state bytes")?;
-    f.seek(SeekFrom::Start(0)).context("rewind exec state fd")?;
-    Ok(f)
-}
-fn perform_in_place_exec(
-    st: &Arc<DaemonState>,
-    listener: &UnixListener,
-    lock_file: &fs::File,
-    idle_secs: u64,
-    wd: Option<u32>,
-    target_bin: &Path,
-    target_identity: &str,
-    tx_id: Option<&str>,
-    expected_exec_generation: Option<u64>,
-) -> Result<()> {
-    // 1. Wait briefly for all PTY reader threads to park (kernel TTY buffer absorbs output).
-    signal_pipe(st.quiesce_pipe.1);
-    let dl = Instant::now() + ms(600);
-    while st.active_pty_readers.load(Acquire) > 0 && Instant::now() < dl {
-        thread::sleep(ms(2));
-    }
-    let remaining = st.active_pty_readers.load(Acquire);
-    if remaining > 0 {
-        bail!("timed out waiting for {remaining} PTY reader threads to quiesce");
-    }
-
-    // 2. Snapshot all live/exited sessions and their raw master FDs.
-    let snap = st.snapshot();
-    let mut adopted_sessions = Vec::with_capacity(snap.len());
-    let mut sidecar = MuxExecSidecarState::default();
-    let mut keep_fds = vec![listener.as_raw_fd(), lock_file.as_raw_fd()];
-    for s in &snap {
-        let mfd = s.master_fd.load(Acquire);
-        let ex = s.exited.load(Acquire);
-        let ec = s.exit_code.load(Acquire);
-        let i = s.inner.lock();
-        let cp = i.grid.export_checkpoint(EXEC_CHECKPOINT_SB);
-        if !ex && mfd >= 0 {
-            keep_fds.push(mfd);
-        }
-        sidecar.sessions.insert(
-            s.id.clone(),
-            AdoptedSessionExtra {
-                input_generation: i.input_generation.max(1),
-                executed_write_ops: i.executed_write_ops.iter().cloned().collect(),
-            },
-        );
-        adopted_sessions.push(AdoptedMuxSession {
-            id: s.id.clone(),
-            child_pid: s.child_pid,
-            master_fd: if ex { -1 } else { mfd },
-            exited: ex,
-            exit_code: ec,
-            created_at_ms: i.created_at_ms,
-            seq: i.seq,
-            checkpoint: cp,
-        });
-    }
-
-    let handoff = MuxExecHandoffState {
-        schema_version: EXEC_STATE_SCHEMA_VERSION,
-        sock_path: st.sock.to_string_lossy().into_owned(),
-        listener_fd: listener.as_raw_fd(),
-        lock_fd: lock_file.as_raw_fd(),
-        idle_secs,
-        watchdog_pid: wd,
-        daemon_generation: st.gen.clone(),
-        sessions: adopted_sessions,
-    };
-    let encoded = encode_exec_state(&handoff)?;
-    let state_file = write_anonymous_state_fd(&encoded)?;
-    let state_fd = state_file.as_raw_fd();
-    keep_fds.push(state_fd);
-
-    let next_exec_gen = st.exec_generation.saturating_add(1);
-    sidecar.tx_ledger = st.tx_ledger.lock().iter().cloned().collect();
-    sidecar.transfer_ledger = st.transfer_ledger.lock().iter().cloned().collect();
-    if let Some(tid) = tx_id {
-        if sidecar.tx_ledger.len() >= MAX_MUX_TX_LEDGER {
-            sidecar.tx_ledger.remove(0);
-        }
-        sidecar.tx_ledger.push(MuxTxReceipt {
-            tx_id: tid.to_string(),
-            action: "hot_exec_upgrade".into(),
-            target_identity: target_identity.to_string(),
-            expected_epoch: expected_exec_generation,
-            resulting_exec_generation: next_exec_gen,
-            target_binary: target_bin.to_string_lossy().into_owned(),
-        });
-    }
-
-    let sidecar_bytes = serde_json::to_vec(&sidecar).context("serialize muxd op sidecar")?;
-    let sidecar_file = write_anonymous_state_fd(&sidecar_bytes)?;
-    let sidecar_fd = sidecar_file.as_raw_fd();
-    keep_fds.push(sidecar_fd);
-
-    // Preserve exec generation counter and op/tx dedupe sidecar across execv without breaking
-    // the postcard schema v1 `MuxExecHandoffState` wire layout.
-    let prev_env_exec_gen = env::var("SNAILDOCK_MUX_EXEC_GEN").ok();
-    let prev_env_last_tx = env::var("SNAILDOCK_MUX_LAST_TX_ID").ok();
-    unsafe {
-        env::set_var("SNAILDOCK_MUX_EXEC_GEN", next_exec_gen.to_string());
-        env::set_var("SNAILDOCK_MUX_OPS_FD", sidecar_fd.to_string());
-        if let Some(tid) = tx_id {
-            env::set_var("SNAILDOCK_MUX_LAST_TX_ID", tid);
-        } else {
-            env::remove_var("SNAILDOCK_MUX_LAST_TX_ID");
-        }
-    }
-
-    // 3. Clear FD_CLOEXEC strictly on the FDs handed across execv.
-    for &fd in &keep_fds {
-        clear_cloexec(fd);
-    }
-
-    let bin_c = CString::new(target_bin.to_string_lossy().as_bytes())
-        .context("target binary path contains NUL")?;
-    let flag_c = CString::new("--adopt-state-fd").unwrap();
-    let fd_c = CString::new(state_fd.to_string()).unwrap();
-    let argv = [bin_c.as_ptr(), flag_c.as_ptr(), fd_c.as_ptr(), null()];
-
-    muxlog!(
-        "executing in-place execv -> {} (pid={}, sessions={}, state_bytes={})",
-        target_bin.display(),
-        std::process::id(),
-        handoff.sessions.len(),
-        encoded.len()
-    );
-    unsafe { libc::execv(bin_c.as_ptr(), argv.as_ptr()) };
-
-    // Only reached if execv failed: restore FD_CLOEXEC and previous env vars cleanly (v1 keeps serving!).
-    let err = io::Error::last_os_error();
-    for &fd in &keep_fds {
-        cloexec(fd);
-    }
-    unsafe {
-        env::remove_var("SNAILDOCK_MUX_OPS_FD");
-        match prev_env_exec_gen {
-            Some(v) => env::set_var("SNAILDOCK_MUX_EXEC_GEN", v),
-            None => env::remove_var("SNAILDOCK_MUX_EXEC_GEN"),
-        }
-        match prev_env_last_tx {
-            Some(v) => env::set_var("SNAILDOCK_MUX_LAST_TX_ID", v),
-            None => env::remove_var("SNAILDOCK_MUX_LAST_TX_ID"),
-        }
-    }
-    drop(sidecar_file);
-    drop(state_file);
-    Err(anyhow::anyhow!("libc::execv failed: {err}"))
+    })
 }
 fn pid_gone(pid: u32) -> bool {
     let dead = unsafe { libc::kill(pid as i32, 0) != 0 };
@@ -1769,108 +1361,6 @@ fn wait_for_parent_exit(pid: u32) -> bool {
     }
     true
 }
-pub fn run_daemon_adopt(state_fd: RawFd) -> Result<()> {
-    let _ = unsafe { [libc::SIGPIPE, libc::SIGHUP].map(|s| libc::signal(s, libc::SIG_IGN)) };
-    let mut state_file = unsafe { fs::File::from_raw_fd(state_fd) };
-    let mut buf = Vec::new();
-    state_file
-        .seek(SeekFrom::Start(0))
-        .context("seek adopt state fd")?;
-    state_file
-        .read_to_end(&mut buf)
-        .context("read adopt state fd")?;
-    drop(state_file);
-    let handoff = decode_exec_state(&buf)?;
-
-    let listener = unsafe { UnixListener::from_raw_fd(handoff.listener_fd) };
-    let lock_file = unsafe { fs::File::from_raw_fd(handoff.lock_fd) };
-    cloexec(listener.as_raw_fd());
-    cloexec(lock_file.as_raw_fd());
-
-    let exec_gen = env::var("SNAILDOCK_MUX_EXEC_GEN")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(1);
-    let last_tx_id = env::var("SNAILDOCK_MUX_LAST_TX_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut sidecar = env::var("SNAILDOCK_MUX_OPS_FD")
-        .ok()
-        .and_then(|s| s.trim().parse::<RawFd>().ok())
-        .filter(|&fd| fd >= 0)
-        .and_then(|fd| {
-            let mut f = unsafe { fs::File::from_raw_fd(fd) };
-            let mut raw = Vec::new();
-            let _ = f.seek(SeekFrom::Start(0));
-            let ok = f.read_to_end(&mut raw).is_ok();
-            drop(f);
-            ok.then(|| serde_json::from_slice::<MuxExecSidecarState>(&raw).ok())
-                .flatten()
-        })
-        .unwrap_or_default();
-    unsafe {
-        env::remove_var("SNAILDOCK_MUX_OPS_FD");
-    }
-
-    let sock = PathBuf::from(&handoff.sock_path);
-    let st = Arc::new(DaemonState::new_with_generation(
-        sock.clone(),
-        Some(handoff.daemon_generation),
-        exec_gen,
-        last_tx_id,
-    ));
-    *st.tx_ledger.lock() = VecDeque::from(std::mem::take(&mut sidecar.tx_ledger));
-    *st.transfer_ledger.lock() = VecDeque::from(std::mem::take(&mut sidecar.transfer_ledger));
-
-    let mut adopted_live = 0usize;
-    for s in handoff.sessions {
-        if s.master_fd >= 0 {
-            cloexec(s.master_fd);
-        }
-        let extra = sidecar.sessions.remove(&s.id).unwrap_or_default();
-        let grid = HostedGrid::from_checkpoint(s.checkpoint);
-        let sfd = AI::new(s.master_fd.into());
-        let sex = AB::new(s.exited.into());
-        let wr = PtyInputWriter::new(sfd.clone(), sex.clone());
-        let sess = Arc::new(ManagedMuxSession {
-            id: s.id.clone(),
-            child_pid: s.child_pid,
-            master_fd: sfd,
-            exited: sex,
-            exit_code: s.exit_code.into(),
-            input_writer: wr,
-            inner: Mutex::new(SessionInner {
-                grid,
-                created_at_ms: s.created_at_ms,
-                exited_at: s.exited.then(Instant::now),
-                seq: s.seq,
-                input_generation: extra.input_generation.max(1),
-                owner_client_id: None,
-                subscribers: HashMap::new(),
-                executed_write_ops: VecDeque::from(extra.executed_write_ops),
-            }),
-        });
-        st.sessions.lock().insert(s.id.clone(), sess.clone());
-        if !s.exited && s.master_fd >= 0 {
-            if let Err(e) = spawn_pty_reader_thread(&st, &sess, s.master_fd) {
-                muxlog!("ERROR: failed to respawn adopted PTY reader {}: {e}", s.id);
-            } else {
-                adopted_live += 1;
-            }
-        }
-    }
-    let v = ver();
-    muxlog!(
-        "adopted in-place exec snaildock-muxd v{v} (pid={}, build={}, live_sessions={adopted_live}) on {}",
-        std::process::id(),
-        st.build_id,
-        sock.display()
-    );
-    run_daemon_loop(st, listener, lock_file, handoff.idle_secs, handoff.watchdog_pid)
-}
-
 pub fn run_daemon(sock: PathBuf, dmz: bool, idle_secs: u64, wd: Option<u32>) -> Result<()> {
     let _ = unsafe { [libc::SIGPIPE, libc::SIGHUP].map(|s| libc::signal(s, libc::SIG_IGN)) };
     if dmz {
@@ -1903,10 +1393,7 @@ fn run_daemon_loop(
     if let Some(ppid) = wd {
         let wd = st.clone();
         let _ = spawn_t("mux-parent-watchdog", move || {
-            if wait_for_parent_exit(ppid)
-                && !wd.shutdown.load(SeqCst)
-                && !wd.handing_off.load(SeqCst)
-            {
+            if wait_for_parent_exit(ppid) && !wd.shutdown.load(SeqCst) {
                 muxlog!("parent watchdog pid={ppid} exited; terminating hosted sessions");
                 wd.snapshot().iter().for_each(|s| s.kill());
                 wd.request_shutdown();
@@ -1916,7 +1403,7 @@ fn run_daemon_loop(
     let rp = st.clone();
     spawn_t("mux-reaper", move || loop {
         thread::sleep(secs(2));
-        if rp.shutdown.load(SeqCst) || rp.handing_off.load(SeqCst) {
+        if rp.shutdown.load(SeqCst) {
             break;
         }
         rp.reap_old_exited();
@@ -1940,37 +1427,9 @@ fn run_daemon_loop(
     let lfd = listener.as_raw_fd();
     let wrd = st.accept_wake_pipe.0;
     while !st.shutdown.load(SeqCst) {
-        if st.handing_off.load(Acquire) {
-            if let Some(req) = st.pending_exec.lock().take() {
-                if let Err(err) = perform_in_place_exec(
-                    &st,
-                    &listener,
-                    &_lock_file,
-                    idle_secs,
-                    wd,
-                    &req.binary_path,
-                    &req.target_identity,
-                    req.tx_id.as_deref(),
-                    req.expected_exec_generation,
-                ) {
-                    muxlog!("ERROR: in-place exec upgrade failed (continuing): {err}");
-                    st.handing_off.store(false, SeqCst);
-                    st.exec_in_progress.store(false, SeqCst);
-                    drain_pipe(st.quiesce_pipe.0);
-                    drain_pipe(st.accept_wake_pipe.0);
-                    for s in st.snapshot() {
-                        let mfd = s.master_fd.load(Acquire);
-                        if !s.exited.load(Acquire) && mfd >= 0 {
-                            let _ = spawn_pty_reader_thread(&st, &s, mfd);
-                        }
-                    }
-                }
-            }
-        }
-        let accept_paused = st.exec_in_progress.load(Acquire);
         let mut pfds = [
             libc::pollfd {
-                fd: if accept_paused { -1 } else { lfd },
+                fd: lfd,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -1987,7 +1446,7 @@ fn run_daemon_loop(
         }
         if nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
             drain_pipe(wrd);
-            if st.shutdown.load(SeqCst) || st.handing_off.load(Acquire) {
+            if st.shutdown.load(SeqCst) {
                 continue;
             }
         }
@@ -2046,7 +1505,7 @@ mod tests {
         let ack = |s: &str| E::Ack { request: s.into() };
         let one = || Arc::from(&b"x"[..]);
         let enq_e = |id, s, n| ch.try_enq_ev(id, ack(s), n);
-        assert!(ch.cap(CAP_SEQ) && ch.cap(CAP_BIN));
+        assert!(ch.cap(CAP_BIN));
         assert_eq!(ch.try_enq_raw(1, Arc::from(&b"ab"[..])), Ok(()));
         assert!(ch.try_enq_raw(1, one()) == Err(false));
         {

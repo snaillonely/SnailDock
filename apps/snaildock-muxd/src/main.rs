@@ -45,7 +45,12 @@ pub(crate) fn next_arg<'a>(args: &'a [String], i: &mut usize) -> Option<&'a str>
 pub(crate) fn parse_arg<T: std::str::FromStr>(args: &[String], i: &mut usize) -> Option<T> {
     next_arg(args, i)?.parse().ok()
 }
+#[used]
+pub static MUXD_CODE_FP_MARKER: &str =
+    concat!("@@SNAILDOCK_MUXD_CODE_FP_V2:", env!("SNAILDOCK_MUXD_CODE_FP"), "@@");
+
 fn main() -> Result<()> {
+    let _ = std::hint::black_box(MUXD_CODE_FP_MARKER);
     let args: Vec<String> = env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     if has("--version") || has("-V") {
@@ -57,8 +62,8 @@ fn main() -> Result<()> {
             "muxd",
             &[("mux", (MUX_PROTOCOL_VERSION, MUX_PROTOCOL_VERSION))],
             None,
-            Some((daemon::EXEC_STATE_SCHEMA_VERSION, daemon::EXEC_STATE_SCHEMA_VERSION)),
-            Some(daemon::EXEC_STATE_SCHEMA_VERSION),
+            None,
+            None,
             None,
             None,
         );
@@ -70,7 +75,6 @@ fn main() -> Result<()> {
             "ok": true,
             "version": ver(),
             "protocol_version": MUX_PROTOCOL_VERSION,
-            "state_schema_version": daemon::EXEC_STATE_SCHEMA_VERSION,
         });
         println!("{out}");
         return Ok(());
@@ -78,26 +82,21 @@ fn main() -> Result<()> {
     let crash = default_app_data_dir().join("logs/crash.log");
     let hook = Box::new(|t: &str, l: &str, m: &str| muxlog!("PANIC thread={t} loc={l} panic={m}"));
     snaildock_sys::install_crash_log_panic_hook(crash, "snaildock-muxd", Some(hook));
-    let (mut sock, mut dmz, mut idle, mut wd, mut adopt_fd, mut i) =
-        (None, false, 30u64, None, None::<i32>, 0);
+    let (mut sock, mut dmz, mut idle, mut wd, mut i) = (None, false, 30u64, None, 0);
     while i < args.len() {
         match args[i].as_str() {
             "--daemonize" => dmz = true,
             "--socket" => sock = next_arg(&args, &mut i).map(PathBuf::from),
             "--idle-exit-secs" => idle = parse_arg(&args, &mut i).unwrap_or(idle),
             "--parent-watchdog-pid" => wd = parse_arg(&args, &mut i).filter(|&p| p > 1),
-            "--adopt-state-fd" => adopt_fd = parse_arg(&args, &mut i).filter(|&fd| fd >= 0),
             "--help" | "-h" => {
-                println!("snaildock-muxd {}\n\nUSAGE:\n  snaildock-muxd [--socket <PATH>] [--daemonize] [--idle-exit-secs <N>] [--parent-watchdog-pid <PID>]\n  snaildock-muxd --adopt-state-fd <FD>\n  snaildock-muxd --self-check\n  snaildock-muxd --version", ver());
+                println!("snaildock-muxd {}\n\nUSAGE:\n  snaildock-muxd [--socket <PATH>] [--daemonize] [--idle-exit-secs <N>] [--parent-watchdog-pid <PID>]\n  snaildock-muxd --self-check\n  snaildock-muxd --version", ver());
                 return Ok(());
             }
             a if a.starts_with("-psn_") => {}
             other => bail!("unknown argument: {other}"),
         }
         i += 1;
-    }
-    if let Some(fd) = adopt_fd {
-        return daemon::run_daemon_adopt(fd);
     }
     daemon::run_daemon(
         sock.unwrap_or_else(snaildock_sys::mux_socket_path),

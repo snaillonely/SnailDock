@@ -25,8 +25,8 @@ import sys
 import tempfile
 from typing import Any
 
-ENVELOPE_FORMAT_V1 = "snaildock-release-envelope-v1"
-RELEASE_SIGNING_DOMAIN_V1 = b"SnailDock.Release.v1\x00"
+ENVELOPE_FORMAT_V2 = "snaildock-release-envelope-v2"
+RELEASE_SIGNING_DOMAIN_V2 = b"SnailDock.Release.v2\x00"
 DEFAULT_RELEASE_KEY_ID = "release-2026"
 DEFAULT_RELEASE_ED25519_PUBKEY_HEX = (
     "37b0e0d3ba95979f66883d2881ec0af1aa544cb4942faf744ae52b8f5e5fe197"
@@ -309,8 +309,15 @@ def main() -> int:
     except Exception as exc:
         fail(f"invalid unsigned payload JSON: {exc}")
 
-    if not isinstance(payload, dict) or payload.get("schema") != 1:
-        fail("unsigned payload schema must equal 1")
+    if not isinstance(payload, dict) or payload.get("schema") != 2:
+        fail("unsigned payload schema must equal 2")
+    bundle_obj = payload.get("bundle")
+    comps = bundle_obj.get("components") if isinstance(bundle_obj, dict) else None
+    comp_ids = [c.get("id") for c in comps if isinstance(c, dict)] if isinstance(comps, list) else []
+    if len(comp_ids) != 3 or set(comp_ids) != {"app", "muxd", "hook"}:
+        fail(
+            f"unsigned payload bundle.components must strictly declare [app, muxd, hook], got {comp_ids}"
+        )
     if payload.get("key_id") != args.key_id:
         fail(
             f"unsigned payload key_id '{payload.get('key_id')}' != signing --key-id '{args.key_id}'"
@@ -340,7 +347,7 @@ def main() -> int:
                     f"payload.{field} ('{payload.get(field)}') != release_context.{field} ('{ctx[field]}')"
                 )
 
-    signing_input = RELEASE_SIGNING_DOMAIN_V1 + raw_payload
+    signing_input = RELEASE_SIGNING_DOMAIN_V2 + raw_payload
     sig64, derived_pub = ed25519_sign_detached(seed32, signing_input)
     if embedded_pub is not None and embedded_pub != derived_pub:
         fail("PKCS#8 v2 embedded Ed25519 public key does not match private seed")
@@ -365,7 +372,7 @@ def main() -> int:
             )
 
     envelope = {
-        "format": ENVELOPE_FORMAT_V1,
+        "format": ENVELOPE_FORMAT_V2,
         "payload_b64": base64.b64encode(raw_payload).decode("ascii"),
         "signature": {
             "key_id": args.key_id,
@@ -379,7 +386,7 @@ def main() -> int:
     release_id = hashlib.sha256(raw_payload).hexdigest()
     summary = {
         "ok": True,
-        "format": ENVELOPE_FORMAT_V1,
+        "format": ENVELOPE_FORMAT_V2,
         "envelope_path": str(args.out),
         "release_id": release_id,
         "version": payload["version"],

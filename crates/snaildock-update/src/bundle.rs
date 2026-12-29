@@ -373,7 +373,7 @@ impl BundleAdapter for MacOsBundleAdapter {
                 ),
             ));
         }
-        for comp_id in ComponentId::REQUIRED_TWO_PROCESS {
+        for comp_id in ComponentId::ALL {
             let p = app_bundle.join(comp_id.bundle_rel_path());
             let meta = fs::symlink_metadata(&p).map_err(|_| {
                 UpdateError::new(
@@ -611,47 +611,46 @@ pub fn verify_bundle_structure_and_components(
         ));
     }
 
-    // Verify nested LSBackgroundOnly helper plist (`SnailDockMuxd.app`, plus `SnailDockCored.app`
-    // only when verifying a legacy 5-component payload).
-    let mut helper_checks = vec![("Contents/Helpers/SnailDockMuxd.app", "snaildock-muxd", "muxd")];
-    if payload.component(ComponentId::Cored).is_some() {
-        helper_checks.push(("Contents/Helpers/SnailDockCored.app", "snaildock-cored", "cored"));
-    }
-    for (helper_rel, expected_exec, suffix) in helper_checks {
-        let helper_dir = app_bundle.join(helper_rel);
-        let hp = read_bundle_plist_meta(&helper_dir)?;
-        let expected_id = format!("{}.{suffix}", payload.bundle_id);
-        if hp.bundle_id != expected_id
-            || hp.executable != expected_exec
-            || !hp.ls_background_only
-            || hp.short_version != payload.version
-            || hp.build_number != payload.build
-        {
-            return Err(UpdateError::new(
-                ErrorStage::Verify,
-                UpdateErrorCode::BundleLayoutInvalid,
-                format!(
-                    "helper bundle '{helper_rel}' Info.plist mismatch (id='{}', exec='{}', bg={}, ver={}/{})",
-                    hp.bundle_id, hp.executable, hp.ls_background_only, hp.short_version, hp.build_number
-                ),
-            ));
-        }
+    // Verify nested LSBackgroundOnly helper plist (`SnailDockMuxd.app`).
+    let helper_rel = "Contents/Helpers/SnailDockMuxd.app";
+    let helper_dir = app_bundle.join(helper_rel);
+    let hp = read_bundle_plist_meta(&helper_dir)?;
+    let expected_id = format!("{}.muxd", payload.bundle_id);
+    if hp.bundle_id != expected_id
+        || hp.executable != "snaildock-muxd"
+        || !hp.ls_background_only
+        || hp.short_version != payload.version
+        || hp.build_number != payload.build
+    {
+        return Err(UpdateError::new(
+            ErrorStage::Verify,
+            UpdateErrorCode::BundleLayoutInvalid,
+            format!(
+                "helper bundle '{helper_rel}' Info.plist mismatch (id='{}', exec='{}', bg={}, ver={}/{})",
+                hp.bundle_id, hp.executable, hp.ls_background_only, hp.short_version, hp.build_number
+            ),
+        ));
     }
 
-    // Reject obsolete pre-v0.1.5 flat daemon copies/symlinks under Contents/MacOS/.
-    for forbidden in ["Contents/MacOS/snaildock-muxd", "Contents/MacOS/snaildock-cored"] {
+    // Strictly reject legacy worker/cored/flat daemon entries anywhere in the bundle.
+    for forbidden in [
+        "Contents/MacOS/snaildock-muxd",
+        "Contents/MacOS/snaildock-cored",
+        "Contents/MacOS/snaildock-ui-worker",
+        "Contents/Helpers/snaildock-ui-worker",
+        "Contents/Helpers/SnailDockCored.app",
+    ] {
         if fs::symlink_metadata(app_bundle.join(forbidden)).is_ok() {
             return Err(UpdateError::new(
                 ErrorStage::Verify,
                 UpdateErrorCode::BundleLayoutInvalid,
-                format!("disallowed legacy flat daemon entry '{forbidden}' in bundle"),
+                format!("disallowed legacy entry '{forbidden}' in bundle"),
             ));
         }
     }
 
-    // 1. Verify all 5 required components exist as regular files (not symlinks) FIRST so a missing
-    //    helper always deterministically reports `ComponentMissing` (even if container signing
-    //    also altered `Contents/MacOS/snaildock`'s embedded CodeDirectory bytes).
+    // 1. Verify all 3 required components (`app`, `muxd`, `hook`) exist as regular files (not
+    //    symlinks) FIRST so a missing helper always deterministically reports `ComponentMissing`.
     for comp in &payload.bundle.components {
         let path = app_bundle.join(&comp.path);
         let meta = fs::symlink_metadata(&path).map_err(|_| {
@@ -824,8 +823,7 @@ fn verify_macos_codesign_and_arch(
             for comp in &payload.bundle.components {
                 let comp_path = match comp.id {
                     ComponentId::Muxd => app_bundle.join("Contents/Helpers/SnailDockMuxd.app"),
-                    ComponentId::Cored => app_bundle.join("Contents/Helpers/SnailDockCored.app"),
-                    _ => app_bundle.join(&comp.path),
+                    ComponentId::App | ComponentId::Hook => app_bundle.join(&comp.path),
                 };
                 let comp_req = format!(
                     "anchor apple generic and identifier \"{}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[subject.OU] = \"{}\"",
@@ -866,8 +864,7 @@ fn verify_macos_codesign_and_arch(
             for comp in &payload.bundle.components {
                 let comp_target = match comp.id {
                     ComponentId::Muxd => app_bundle.join("Contents/Helpers/SnailDockMuxd.app"),
-                    ComponentId::Cored => app_bundle.join("Contents/Helpers/SnailDockCored.app"),
-                    _ => app_bundle.join(&comp.path),
+                    ComponentId::App | ComponentId::Hook => app_bundle.join(&comp.path),
                 };
                 let (comp_id, _) = read_codesign_id_and_team(&comp_target)?;
                 if comp_id.as_deref() != Some(comp.code_id.as_str()) {

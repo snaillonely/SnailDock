@@ -2,6 +2,7 @@
 name = "snaildock-muxd"
 version.workspace = true
 edition.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "snaildock-muxd"

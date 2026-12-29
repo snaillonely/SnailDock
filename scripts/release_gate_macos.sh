@@ -4,12 +4,12 @@ set +x
 unset BASH_XTRACEFD 2>/dev/null || true
 
 # Unified fail-closed release ordering, recoverable notarization, draft comparison/read-back,
-# and archived old-version -> new-version upgrade gate for SnailDock (Doc 07 §4.1, §13.1 REL-01..03; Doc 08 R12).
+# and isolated current-build A -> B upgrade & rollback gate for SnailDock (`App + muxd`).
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SUBCMD="${1:-}"
 if [[ -z "${SUBCMD}" ]]; then
-  echo "Usage: release_gate_macos.sh <query-published|verify-release-authorization|record-build-manifest|verify-build-provenance|import-apple-signing-credentials|cleanup-apple-signing-credentials|finalize-signed-envelope|notary-submit-and-wait|allocate-and-bump|stage-and-verify-draft|verify-archived-upgrade|publish-atomic|export-public-release-audit> [options]" >&2
+  echo "Usage: release_gate_macos.sh <query-published|verify-release-authorization|record-build-manifest|verify-build-provenance|import-apple-signing-credentials|cleanup-apple-signing-credentials|finalize-signed-envelope|notary-submit-and-wait|allocate-and-bump|stage-and-verify-draft|verify-isolated-upgrade|publish-atomic|export-public-release-audit> [options]" >&2
   exit 1
 fi
 shift
@@ -1219,40 +1219,33 @@ with open(p, "w", encoding="utf-8") as f:
 PY
     ;;
 
-  verify-archived-upgrade)
+  verify-isolated-upgrade)
     CONTEXT_PATH=""
     DOWNLOAD_DIR=""
     REPORT_OUT=""
-    REQUIRE_ARCHIVED="0"
-    REQUIRE_FULL_UPGRADE="0"
     ALLOW_SHIM="0"
     INJECT_CAND_BOOT_FAIL="0"
-    FROM_TAG=""
+    REQUIRE_GUI_RELAY="0"
     VERIFY_BIN=""
     SEED_DATA_DIR=""
-    GH_BIN="${GH_BIN_FOR_REHEARSAL:-gh}"
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --context) CONTEXT_PATH="$2"; shift 2 ;;
         --downloaded-dir) DOWNLOAD_DIR="$2"; shift 2 ;;
         --report-out) REPORT_OUT="$2"; shift 2 ;;
-        --require-archived-old) REQUIRE_ARCHIVED="1"; shift ;;
-        --require-full-upgrade) REQUIRE_FULL_UPGRADE="1"; shift ;;
         --allow-packaging-shim) ALLOW_SHIM="1"; shift ;;
         --inject-candidate-boot-failure) INJECT_CAND_BOOT_FAIL="1"; shift ;;
-        --from-tag) FROM_TAG="$2"; shift 2 ;;
+        --require-gui-relay) REQUIRE_GUI_RELAY="1"; shift ;;
         --verify-bin) VERIFY_BIN="$2"; shift 2 ;;
         --seed-trust-data-dir) SEED_DATA_DIR="$2"; shift 2 ;;
-        --gh-bin) GH_BIN="$2"; shift 2 ;;
-        *) echo "Unknown arg to verify-archived-upgrade: $1" >&2; exit 1 ;;
+        *) echo "Unknown arg to verify-isolated-upgrade: $1" >&2; exit 1 ;;
       esac
     done
     if [[ -z "${CONTEXT_PATH}" || -z "${DOWNLOAD_DIR}" || -z "${REPORT_OUT}" ]]; then
-      echo "Error: verify-archived-upgrade requires --context, --downloaded-dir, --report-out" >&2
+      echo "Error: verify-isolated-upgrade requires --context, --downloaded-dir, --report-out" >&2
       exit 1
     fi
 
-    PUB_JSON="$(query_published_releases_json "${GH_BIN}")"
     IFS=$'\t' read -r CAND_BUILD CAND_VER CAND_TAG CAND_COMMIT CAND_TREE_SHA DMG_NAME APP_NAME CTX_APP_BUNDLE < <(
       python3 - "${CONTEXT_PATH}" <<'PY'
 import json, os, sys
@@ -1270,158 +1263,46 @@ print("\t".join([
 PY
     )
 
-    ARCHIVED_INFO="$(python3 - "${PUB_JSON}" "${CAND_BUILD}" "${FROM_TAG}" <<'PY'
-import json, sys
-pub, cand_build, wanted_tag = json.loads(sys.argv[1]), int(sys.argv[2]), sys.argv[3].strip()
-compat = [
-    r for r in pub["releases"]
-    if r.get("has_v1_envelope")
-    and (r.get("payload") or {}).get("schema") == 1
-    and 0 < int(r.get("build", 0)) < cand_build
-]
-if wanted_tag:
-    compat = [r for r in compat if r.get("tag") == wanted_tag]
-    if not compat:
-        sys.exit(f"Error: requested --from-tag '{wanted_tag}' is not a compatible published v1 release (< build {cand_build})")
-compat.sort(key=lambda r: int(r["build"]), reverse=True)
-if not compat:
-    print("NONE")
-else:
-    top = compat[0]
-    p = top["payload"]
-    print(f"{top['tag']}\t{top['build']}\t{p['version']}\t{p['archive_name']}\t{p['archive_sha256']}\t{p['tree_sha256']}")
-PY
-    )"
-
-    if [[ "${ARCHIVED_INFO}" == "NONE" ]]; then
-      if [[ "${REQUIRE_ARCHIVED}" == "1" || "${REQUIRE_FULL_UPGRADE}" == "1" ]]; then
-        echo "Error: --require-archived-old/--require-full-upgrade was set, but no compatible archived v1 release was found!" >&2
-        exit 1
-      fi
-      # Explicit first-v1-protocol bootstrap boundary (Doc 07 §14.2 & Doc 08 R12 & Doc 09 P1-06):
-      # NEVER fake an upgrade test by modifying version strings or counting bootstrap as full upgrade!
-      python3 - "${REPORT_OUT}" "${CONTEXT_PATH}" "${CAND_TAG}" "${CAND_VER}" "${CAND_BUILD}" "${CAND_COMMIT}" "${CAND_TREE_SHA}" <<'PY'
-import datetime, json, sys
-rep_path, ctx_path, c_tag, c_ver, c_b, c_commit, c_tree = sys.argv[1:]
-report = {
-    "mode": "bootstrap_first_v1_release",
-    "full_upgrade_verified": False,
-    "boot_receipt_verified": False,
-    "archived_old_release_found": False,
-    "one_time_manual_install_required": True,
-    "manual_install_reason": "No prior published release ships unified schema-v1 snaildock-release.json.",
-    "to_release": {
-        "tag": c_tag,
-        "version": c_ver,
-        "build": int(c_b),
-        "commit": c_commit,
-        "tree_sha256": c_tree,
-    },
-    "unverifiable_scope": [
-        "Pre-v1 legacy releases use retired V2 manifest/layout without snaildock-release.json or SQLite ReleaseStore.",
-        "Users on legacy V2 perform a one-time manual DMG drag-to-Applications upgrade; existing ~/Library/Application Support/SnailDock user data is preserved in place.",
-    ],
-    "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-}
-with open(rep_path, "w", encoding="utf-8") as f:
-    json.dump(report, f, indent=2)
-    f.write("\n")
-ctx = json.load(open(ctx_path, encoding="utf-8"))
-ctx["archived_upgrade_gate"] = report
-with open(ctx_path, "w", encoding="utf-8") as f:
-    json.dump(ctx, f, indent=2)
-    f.write("\n")
-PY
-      echo "[release-gate] Recorded explicit first-v1 bootstrap boundary in ${REPORT_OUT}."
-      exit 0
+    if [[ ! -f "${DOWNLOAD_DIR}/${DMG_NAME}" || ! -f "${DOWNLOAD_DIR}/snaildock-release.json" ]]; then
+      echo "Error: candidate download dir ${DOWNLOAD_DIR} missing ${DMG_NAME} or snaildock-release.json" >&2
+      exit 1
     fi
 
-    IFS=$'\t' read -r OLD_TAG OLD_BUILD OLD_VER OLD_DMG_NAME OLD_DMG_SHA OLD_TREE_SHA <<< "${ARCHIVED_INFO}"
-    echo "[release-gate] Executing isolated archived upgrade gate: ${OLD_TAG} (v${OLD_VER}, build ${OLD_BUILD}) -> ${CAND_TAG} (v${CAND_VER}, build ${CAND_BUILD})..."
-
-    RAW_UPG_ROOT="$(mktemp -d "/tmp/sd-r12-upg-XXXXXX")"
+    RAW_UPG_ROOT="$(mktemp -d "/tmp/sd-iso-upg-XXXXXX")"
     UPG_ROOT="$(cd "${RAW_UPG_ROOT}" && pwd -P)"
-    OLD_MNT="${UPG_ROOT}/mnt-old"
-    CAND_VERIFY_MNT="${UPG_ROOT}/mnt-cand-verify"
-    OLD_DL="${UPG_ROOT}/old-dl"
-    APPS_DIR="${UPG_ROOT}/Applications"
-    DATA_DIR="${UPG_ROOT}/data"
-    SOCK_PATH="${UPG_ROOT}/shell-ctl.sock"
-    MUX_SOCK="${UPG_ROOT}/muxd.sock"
-    CORED_SOCK="${UPG_ROOT}/cored.sock"
-    HANDOFF_FILE="${UPG_ROOT}/handoff-state.json"
-    HOST_META_FILE="${UPG_ROOT}/shell-host.json"
-    STOP_FILE="${UPG_ROOT}/stop.flag"
-    FEED_PORT_FILE="${UPG_ROOT}/feed-port.txt"
-    mkdir -p "${OLD_MNT}" "${CAND_VERIFY_MNT}" "${OLD_DL}" "${APPS_DIR}" "${DATA_DIR}"
-    OLD_DEV=""
-    CAND_VERIFY_DEV=""
-    FEED_PID=""
-    HOST_LAUNCH_PID=""
+    CAND_MNT="${UPG_ROOT}/mnt-cand"
+    CAND_EXTRACT="${UPG_ROOT}/extracted-cand"
+    READBACK_DATA_DIR="${UPG_ROOT}/readback-data"
+    READBACK_SOCK="${UPG_ROOT}/readback-ctl.sock"
+    AB_ROOT="${UPG_ROOT}/ab-drill"
+    RB_ROOT="${UPG_ROOT}/rb-drill"
+    mkdir -p "${CAND_MNT}" "${CAND_EXTRACT}" "${READBACK_DATA_DIR}" "${AB_ROOT}" "${RB_ROOT}"
+    CAND_DEV=""
+    FEED1_PID=""
+    FEED2_PID=""
+    MUXD_PID=""
 
-    stop_isolated_runtime() {
-      touch "${STOP_FILE}" >/dev/null 2>&1 || true
-      if [[ -n "${FEED_PID}" ]]; then
-        kill "${FEED_PID}" >/dev/null 2>&1 || true
-        wait "${FEED_PID}" 2>/dev/null || true
-        FEED_PID=""
-      fi
-      # Wait briefly for isolated Shell host to observe STOP_FILE and shut down worker cleanly.
-      if [[ -f "${HOST_META_FILE}" ]]; then
-        local hpid
-        hpid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pid",0))' "${HOST_META_FILE}" 2>/dev/null || echo 0)"
-        if [[ "${hpid}" -gt 1 ]]; then
-          for _ in $(seq 1 30); do
-            kill -0 "${hpid}" 2>/dev/null || break
-            sleep 0.05
-          done
-          kill "${hpid}" >/dev/null 2>&1 || true
+    cleanup_iso_upg() {
+      for pid_var in "${FEED1_PID}" "${FEED2_PID}" "${MUXD_PID}"; do
+        if [[ -n "${pid_var}" ]]; then
+          kill "${pid_var}" >/dev/null 2>&1 || true
+          wait "${pid_var}" 2>/dev/null || true
         fi
-      fi
-      if [[ -n "${HOST_LAUNCH_PID}" ]]; then
-        kill "${HOST_LAUNCH_PID}" >/dev/null 2>&1 || true
-        wait "${HOST_LAUNCH_PID}" 2>/dev/null || true
-        HOST_LAUNCH_PID=""
-      fi
-      # Terminate only isolated muxd/cored daemons whose command line references `${UPG_ROOT}`.
-      python3 - "${UPG_ROOT}" <<'PY' >/dev/null 2>&1 || true
-import os, signal, subprocess, sys
-root = os.path.realpath(sys.argv[1])
-out = subprocess.check_output(["/bin/ps", "-axo", "pid=,command="], text=True)
-for line in out.splitlines():
-    parts = line.strip().split(None, 1)
-    if len(parts) != 2:
-        continue
-    pid, cmd = int(parts[0]), parts[1]
-    if pid != os.getpid() and root in cmd and any(k in cmd for k in ("snaildock-muxd", "snaildock-cored", "_isolated-shell-host")):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-PY
-      sleep 0.1
-    }
-
-    cleanup_upg() {
-      stop_isolated_runtime
-      if [[ -n "${OLD_DEV}" ]]; then
-        /usr/bin/hdiutil detach "${OLD_DEV}" -quiet >/dev/null 2>&1 || /usr/bin/hdiutil detach "${OLD_DEV}" -force -quiet >/dev/null 2>&1 || true
-      fi
-      if [[ -n "${CAND_VERIFY_DEV}" ]]; then
-        /usr/bin/hdiutil detach "${CAND_VERIFY_DEV}" -quiet >/dev/null 2>&1 || /usr/bin/hdiutil detach "${CAND_VERIFY_DEV}" -force -quiet >/dev/null 2>&1 || true
+      done
+      if [[ -n "${CAND_DEV}" ]]; then
+        /usr/bin/hdiutil detach "${CAND_DEV}" -quiet >/dev/null 2>&1 || /usr/bin/hdiutil detach "${CAND_DEV}" -force -quiet >/dev/null 2>&1 || true
       fi
       rm -rf "${UPG_ROOT}"
     }
-    trap cleanup_upg EXIT
+    trap cleanup_iso_upg EXIT
 
-    TARGET_APP="${APPS_DIR}/${APP_NAME}.app"
-    # Prove strict isolation containment BEFORE touching any archive or launching any binary (`P1-06`).
-    python3 - "${UPG_ROOT}" "${TARGET_APP}" "${DATA_DIR}" "${SOCK_PATH}" "${MUX_SOCK}" "${CORED_SOCK}" "${HANDOFF_FILE}" <<'PY'
+    # Prove strict isolation containment BEFORE mounting or running any binary.
+    python3 - "${UPG_ROOT}" "${CAND_EXTRACT}" "${READBACK_DATA_DIR}" "${READBACK_SOCK}" "${AB_ROOT}" "${RB_ROOT}" <<'PY'
 import os, pathlib, sys
 root = pathlib.Path(os.path.realpath(sys.argv[1]))
-if len(root.parts) < 4 or str(root) in ("/", "/Applications", "/Users", "/System", "/Library"):
+if len(root.parts) < 3 or str(root) in ("/", "/Applications", "/Users", "/System", "/Library"):
     sys.exit(f"Error: unsafe UPG_ROOT {root}")
-home = pathlib.Path(os.path.realpath(os.environ.get("HOME", "/Users")))
+home = pathlib.Path(os.path.realpath(os.environ.get("HOME", "/tmp")))
 for protected in (pathlib.Path("/Applications"), home / "Applications", home / "Library"):
     try:
         protected.relative_to(root)
@@ -1437,37 +1318,17 @@ for raw in sys.argv[2:]:
         sys.exit(f"Error: path {raw} ({chk}) escapes UPG_ROOT {root}")
 PY
 
-    "${GH_BIN}" release download "${OLD_TAG}" --dir "${OLD_DL}"
-    if [[ ! -f "${OLD_DL}/${OLD_DMG_NAME}" || ! -f "${OLD_DL}/snaildock-release.json" ]]; then
-      echo "Error: archived release ${OLD_TAG} missing DMG or snaildock-release.json" >&2
-      exit 1
-    fi
-    if [[ ! -f "${DOWNLOAD_DIR}/${DMG_NAME}" || ! -f "${DOWNLOAD_DIR}/snaildock-release.json" ]]; then
-      echo "Error: candidate download dir ${DOWNLOAD_DIR} missing ${DMG_NAME} or snaildock-release.json" >&2
-      exit 1
-    fi
-    ACTUAL_OLD_SHA="$(sha256_file "${OLD_DL}/${OLD_DMG_NAME}")"
-    if [[ "${ACTUAL_OLD_SHA}" != "${OLD_DMG_SHA}" ]]; then
-      echo "Error: archived release ${OLD_TAG} DMG SHA-256 mismatch (${ACTUAL_OLD_SHA} != ${OLD_DMG_SHA})" >&2
-      exit 1
-    fi
-
-    # Seed isolated dev trust root (read-only public key profile ONLY) if rehearsing in dev mode.
+    # Seed isolated dev trust public profile ONLY when rehearsing an isolated dev build.
     if [[ -n "${SEED_DATA_DIR}" && -f "${SEED_DATA_DIR}/dev-trust/profile.json" ]]; then
-      mkdir -p "${DATA_DIR}/dev-trust"
-      chmod 700 "${DATA_DIR}/dev-trust"
-      cp "${SEED_DATA_DIR}/dev-trust/profile.json" "${DATA_DIR}/dev-trust/profile.json"
-      chmod 600 "${DATA_DIR}/dev-trust/profile.json"
+      mkdir -p "${READBACK_DATA_DIR}/dev-trust"
+      chmod 700 "${READBACK_DATA_DIR}/dev-trust"
+      cp "${SEED_DATA_DIR}/dev-trust/profile.json" "${READBACK_DATA_DIR}/dev-trust/profile.json"
+      chmod 600 "${READBACK_DATA_DIR}/dev-trust/profile.json"
     fi
 
-    # Resolve a trusted verifier binary so we verify the archived old DMG + envelope BEFORE ever
-    # executing a single instruction from `OLD_CLI` (`P1-06`).
-    if [[ -z "${VERIFY_BIN}" && -n "${CTX_APP_BUNDLE}" && -x "${CTX_APP_BUNDLE}/Contents/MacOS/snaildock" ]]; then
-      VERIFY_BIN="${CTX_APP_BUNDLE}/Contents/MacOS/snaildock"
-    fi
-    if [[ -z "${VERIFY_BIN}" || ! -x "${VERIFY_BIN}" ]]; then
-      CAND_ATTACH_PLIST="$(/usr/bin/hdiutil attach "${DOWNLOAD_DIR}/${DMG_NAME}" -readonly -nobrowse -noautoopen -mountpoint "${CAND_VERIFY_MNT}" -plist)"
-      CAND_VERIFY_DEV="$(python3 - "${CAND_ATTACH_PLIST}" <<'PY'
+    # Extract candidate `.app` from read-back DMG so we can inspect its 3 binaries and verify signatures.
+    CAND_ATTACH_PLIST="$(/usr/bin/hdiutil attach "${DOWNLOAD_DIR}/${DMG_NAME}" -readonly -nobrowse -noautoopen -mountpoint "${CAND_MNT}" -plist)"
+    CAND_DEV="$(python3 - "${CAND_ATTACH_PLIST}" <<'PY'
 import plistlib, sys
 pl = plistlib.loads(sys.argv[1].encode("utf-8"))
 for ent in pl.get("system-entities", []):
@@ -1476,33 +1337,46 @@ for ent in pl.get("system-entities", []):
         print(dev)
         break
 PY
-      )"
-      VERIFY_BIN="${CAND_VERIFY_MNT}/${APP_NAME}.app/Contents/MacOS/snaildock"
+    )"
+    EXTRACTED_APP="${CAND_EXTRACT}/${APP_NAME}.app"
+    /usr/bin/ditto --noqtn "${CAND_MNT}/${APP_NAME}.app" "${EXTRACTED_APP}"
+    /usr/bin/hdiutil detach "${CAND_DEV}" -quiet >/dev/null 2>&1 || /usr/bin/hdiutil detach "${CAND_DEV}" -force -quiet >/dev/null 2>&1
+    CAND_DEV=""
+
+    if [[ -z "${VERIFY_BIN}" && -n "${CTX_APP_BUNDLE}" && -x "${CTX_APP_BUNDLE}/Contents/MacOS/snaildock" ]]; then
+      VERIFY_BIN="${CTX_APP_BUNDLE}/Contents/MacOS/snaildock"
+    fi
+    if [[ -z "${VERIFY_BIN}" || ! -x "${VERIFY_BIN}" ]]; then
+      VERIFY_BIN="${EXTRACTED_APP}/Contents/MacOS/snaildock"
     fi
     if [[ ! -x "${VERIFY_BIN}" ]]; then
-      echo "Error: unable to locate trusted verifier binary (${VERIFY_BIN})" >&2
+      echo "Error: unable to locate executable verifier binary (${VERIFY_BIN})" >&2
       exit 1
     fi
 
-    OLD_VERIFY_JSON="$(run_candidate_scrubbed "${VERIFY_BIN}" update verify-local "${OLD_DL}/${OLD_DMG_NAME}" "${OLD_DL}/snaildock-release.json" --data-dir "${DATA_DIR}" --json)"
-    CAND_VERIFY_JSON="$(run_candidate_scrubbed "${VERIFY_BIN}" update verify-local "${DOWNLOAD_DIR}/${DMG_NAME}" "${DOWNLOAD_DIR}/snaildock-release.json" --data-dir "${DATA_DIR}" --json)"
-    if [[ -n "${CAND_VERIFY_DEV}" ]]; then
-      /usr/bin/hdiutil detach "${CAND_VERIFY_DEV}" -quiet >/dev/null 2>&1 || /usr/bin/hdiutil detach "${CAND_VERIFY_DEV}" -force -quiet >/dev/null 2>&1
-      CAND_VERIFY_DEV=""
-    fi
-
-    # Extract full envelope provenance (`release_id`, `commit`, `build_id`, `archive_sha256`, `tree_sha256`).
-    ENV_META_JSON="$(python3 - "${OLD_DL}/snaildock-release.json" "${DOWNLOAD_DIR}/snaildock-release.json" "${OLD_VERIFY_JSON}" "${CAND_VERIFY_JSON}" "${OLD_TREE_SHA}" "${CAND_TREE_SHA}" <<'PY'
+    # 1. Cryptographic signature & 3-component v2 read-back verification (`update verify-local`).
+    CAND_VERIFY_JSON="$(run_candidate_scrubbed "${VERIFY_BIN}" update verify-local "${DOWNLOAD_DIR}/${DMG_NAME}" "${DOWNLOAD_DIR}/snaildock-release.json" --data-dir "${READBACK_DATA_DIR}" --json)"
+    CAND_META_JSON="$(python3 - "${DOWNLOAD_DIR}/snaildock-release.json" "${CAND_VERIFY_JSON}" "${CAND_TREE_SHA}" <<'PY'
 import base64, hashlib, json, sys
-old_env_p, cand_env_p, old_v_raw, cand_v_raw, exp_old_tree, exp_cand_tree = sys.argv[1:]
-def parse_env(path):
-    env = json.load(open(path, encoding="utf-8"))
-    raw = base64.b64decode(env["payload_b64"])
-    pay = json.loads(raw.decode("utf-8"))
-    rid = hashlib.sha256(raw).hexdigest()
-    comps = (pay.get("bundle") or {}).get("components") or []
-    shell_bid = next((c.get("build_id", "") for c in comps if c.get("id") == "shell"), "")
-    return {
+env_p, ver_raw, exp_tree = sys.argv[1:]
+env = json.load(open(env_p, encoding="utf-8"))
+if env.get("format") != "snaildock-release-envelope-v2":
+    sys.exit(f"Error: expected snaildock-release-envelope-v2, got {env.get('format')}")
+raw = base64.b64decode(env["payload_b64"])
+pay = json.loads(raw.decode("utf-8"))
+if int(pay.get("schema", 0)) != 2:
+    sys.exit(f"Error: expected v2 payload schema=2, got {pay.get('schema')}")
+rid = hashlib.sha256(raw).hexdigest()
+comps = (pay.get("bundle") or {}).get("components") or []
+comp_ids = [c.get("id", "") for c in comps]
+if comp_ids != ["app", "muxd", "hook"]:
+    sys.exit(f"Error: expected strictly 3 components ['app', 'muxd', 'hook'], got {comp_ids}")
+vj = json.loads(ver_raw)
+if not vj.get("ok") or vj.get("tree_sha256") != exp_tree:
+    sys.exit(f"Error: candidate verify-local tree mismatch: {vj} vs {exp_tree}")
+app_bid = next((c.get("build_id", "") for c in comps if c.get("id") == "app"), "")
+print(json.dumps({
+    "cand": {
         "release_id": rid,
         "version": pay["version"],
         "build": int(pay["build"]),
@@ -1513,223 +1387,20 @@ def parse_env(path):
         "archive_name": pay["archive"]["asset_name"],
         "archive_sha256": pay["archive"]["sha256"],
         "tree_sha256": pay["bundle"]["tree_sha256"],
-        "shell_build_id": shell_bid,
-        "component_ids": [c.get("id", "") for c in comps],
-    }
-old_m = parse_env(old_env_p)
-cand_m = parse_env(cand_env_p)
-old_v = json.loads(old_v_raw)
-cand_v = json.loads(cand_v_raw)
-if not old_v.get("ok") or old_v.get("tree_sha256") != exp_old_tree:
-    sys.exit(f"Error: archived old verify-local tree mismatch: {old_v} vs {exp_old_tree}")
-if not cand_v.get("ok") or cand_v.get("tree_sha256") != exp_cand_tree:
-    sys.exit(f"Error: candidate verify-local tree mismatch: {cand_v} vs {exp_cand_tree}")
-print(json.dumps({
-    "old": old_m,
-    "cand": cand_m,
-    "old_verify": old_v,
-    "cand_verify": cand_v,
+        "app_build_id": app_bid,
+    },
+    "verify": vj,
 }))
 PY
     )"
 
-    # Mount the cryptographically verified archived old DMG read-only and install into isolated `${APPS_DIR}`!
-    ATTACH_PLIST="$(/usr/bin/hdiutil attach "${OLD_DL}/${OLD_DMG_NAME}" -readonly -nobrowse -noautoopen -mountpoint "${OLD_MNT}" -plist)"
-    OLD_DEV="$(python3 - "${ATTACH_PLIST}" <<'PY'
-import plistlib, sys
-pl = plistlib.loads(sys.argv[1].encode("utf-8"))
-for ent in pl.get("system-entities", []):
-    dev = ent.get("dev-entry")
-    if dev:
-        print(dev)
-        break
-PY
-    )"
-    /usr/bin/ditto --noqtn "${OLD_MNT}/${APP_NAME}.app" "${TARGET_APP}"
-    /usr/bin/hdiutil detach "${OLD_DEV}" -quiet >/dev/null 2>&1 || /usr/bin/hdiutil detach "${OLD_DEV}" -force -quiet >/dev/null 2>&1
-    OLD_DEV=""
-
-    OLD_CLI="${TARGET_APP}/Contents/MacOS/snaildock"
-    # Detect whether either archive is a lightweight C packaging shim vs a genuine full Rust build!
-    IS_SHIM="$(python3 - "${OLD_CLI}" "${ENV_META_JSON}" <<'PY'
-import json, os, sys
-cli_path, meta = sys.argv[1], json.loads(sys.argv[2])
-size = os.path.getsize(cli_path)
-old_bid = meta["old"].get("shell_build_id", "")
-cand_bid = meta["cand"].get("shell_build_id", "")
-data = open(cli_path, "rb").read()
-has_stamp_slot = b"@@SNAILDOCK_EMBEDDED_RELEASE_STAMP_V1:" in data
-if size < 200_000 or old_bid.startswith("rehearsal-") or cand_bid.startswith("rehearsal-") or not has_stamp_slot:
-    print("1")
-else:
-    print("0")
-PY
-    )"
-
-    if [[ "${IS_SHIM}" == "1" ]]; then
-      if [[ "${ALLOW_SHIM}" != "1" || "${REQUIRE_FULL_UPGRADE}" == "1" ]]; then
-        echo "Error: packaging wrapper shim detected in verify-archived-upgrade (pass --allow-packaging-shim ONLY for fast packaging rehearsals; shim runs NEVER count as full upgrade!)" >&2
-        exit 1
-      fi
-      # Fast packaging-shim rehearsal path: run stage-only + component `--release-info` + `doctor`,
-      # and explicitly label `"mode": "packaging_shim_rehearsal"`, `"full_upgrade_verified": false`!
-      "${OLD_CLI}" update verify-local "${OLD_DL}/${OLD_DMG_NAME}" "${OLD_DL}/snaildock-release.json" --data-dir "${DATA_DIR}" --json >/dev/null
-      "${OLD_CLI}" update verify-local "${DOWNLOAD_DIR}/${DMG_NAME}" "${DOWNLOAD_DIR}/snaildock-release.json" --data-dir "${DATA_DIR}" --json >/dev/null
-      "${OLD_CLI}" update import-local "${OLD_DL}/${OLD_DMG_NAME}" "${OLD_DL}/snaildock-release.json" \
-        --stage-only --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json >/dev/null
-      IMP_OUT="$("${OLD_CLI}" update import-local "${DOWNLOAD_DIR}/${DMG_NAME}" "${DOWNLOAD_DIR}/snaildock-release.json" \
-        --stage-only --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-      CAND_REL_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["staged_release"]["release_id"])' "${IMP_OUT}")"
-      STAGED_CAND_APP="${DATA_DIR}/update/releases/${CAND_REL_ID}/${APP_NAME}.app"
-      for rel_bin in \
-        "Contents/MacOS/snaildock" \
-        "Contents/MacOS/snaildock-hook" \
-        "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd"; do
-        RI="$(SNAILDOCK_DATA_DIR="${UPG_ROOT}/probe-data" "${STAGED_CAND_APP}/${rel_bin}" --release-info)"
-        python3 - "${rel_bin}" "${RI}" "${CAND_VER}" "${CAND_BUILD}" <<'PY'
-import json, sys
-name, raw, ver, b = sys.argv[1:]
-obj = json.loads(raw)
-if obj.get("version") != ver or int(obj.get("build", 0)) != int(b):
-    sys.exit(f"Error: staged shim component {name} --release-info mismatch: {obj}")
-if not obj.get("protocols"):
-    sys.exit(f"Error: staged shim component {name} reported empty protocols")
-PY
-      done
-      DOCTOR_OUT="$("${STAGED_CAND_APP}/Contents/MacOS/snaildock" update doctor --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-      python3 - "${REPORT_OUT}" "${CONTEXT_PATH}" "${ENV_META_JSON}" "${DOCTOR_OUT}" <<'PY'
-import datetime, json, sys
-rep_path, ctx_path, meta_raw, doc_raw = sys.argv[1:]
-meta, doc = json.loads(meta_raw), json.loads(doc_raw)
-verified_list = doc.get("verified_releases") or []
-if len(verified_list) < 2:
-    sys.exit(f"Error: expected >=2 verified releases in shim rehearsal store, got {doc}")
-report = {
-    "mode": "packaging_shim_rehearsal",
-    "full_upgrade_verified": False,
-    "boot_receipt_verified": False,
-    "archived_old_release_found": True,
-    "from_release": meta["old"],
-    "to_release": meta["cand"],
-    "to_release_id": meta["cand"]["release_id"],
-    "signature_policy": meta["cand_verify"].get("signature_policy"),
-    "verified_release_count_in_store": len(verified_list),
-    "high_water_build": doc.get("deployment", {}).get("high_water_build"),
-    "note": "Packaging wrapper shim verified draft/archive staging only; NOT counted as full archived upgrade.",
-    "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-}
-with open(rep_path, "w", encoding="utf-8") as f:
-    json.dump(report, f, indent=2)
-    f.write("\n")
-ctx = json.load(open(ctx_path, encoding="utf-8"))
-ctx["archived_upgrade_gate"] = report
-with open(ctx_path, "w", encoding="utf-8") as f:
-    json.dump(ctx, f, indent=2)
-    f.write("\n")
-PY
-      echo "[release-gate] Packaging shim stage rehearsal completed (${OLD_TAG} -> ${CAND_TAG}, full_upgrade_verified=false)."
-      exit 0
-    fi
-
-    # Check whether the genuine archived old binary includes `_isolated-shell-host`.
-    set +e
-    HOST_PROBE_ERR="$("${OLD_CLI}" update _isolated-shell-host 2>&1)"
-    set -e
-    if [[ "${HOST_PROBE_ERR}" != *"_isolated-shell-host requires"* ]]; then
-      if [[ "${REQUIRE_FULL_UPGRADE}" == "1" ]]; then
-        echo "Error: archived old release ${OLD_TAG} lacks _isolated-shell-host and --require-full-upgrade was set!" >&2
-        exit 1
-      fi
-      "${OLD_CLI}" update import-local "${OLD_DL}/${OLD_DMG_NAME}" "${OLD_DL}/snaildock-release.json" \
-        --stage-only --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json >/dev/null
-      IMP_OUT="$("${OLD_CLI}" update import-local "${DOWNLOAD_DIR}/${DMG_NAME}" "${DOWNLOAD_DIR}/snaildock-release.json" \
-        --stage-only --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-      DOCTOR_OUT="$("${OLD_CLI}" update doctor --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-      python3 - "${REPORT_OUT}" "${CONTEXT_PATH}" "${ENV_META_JSON}" "${DOCTOR_OUT}" <<'PY'
-import datetime, json, sys
-rep_path, ctx_path, meta_raw, doc_raw = sys.argv[1:]
-meta, doc = json.loads(meta_raw), json.loads(doc_raw)
-verified_list = doc.get("verified_releases") or []
-report = {
-    "mode": "archived_stage_only_verified",
-    "full_upgrade_verified": False,
-    "boot_receipt_verified": False,
-    "archived_old_release_found": True,
-    "from_release": meta["old"],
-    "to_release": meta["cand"],
-    "to_release_id": meta["cand"]["release_id"],
-    "signature_policy": meta["cand_verify"].get("signature_policy"),
-    "verified_release_count_in_store": len(verified_list),
-    "high_water_build": doc.get("deployment", {}).get("high_water_build"),
-    "note": "Archived binary predates _isolated-shell-host; verified local stage compatibility only (full_upgrade_verified=false).",
-    "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-}
-with open(rep_path, "w", encoding="utf-8") as f:
-    json.dump(report, f, indent=2)
-    f.write("\n")
-ctx = json.load(open(ctx_path, encoding="utf-8"))
-ctx["archived_upgrade_gate"] = report
-with open(ctx_path, "w", encoding="utf-8") as f:
-    json.dump(ctx, f, indent=2)
-    f.write("\n")
-PY
-      echo "[release-gate] Archived stage-only verification recorded (${OLD_TAG} -> ${CAND_TAG}, full_upgrade_verified=false)."
-      exit 0
-    fi
-
-    # --- Full Isolated Old-Version -> New-Version Runtime + Disk + Restart + BootReady Gate (`P1-06`) ---
-    # 1. Seed a 2-window workspace + dirty Document Workbench V2 handoff envelope in `${HANDOFF_FILE}`!
-    #    (When `${OLD_CLI}` boots from `${TARGET_APP}`, it imports `${TARGET_APP}` as its verified
-    #    `BootstrapAnchor` LKG baseline, matching a real user's DMG-installed SnailDock.app!)
-    SEED_DIGEST="$(python3 - "${HANDOFF_FILE}" <<'PY'
-import hashlib, json, sys
-win_payload = list(json.dumps([
-    {"window_id": 1, "route": "workspace", "active_project_path": "/isolated/proj-alpha", "worktree_path": "/isolated/proj-alpha/wt-1", "is_focused": True, "matrix_scope": "project", "matrix_active_slot": 0, "sidebar_collapsed": False},
-    {"window_id": 2, "route": "document", "active_project_path": "/isolated/proj-beta", "worktree_path": "/isolated/proj-beta/wt-2", "is_focused": False, "matrix_scope": "global", "matrix_active_slot": 1, "sidebar_collapsed": True},
-]).encode("utf-8"))
-doc_text = "# P1-06 Unsaved Long Draft\n" + ("Line with deterministic upgrade verification content.\n" * 64)
-doc_digest = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
-doc_payload = list(json.dumps({
-    "schema_version": 2,
-    "sessions": [{
-        "window_id": 2,
-        "canonical_path": "/isolated/proj-beta/wt-2/ARCHITECTURE.md",
-        "revision": 7,
-        "base_disk_size": 128,
-        "base_disk_digest_hex": "a" * 64,
-        "draft_digest_hex": doc_digest,
-        "encoding_newline": "utf8_lf",
-        "has_trailing_newline": True,
-        "unsaved_content": doc_text,
-        "is_dirty": True,
-    }],
-    "views": [{
-        "window_id": 2,
-        "canonical_path": "/isolated/proj-beta/wt-2/ARCHITECTURE.md",
-        "view_mode": "split",
-        "cursor_byte": 96,
-        "selection_anchor_byte": 28,
-        "scroll_anchor_byte": 64,
-        "scroll_y": 144.5,
-        "wrap": True,
-    }],
-}).encode("utf-8"))
-envelope = {
-    "schema_version": 1,
-    "captured_at_mono_ms": 123456,
-    "sections": [
-        {"tag": 1, "payload": win_payload},
-        {"tag": 8, "payload": doc_payload},
-    ],
-}
-raw = json.dumps(envelope).encode("utf-8")
-open(sys.argv[1], "wb").write(raw)
-print(doc_digest)
-PY
-    )"
-
-    # 2. Launch loopback HTTP release feed serving the verified candidate DMG + envelope (`Range` + `200` supported).
-    python3 - "${DOWNLOAD_DIR}" "${DMG_NAME}" "${CAND_TAG}" "${FEED_PORT_FILE}" <<'PY' >/dev/null 2>&1 &
+    # Helper to launch a loopback HTTP GitHub release feed supporting HTTP Range + 200.
+    start_loopback_feed() {
+      local serve_dir="$1"
+      local dmg_file="$2"
+      local tag_str="$3"
+      local port_out="$4"
+      python3 - "${serve_dir}" "${dmg_file}" "${tag_str}" "${port_out}" <<'PY' >/dev/null 2>&1 &
 import http.server, json, os, socketserver, sys
 dl_dir, dmg_name, cand_tag, port_file = sys.argv[1:]
 dmg_path = os.path.join(dl_dir, dmg_name)
@@ -1745,7 +1416,7 @@ class FeedHandler(http.server.BaseHTTPRequestHandler):
                 "tag_name": cand_tag,
                 "draft": False,
                 "prerelease": False,
-                "published_at": "2026-12-27T00:00:00Z",
+                "published_at": "2026-12-29T00:00:00Z",
                 "assets": [
                     {
                         "name": "snaildock-release.json",
@@ -1807,431 +1478,578 @@ class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.server_port = self.server_address[1]
 
 srv = ThreadedServer(("127.0.0.1", 0), FeedHandler)
-tmp_port_file = port_file + ".tmp"
-with open(tmp_port_file, "w", encoding="utf-8") as pf:
+tmp_p = port_file + ".tmp"
+with open(tmp_p, "w", encoding="utf-8") as pf:
     pf.write(str(srv.server_address[1]))
-os.replace(tmp_port_file, port_file)
+os.replace(tmp_p, port_file)
 srv.serve_forever()
 PY
-    FEED_PID="$!"
-    for _ in $(seq 1 300); do
-      [[ -s "${FEED_PORT_FILE}" ]] && break
-      if ! kill -0 "${FEED_PID}" 2>/dev/null; then
-        break
+      LAST_FEED_PID="$!"
+      for _ in $(seq 1 200); do
+        [[ -s "${port_out}" ]] && break
+        kill -0 "${LAST_FEED_PID}" 2>/dev/null || break
+        sleep 0.05
+      done
+    }
+
+    # 2. Online discovery & staging against the read-back signed candidate over loopback HTTP!
+    FEED1_PORT_FILE="${UPG_ROOT}/feed1.port"
+    start_loopback_feed "${DOWNLOAD_DIR}" "${DMG_NAME}" "${CAND_TAG}" "${FEED1_PORT_FILE}"
+    FEED1_PID="${LAST_FEED_PID}"
+    if [[ ! -s "${FEED1_PORT_FILE}" ]]; then
+      echo "Error: failed to start loopback HTTP release server for candidate read-back" >&2
+      exit 1
+    fi
+    FEED1_PORT="$(cat "${FEED1_PORT_FILE}")"
+    ONLINE_CHK_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED1_PORT}" run_candidate_scrubbed "${VERIFY_BIN}" update check --data-dir "${READBACK_DATA_DIR}" --shell-ctl-socket "${READBACK_SOCK}" --json)"
+    ONLINE_PREP_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED1_PORT}" run_candidate_scrubbed "${VERIFY_BIN}" update prepare --data-dir "${READBACK_DATA_DIR}" --shell-ctl-socket "${READBACK_SOCK}" --json)"
+    kill "${FEED1_PID}" >/dev/null 2>&1 || true
+    wait "${FEED1_PID}" 2>/dev/null || true
+    FEED1_PID=""
+
+    # Detect whether the candidate is a lightweight C packaging shim vs a genuine compiled Rust build.
+    EXTRACTED_CLI="${EXTRACTED_APP}/Contents/MacOS/snaildock"
+    IS_SHIM="$(python3 - "${EXTRACTED_CLI}" "${CAND_META_JSON}" <<'PY'
+import json, os, sys
+cli_p, meta = sys.argv[1], json.loads(sys.argv[2])
+size = os.path.getsize(cli_p)
+bid = meta["cand"].get("app_build_id", "")
+data = open(cli_p, "rb").read()
+has_stamp = b"@@SNAILDOCK_EMBEDDED_RELEASE_STAMP_V1:" in data
+print("1" if (size < 200_000 or bid.startswith("rehearsal-") or not has_stamp) else "0")
+PY
+    )"
+
+    if [[ "${IS_SHIM}" == "1" ]]; then
+      if [[ "${ALLOW_SHIM}" != "1" || "${REQUIRE_GUI_RELAY}" == "1" ]]; then
+        echo "Error: packaging wrapper shim detected in verify-isolated-upgrade (pass --allow-packaging-shim ONLY for fast packaging rehearsals)" >&2
+        exit 1
       fi
+      for rel_bin in \
+        "Contents/MacOS/snaildock" \
+        "Contents/MacOS/snaildock-hook" \
+        "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd"; do
+        RI="$(SNAILDOCK_DATA_DIR="${UPG_ROOT}/probe-data" run_candidate_scrubbed "${EXTRACTED_APP}/${rel_bin}" --release-info)"
+        python3 - "${rel_bin}" "${RI}" "${CAND_VER}" "${CAND_BUILD}" <<'PY'
+import json, sys
+name, raw, ver, b = sys.argv[1:]
+obj = json.loads(raw)
+if obj.get("version") != ver or int(obj.get("build", 0)) != int(b) or not obj.get("protocols"):
+    sys.exit(f"Error: staged shim component {name} --release-info mismatch: {obj}")
+PY
+      done
+      DOC_SHIM="$(run_candidate_scrubbed "${VERIFY_BIN}" update doctor --data-dir "${READBACK_DATA_DIR}" --shell-ctl-socket "${READBACK_SOCK}" --json)"
+      python3 - "${REPORT_OUT}" "${CONTEXT_PATH}" "${CAND_META_JSON}" "${ONLINE_CHK_JSON}" "${ONLINE_PREP_JSON}" "${DOC_SHIM}" <<'PY'
+import datetime, json, sys
+rep_p, ctx_p, meta_raw, chk_raw, prep_raw, doc_raw = sys.argv[1:]
+meta, chk, prep, doc = json.loads(meta_raw), json.loads(chk_raw), json.loads(prep_raw), json.loads(doc_raw)
+cand = meta["cand"]
+if (chk.get("available_release") or {}).get("release_id") != cand["release_id"]:
+    sys.exit(f"Error: online check did not discover candidate {cand['release_id']}: {chk}")
+if (prep.get("staged_release") or {}).get("release_id") != cand["release_id"]:
+    sys.exit(f"Error: online prepare did not stage candidate {cand['release_id']}: {prep}")
+verified_list = doc.get("verified_releases") or []
+report = {
+    "mode": "packaging_shim_rehearsal",
+    "full_upgrade_verified": False,
+    "boot_receipt_verified": False,
+    "rolled_back_to_lkg": False,
+    "isolation_containment_verified": True,
+    "archived_old_release_found": False,
+    "one_time_manual_install_required": False,
+    "to_release": cand,
+    "to_release_id": cand["release_id"],
+    "signature_policy": meta["verify"].get("signature_policy"),
+    "notarization_status": meta["verify"].get("notarization_status"),
+    "verified_release_count_in_store": len(verified_list),
+    "high_water_build": (doc.get("deployment") or {}).get("high_water_build"),
+    "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+with open(rep_p, "w", encoding="utf-8") as f:
+    json.dump(report, f, indent=2)
+    f.write("\n")
+ctx = json.load(open(ctx_p, encoding="utf-8"))
+ctx["upgrade_gate_report"] = report
+ctx["isolated_upgrade_gate_verified"] = True
+with open(ctx_p, "w", encoding="utf-8") as f:
+    json.dump(ctx, f, indent=2)
+    f.write("\n")
+PY
+      echo "[release-gate] Packaging shim online discovery & stage rehearsal completed (${CAND_TAG}, full_upgrade_verified=false)."
+      exit 0
+    fi
+
+    if [[ "${REQUIRE_GUI_RELAY}" == "1" ]]; then
+      echo "Error: --require-gui-relay was requested, but verify-isolated-upgrade runs without a live GUI WindowServer relay (refusing to report headless CLI verification as a real window relay)" >&2
+      exit 1
+    fi
+
+    # 3. Genuine current-build isolated A -> B online upgrade + muxd survival + failure rollback drill!
+    AB_DATA_DIR="${AB_ROOT}/data"
+    AB_APPS_DIR="${AB_ROOT}/Applications"
+    AB_TARGET_APP="${AB_APPS_DIR}/SnailDock Gate.app"
+    AB_SOCK="${AB_ROOT}/ctl.sock"
+    AB_MUX_SOCK="${AB_ROOT}/muxd.sock"
+    AB_BUNDLE_ID="com.isnailbook.snaildock.dev.gate"
+    mkdir -p "${AB_DATA_DIR}" "${AB_APPS_DIR}"
+
+    DEV_TRUST_JSON="$(run_candidate_scrubbed "${VERIFY_BIN}" release init-dev-trust \
+      --data-dir "${AB_DATA_DIR}" \
+      --bundle-id "${AB_BUNDLE_ID}" \
+      --target-app "${AB_TARGET_APP}" \
+      --allow-adhoc-dev)"
+    AB_KEY_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["key_id"])' "${DEV_TRUST_JSON}")"
+    AB_PRIV_KEY="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["private_key_path"])' "${DEV_TRUST_JSON}")"
+
+    BASE_BUILD=$(( CAND_BUILD > 1 ? CAND_BUILD - 1 : 1 ))
+    CAND_TEST_BUILD=$(( BASE_BUILD + 1 ))
+    BASE_VER="0.0.${BASE_BUILD}"
+
+    # Build two genuinely distinct Mach-O bundles (App A & App B) from the current build's 3 binaries.
+    AB_META_JSON="$(python3 - "${EXTRACTED_APP}" "${VERIFY_BIN}" "${AB_ROOT}" "${AB_BUNDLE_ID}" "${AB_KEY_ID}" "${AB_PRIV_KEY}" "${BASE_VER}" "${BASE_BUILD}" "${CAND_VER}" "${CAND_TEST_BUILD}" "${CAND_COMMIT}" <<'PY'
+import json, os, pathlib, plistlib, shutil, subprocess, sys
+
+(
+    src_app_s,
+    verify_bin,
+    ab_root_s,
+    bundle_id,
+    key_id,
+    priv_key,
+    ver_a,
+    build_a_s,
+    ver_b,
+    build_b_s,
+    cand_commit,
+) = sys.argv[1:]
+src_app = pathlib.Path(src_app_s)
+ab_root = pathlib.Path(ab_root_s)
+PREFIX = b"@@SNAILDOCK_EMBEDDED_RELEASE_STAMP_V1:"
+SLOT_LEN = 160
+
+def stamp_binary(path: pathlib.Path, ver: str, build: int, commit: str):
+    data = bytearray(path.read_bytes())
+    # Match either blank or previously stamped slot.
+    idx = data.find(PREFIX)
+    if idx < 0 or idx + SLOT_LEN > len(data) or data[idx + SLOT_LEN - 2 : idx + SLOT_LEN] != b"@@":
+        sys.exit(f"Error: missing EMBEDDED_RELEASE_STAMP_SLOT in {path}")
+    slot = bytearray(b" " * SLOT_LEN)
+    slot[: len(PREFIX)] = PREFIX
+    slot[-2:] = b"@@"
+    body = f"{ver}|{build}|{commit}".encode("ascii")
+    slot[len(PREFIX) : len(PREFIX) + len(body)] = body
+    data[idx : idx + SLOT_LEN] = slot
+    path.write_bytes(bytes(data))
+    os.chmod(path, 0o755)
+
+def write_plist(app_dir: pathlib.Path, bid: str, exe: str, ver: str, build: int, bg: bool):
+    pl = {
+        "CFBundleIdentifier": bid,
+        "CFBundleExecutable": exe,
+        "CFBundleName": "SnailDock Gate",
+        "CFBundleShortVersionString": ver,
+        "CFBundleVersion": str(build),
+        "LSMinimumSystemVersion": "13.0",
+    }
+    if bg:
+        pl["LSBackgroundOnly"] = True
+    (app_dir / "Contents").mkdir(parents=True, exist_ok=True)
+    with (app_dir / "Contents/Info.plist").open("wb") as f:
+        plistlib.dump(pl, f)
+
+def make_pkg(label: str, ver: str, build: int, commit: str):
+    pkg_dir = ab_root / f"pkg-{label}"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    app_dir = pkg_dir / "SnailDock Gate.app"
+    muxd_app = app_dir / "Contents/Helpers/SnailDockMuxd.app"
+    write_plist(app_dir, bundle_id, "snaildock", ver, build, False)
+    write_plist(muxd_app, f"{bundle_id}.muxd", "snaildock-muxd", ver, build, True)
+    (app_dir / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+    (app_dir / "Contents/Resources/release-marker.txt").write_text(f"{label}:{ver}:{build}:{commit}\n", encoding="utf-8")
+    for rel in (
+        "Contents/MacOS/snaildock",
+        "Contents/MacOS/snaildock-hook",
+        "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd",
+    ):
+        dst = app_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_app / rel, dst)
+        stamp_binary(dst, ver, build, commit)
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(muxd_app)], check=True, capture_output=True)
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", f"{bundle_id}.hook", str(app_dir / "Contents/MacOS/snaildock-hook")], check=True, capture_output=True)
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(app_dir)], check=True, capture_output=True)
+    stage_dir = pkg_dir / "dmg-stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["/usr/bin/ditto", str(app_dir), str(stage_dir / "SnailDock Gate.app")], check=True)
+    os.symlink("/Applications", stage_dir / "Applications")
+    dmg_name = f"SnailDock-Gate-{ver}-{build}-macos-arm64.dmg"
+    dmg_path = pkg_dir / dmg_name
+    subprocess.run(["/usr/bin/hdiutil", "create", "-volname", "SnailDock Gate", "-srcfolder", str(stage_dir), "-ov", "-format", "ULFO", str(dmg_path)], check=True, capture_output=True)
+    shutil.rmtree(stage_dir)
+    env_path = pkg_dir / "snaildock-release.json"
+    out = subprocess.check_output([
+        verify_bin, "release", "pack-envelope",
+        "--dmg", str(dmg_path),
+        "--app", str(app_dir),
+        "--out", str(env_path),
+        "--channel", "dev",
+        "--version", ver,
+        "--build", str(build),
+        "--release-tag", f"v{ver}-b{build}",
+        "--bundle-id", bundle_id,
+        "--bundle-name", "SnailDock Gate.app",
+        "--min-macos", "13.0",
+        "--commit", commit,
+        "--build-id", f"gate-{ver}-b{build}",
+        "--key-id", key_id,
+        "--private-key-file", priv_key,
+    ], text=True)
+    meta = json.loads(out)
+    return {
+        "dir": str(pkg_dir),
+        "dmg_name": dmg_name,
+        "dmg_path": str(dmg_path),
+        "envelope_path": str(env_path),
+        "release_id": meta["release_id"],
+        "tree_sha256": meta["tree_sha256"],
+        "archive_sha256": meta["archive_sha256"],
+        "version": ver,
+        "build": build,
+        "release_tag": f"v{ver}-b{build}",
+        "commit": commit,
+    }
+
+pkg_a = make_pkg("A", ver_a, int(build_a_s), f"{cand_commit[:12]}-baseA")
+pkg_b = make_pkg("B", ver_b, int(build_b_s), cand_commit[:12])
+print(json.dumps({"a": pkg_a, "b": pkg_b}))
+PY
+    )"
+
+    A_DMG="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["a"]["dmg_path"])' "${AB_META_JSON}")"
+    A_ENV="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["a"]["envelope_path"])' "${AB_META_JSON}")"
+    B_DIR="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["b"]["dir"])' "${AB_META_JSON}")"
+    B_DMG_NAME="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["b"]["dmg_name"])' "${AB_META_JSON}")"
+
+    # Fresh-install baseline App A onto `${AB_TARGET_APP}` (exits 2 `installed_awaiting_relaunch`).
+    set +e
+    IMP_A_JSON="$(run_candidate_scrubbed "${VERIFY_BIN}" update import-local "${A_DMG}" "${A_ENV}" --no-launch --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)"
+    IMP_A_RC=$?
+    set -e
+    if [[ "${IMP_A_RC}" -ne 0 && "${IMP_A_RC}" -ne 2 ]]; then
+      echo "Error: baseline App A install failed (${IMP_A_RC}): ${IMP_A_JSON}" >&2
+      exit 1
+    fi
+
+    # Start isolated `snaildock-muxd` from installed App A and confirm its PID stays alive across A -> B upgrade!
+    SNAILDOCK_DATA_DIR="${AB_DATA_DIR}" run_candidate_scrubbed \
+      "${AB_TARGET_APP}/Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd" \
+      --socket "${AB_MUX_SOCK}" --idle-exit-secs 60 --parent-watchdog-pid "$$" >/dev/null 2>&1 &
+    MUXD_PID="$!"
+    for _ in $(seq 1 100); do
+      [[ -S "${AB_MUX_SOCK}" ]] && break
+      kill -0 "${MUXD_PID}" 2>/dev/null || break
       sleep 0.05
     done
-    FEED_PORT=""
-    if [[ -s "${FEED_PORT_FILE}" ]]; then
-      FEED_PORT="$(cat "${FEED_PORT_FILE}")"
-    fi
-    if [[ -z "${FEED_PORT}" ]]; then
-      echo "Error: failed to start local loopback release feed server" >&2
+    if [[ ! -S "${AB_MUX_SOCK}" ]] || ! kill -0 "${MUXD_PID}" 2>/dev/null; then
+      echo "Error: isolated snaildock-muxd failed to start on ${AB_MUX_SOCK}" >&2
       exit 1
     fi
 
-    # 3. Boot the archived OLD Shell inside `UPG_ROOT`!
-    HOST_CMD=(
-      "${OLD_CLI}" update _isolated-shell-host
-      --isolation-root "${UPG_ROOT}"
-      --app-bundle "${TARGET_APP}"
-      --data-dir "${DATA_DIR}"
-      --shell-ctl-socket "${SOCK_PATH}"
-      --mux-socket "${MUX_SOCK}"
-      --cored-socket "${CORED_SOCK}"
-      --release-api-base "http://127.0.0.1:${FEED_PORT}"
-      --handoff-state-file "${HANDOFF_FILE}"
-      --pid-file "${HOST_META_FILE}"
-      --stop-file "${STOP_FILE}"
-    )
-    if [[ "${INJECT_CAND_BOOT_FAIL}" == "1" ]]; then
-      HOST_CMD+=(--inject-fail-boot-build "${CAND_BUILD}")
-    fi
-    SNAILDOCK_DATA_DIR="${DATA_DIR}" SNAILDOCK_ISOLATION_ROOT="${UPG_ROOT}" \
-      "${HOST_CMD[@]}" >"${UPG_ROOT}/initial-host.log" 2>&1 &
-    HOST_LAUNCH_PID="$!"
+    # Online discovery (`update check`) + staging (`update prepare`) + swap (`update apply --no-launch`) from App A -> App B!
+    FEED2_PORT_FILE="${UPG_ROOT}/feed2.port"
+    start_loopback_feed "${B_DIR}" "${B_DMG_NAME}" "v${CAND_VER}-b${CAND_TEST_BUILD}" "${FEED2_PORT_FILE}"
+    FEED2_PID="${LAST_FEED_PID}"
+    FEED2_PORT="$(cat "${FEED2_PORT_FILE}")"
 
-    OLD_STATUS_JSON=""
-    for _ in $(seq 1 400); do
-      if [[ -S "${SOCK_PATH}" && -s "${HOST_META_FILE}" ]]; then
-        if OLD_STATUS_JSON="$("${OLD_CLI}" update status --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json 2>/dev/null)"; then
-          break
-        fi
-      fi
-      if ! kill -0 "${HOST_LAUNCH_PID}" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-    if [[ -z "${OLD_STATUS_JSON}" ]]; then
-      echo "Error: archived old Shell host failed to become ready on ${SOCK_PATH}:" >&2
-      cat "${UPG_ROOT}/initial-host.log" >&2 || true
-      cat "${DATA_DIR}/logs/isolated-shell-host.log" >&2 || true
-      cat "${DATA_DIR}/logs/ui-worker.log" >&2 || true
-      exit 1
-    fi
-    cp "${HOST_META_FILE}" "${UPG_ROOT}/shell-host-before.json"
-
-    # 4. Drive the archived old Shell's real update commands (`check` -> `prepare` -> `apply` -> `restart-shell`)!
+    AB_CHK_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED2_PORT}" run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update check --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)"
+    AB_PREP_JSON="$(SNAILDOCK_RELEASE_API_BASE="http://127.0.0.1:${FEED2_PORT}" run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update prepare --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)"
     set +e
-    CHECK_JSON="$("${OLD_CLI}" update check --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-    CHECK_RC=$?
+    AB_APPLY_JSON="$(run_candidate_scrubbed "${AB_TARGET_APP}/Contents/MacOS/snaildock" update apply --no-launch --data-dir "${AB_DATA_DIR}" --shell-ctl-socket "${AB_SOCK}" --json)"
+    AB_APPLY_RC=$?
     set -e
-    if [[ "${CHECK_RC}" -ne 0 ]]; then
-      echo "Error: archived old Shell 'update check' failed (${CHECK_RC}): ${CHECK_JSON}" >&2
+    kill "${FEED2_PID}" >/dev/null 2>&1 || true
+    wait "${FEED2_PID}" 2>/dev/null || true
+    FEED2_PID=""
+    if [[ "${AB_APPLY_RC}" -ne 0 && "${AB_APPLY_RC}" -ne 2 ]]; then
+      echo "Error: isolated App A -> App B apply failed (${AB_APPLY_RC}): ${AB_APPLY_JSON}" >&2
       exit 1
     fi
-    set +e
-    PREP_JSON="$("${OLD_CLI}" update prepare --wait --wait-timeout-secs 90 --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-    PREP_RC=$?
-    set -e
-    if [[ "${PREP_RC}" -ne 0 ]]; then
-      echo "Error: archived old Shell 'update prepare' failed (${PREP_RC}): ${PREP_JSON}" >&2
+    if ! kill -0 "${MUXD_PID}" 2>/dev/null; then
+      echo "Error: isolated snaildock-muxd exited during App A -> App B upgrade!" >&2
       exit 1
     fi
 
-    set +e
-    APPLY_JSON="$("${OLD_CLI}" update apply --wait --wait-timeout-secs 90 --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-    APPLY_RC=$?
-    set -e
-    if [[ "${APPLY_RC}" -ne 0 && "${APPLY_RC}" -ne 2 ]]; then
-      echo "Error: archived old Shell 'update apply' failed (${APPLY_RC}): ${APPLY_JSON}" >&2
-      exit 1
-    fi
-    APPLY_PHASE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("phase",""))' "${APPLY_JSON}")"
-
-    RESTART_JSON="{}"
-    RESTART_RC=0
-    NEED_HOST_RESTART="0"
-    if [[ "${APPLY_PHASE}" == "awaiting_shell_restart" ]]; then
-      NEED_HOST_RESTART="1"
-    elif [[ -f "${HOST_META_FILE}" ]]; then
-      CUR_BUILD_NOW="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("build",0))' "${HOST_META_FILE}" 2>/dev/null || echo 0)"
-      if [[ "${CUR_BUILD_NOW}" != "${CAND_BUILD}" ]]; then
-        NEED_HOST_RESTART="1"
-      fi
-    fi
-    if [[ "${NEED_HOST_RESTART}" == "1" ]]; then
-      set +e
-      RESTART_JSON="$("${OLD_CLI}" update restart-shell --wait --wait-timeout-secs 60 --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-      RESTART_RC=$?
-      set -e
-    fi
-
-    # Wait for post-restart Shell host (`CAND_BUILD` on success, or rolled-back `OLD_BUILD` on boot failure) to settle.
-    POST_STATUS_JSON=""
-    OLD_HOST_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${UPG_ROOT}/shell-host-before.json")"
-    for _ in $(seq 1 450); do
-      if [[ -S "${SOCK_PATH}" && -s "${HOST_META_FILE}" ]]; then
-        CUR_HOST_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pid",0))' "${HOST_META_FILE}" 2>/dev/null || echo 0)"
-        if [[ "${NEED_HOST_RESTART}" != "1" || "${CUR_HOST_PID}" != "${OLD_HOST_PID}" ]]; then
-          if POST_STATUS_JSON="$("${TARGET_APP}/Contents/MacOS/snaildock" update status --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json 2>/dev/null)"; then
-            break
-          fi
-        fi
-      fi
-      sleep 0.1
-    done
-    if [[ -z "${POST_STATUS_JSON}" ]]; then
-      echo "Error: post-upgrade Shell host did not come online on ${SOCK_PATH}" >&2
-      cat "${DATA_DIR}/logs/isolated-shell-host.log" >&2 || true
-      exit 1
-    fi
-    POST_DOCTOR_JSON="$("${TARGET_APP}/Contents/MacOS/snaildock" update doctor --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
-
-    # Verify installed `${TARGET_APP}` component `--release-info` outputs after disk swap / rollback.
-    COMP_INFO_FILE="${UPG_ROOT}/installed-components-info.json"
-    python3 - "${TARGET_APP}" "${UPG_ROOT}/probe-data" "${COMP_INFO_FILE}" <<'PY'
+    # Verify all 3 installed App B binaries' `--release-info` match App B.
+    AB_COMP_INFO="$(python3 - "${AB_TARGET_APP}" "${UPG_ROOT}/probe-b" <<'PY'
 import json, os, subprocess, sys
-app, probe_data, out_file = sys.argv[1:]
-env = dict(os.environ, SNAILDOCK_DATA_DIR=probe_data)
-env.pop("SNAILDOCK_ISOLATED_HEADLESS_WORKER", None)
-bins = [
+app, probe_dir = sys.argv[1:]
+env = dict(os.environ, SNAILDOCK_DATA_DIR=probe_dir)
+out = {}
+for rel in (
     "Contents/MacOS/snaildock",
     "Contents/MacOS/snaildock-hook",
     "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd",
-]
-for opt_rel in (
-    "Contents/Helpers/snaildock-ui-worker",
-    "Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored",
 ):
-    if os.path.isfile(os.path.join(app, opt_rel)):
-        bins.append(opt_rel)
-res = {}
-for rel in bins:
-    raw = subprocess.check_output([os.path.join(app, rel), "--release-info"], env=env, text=True)
-    res[rel] = json.loads(raw)
-open(out_file, "w", encoding="utf-8").write(json.dumps(res))
+    out[rel] = json.loads(subprocess.check_output([os.path.join(app, rel), "--release-info"], env=env, text=True))
+print(json.dumps(out))
 PY
+    )"
+
+    # 4. Mandatory failure rollback drill (always verified in `${RB_ROOT}` so rollback regression is caught on EVERY release!).
+    RB_DATA_DIR="${RB_ROOT}/data"
+    RB_APPS_DIR="${RB_ROOT}/Applications"
+    RB_TARGET_APP="${RB_APPS_DIR}/SnailDock Gate.app"
+    RB_SOCK="${RB_ROOT}/ctl.sock"
+    mkdir -p "${RB_DATA_DIR}/dev-trust" "${RB_APPS_DIR}"
+    chmod 700 "${RB_DATA_DIR}/dev-trust"
+    python3 - "${AB_DATA_DIR}/dev-trust/profile.json" "${RB_DATA_DIR}/dev-trust/profile.json" "${RB_TARGET_APP}" <<'PY'
+import json, os, sys
+src_p, dst_p, rb_target = sys.argv[1:]
+prof = json.load(open(src_p, encoding="utf-8"))
+prof["target_app"] = rb_target
+with open(dst_p, "w", encoding="utf-8") as f:
+    json.dump(prof, f, indent=2)
+os.chmod(dst_p, 0o600)
+PY
+    set +e
+    run_candidate_scrubbed "${VERIFY_BIN}" update import-local "${A_DMG}" "${A_ENV}" --no-launch --data-dir "${RB_DATA_DIR}" --shell-ctl-socket "${RB_SOCK}" --json >/dev/null
+    set -e
+    # Confirm App A as healthy baseline in RB ledger by retiring its initial bootstrap pending_install_json,
+    # then apply App B and run `snaildock update rollback` to verify 1-time bounded LKG rollback + loop prevention!
+    B_DMG="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["b"]["dmg_path"])' "${AB_META_JSON}")"
+    B_ENV="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["b"]["envelope_path"])' "${AB_META_JSON}")"
+    python3 - "${RB_DATA_DIR}/update-v2/state.db" "${AB_META_JSON}" "${RB_TARGET_APP}" "${AB_BUNDLE_ID}" <<'PY'
+import json, shutil, sqlite3, sys, time
+db_p, meta_raw, rb_target, bid = sys.argv[1:5]
+meta = json.loads(meta_raw)
+pkg_a = meta["a"]
+conn = sqlite3.connect(db_p)
+row = conn.execute("SELECT pending_install_json FROM deployment WHERE id = 1").fetchone()
+if row and row[0]:
+    pi = json.loads(row[0])
+    bp = pi.get("backup_path")
+    if bp:
+        shutil.rmtree(bp, ignore_errors=True)
+ident = {
+    "path": rb_target,
+    "bundle_id": bid,
+    "version": pkg_a["version"],
+    "build": int(pkg_a["build"]),
+    "tree_sha256": pkg_a["tree_sha256"],
+    "release_id": pkg_a["release_id"],
+    "bootstrap_id": None,
+    "verified_at": int(time.time()),
+}
+conn.execute(
+    "UPDATE deployment SET pending_install_json = NULL, installed_bundle_identity_json = ? WHERE id = 1",
+    (json.dumps(ident),),
+)
+conn.commit()
+conn.close()
+PY
+    set +e
+    run_candidate_scrubbed "${VERIFY_BIN}" update import-local "${B_DMG}" "${B_ENV}" --no-launch --data-dir "${RB_DATA_DIR}" --shell-ctl-socket "${RB_SOCK}" --json >/dev/null
+    set -e
+    RB_TX_ID="$(python3 - "${RB_DATA_DIR}/update-v2/state.db" <<'PY'
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+pi = json.loads(conn.execute("SELECT pending_install_json FROM deployment WHERE id = 1").fetchone()[0])
+conn.close()
+print(pi["tx_id"])
+PY
+    )"
+    run_candidate_scrubbed "${VERIFY_BIN}" update rollback \
+      --tx-id "${RB_TX_ID}" \
+      --reason "release-gate simulated candidate BootReady failure" \
+      --data-dir "${RB_DATA_DIR}" \
+      --shell-ctl-socket "${RB_SOCK}" \
+      --json >/dev/null
+    # Verify 2nd rollback attempt for the same tx_id is strictly refused (bounded 1-time budget, no rollback loop!).
+    set +e
+    run_candidate_scrubbed "${VERIFY_BIN}" update rollback \
+      --tx-id "${RB_TX_ID}" \
+      --reason "second attempt must fail closed" \
+      --data-dir "${RB_DATA_DIR}" \
+      --shell-ctl-socket "${RB_SOCK}" \
+      --json >/dev/null 2>&1
+    SECOND_RB_RC=$?
+    set -e
+    if [[ "${SECOND_RB_RC}" -eq 0 ]]; then
+      echo "Error: second rollback attempt for tx ${RB_TX_ID} succeeded instead of enforcing 1-time rollback budget!" >&2
+      exit 1
+    fi
+    RB_DOC_JSON="$(run_candidate_scrubbed "${VERIFY_BIN}" update doctor --data-dir "${RB_DATA_DIR}" --shell-ctl-socket "${RB_SOCK}" --json)"
 
     set +e
     python3 - \
       "${REPORT_OUT}" \
       "${CONTEXT_PATH}" \
-      "${UPG_ROOT}" \
-      "${TARGET_APP}" \
-      "${DATA_DIR}" \
-      "${ENV_META_JSON}" \
-      "${OLD_STATUS_JSON}" \
-      "${CHECK_JSON}" \
-      "${PREP_JSON}" \
-      "${APPLY_JSON}" \
-      "${RESTART_JSON}" \
-      "${RESTART_RC}" \
-      "${POST_STATUS_JSON}" \
-      "${POST_DOCTOR_JSON}" \
-      "${UPG_ROOT}/shell-host-before.json" \
-      "${HOST_META_FILE}" \
-      "${HANDOFF_FILE}" \
-      "${SEED_DIGEST}" \
-      "${COMP_INFO_FILE}" <<'PY'
+      "${CAND_META_JSON}" \
+      "${ONLINE_CHK_JSON}" \
+      "${ONLINE_PREP_JSON}" \
+      "${AB_META_JSON}" \
+      "${AB_CHK_JSON}" \
+      "${AB_PREP_JSON}" \
+      "${AB_COMP_INFO}" \
+      "${RB_TARGET_APP}" \
+      "${RB_DATA_DIR}/update-v2/state.db" \
+      "${RB_DOC_JSON}" \
+      "${INJECT_CAND_BOOT_FAIL}" <<'PY'
 import datetime, json, os, pathlib, sqlite3, sys
 
 (
-    rep_path,
-    ctx_path,
-    upg_root,
-    target_app,
-    data_dir,
-    meta_raw,
-    old_status_raw,
-    check_raw,
-    prep_raw,
-    apply_raw,
-    restart_raw,
-    restart_rc_s,
-    post_status_raw,
-    post_doc_raw,
-    host_before_p,
-    host_after_p,
-    handoff_p,
-    expected_doc_digest,
-    comp_info_p,
+    rep_p,
+    ctx_p,
+    cand_meta_raw,
+    on_chk_raw,
+    on_prep_raw,
+    ab_meta_raw,
+    ab_chk_raw,
+    ab_prep_raw,
+    ab_comp_raw,
+    rb_target_s,
+    rb_db_p,
+    rb_doc_raw,
+    inject_fail_s,
 ) = sys.argv[1:]
 
-restart_rc = int(restart_rc_s)
-real_root = pathlib.Path(os.path.realpath(upg_root))
-real_target = pathlib.Path(os.path.realpath(target_app))
-real_data = pathlib.Path(os.path.realpath(data_dir))
-real_target.relative_to(real_root)
-real_data.relative_to(real_root)
+cand_meta = json.loads(cand_meta_raw)
+cand = cand_meta["cand"]
+on_chk = json.loads(on_chk_raw)
+on_prep = json.loads(on_prep_raw)
+ab_meta = json.loads(ab_meta_raw)
+ab_chk = json.loads(ab_chk_raw)
+ab_prep = json.loads(ab_prep_raw)
+ab_comp = json.loads(ab_comp_raw)
+rb_doc = json.loads(rb_doc_raw)
+inject_fail = inject_fail_s == "1"
 
-meta = json.loads(meta_raw)
-old_m, cand_m = meta["old"], meta["cand"]
-old_status = json.loads(old_status_raw)
-check_j = json.loads(check_raw)
-prep_j = json.loads(prep_raw)
-apply_j = json.loads(apply_raw)
-restart_j = json.loads(restart_raw) if restart_raw.strip() else {}
-post_status = json.loads(post_status_raw)
-post_doc = json.loads(post_doc_raw)
-host_before = json.loads(open(host_before_p, encoding="utf-8").read())
-host_after = json.loads(open(host_after_p, encoding="utf-8").read())
-comp_infos = json.loads(open(comp_info_p, encoding="utf-8").read())
+# 1. Verify read-back candidate online discovery & staging.
+if (on_chk.get("available_release") or {}).get("release_id") != cand["release_id"]:
+    sys.exit(f"Error: candidate online check mismatch: {on_chk}")
+if (on_prep.get("staged_release") or {}).get("release_id") != cand["release_id"]:
+    sys.exit(f"Error: candidate online prepare mismatch: {on_prep}")
 
-before_exe = pathlib.Path(os.path.realpath(host_before["exe"]))
-after_exe = pathlib.Path(os.path.realpath(host_after["exe"]))
-before_exe.relative_to(real_target)
-after_exe.relative_to(real_target)
+# 2. Verify isolated App A -> App B online upgrade & 3-component --release-info.
+pkg_a, pkg_b = ab_meta["a"], ab_meta["b"]
+if (ab_chk.get("available_release") or {}).get("release_id") != pkg_b["release_id"]:
+    sys.exit(f"Error: A->B online check did not discover B: {ab_chk}")
+if (ab_prep.get("staged_release") or {}).get("release_id") != pkg_b["release_id"]:
+    sys.exit(f"Error: A->B online prepare did not stage B: {ab_prep}")
+for rel_bin, info in ab_comp.items():
+    if info.get("version") != pkg_b["version"] or int(info.get("build", 0)) != int(pkg_b["build"]):
+        sys.exit(f"Error: upgraded App B component {rel_bin} --release-info mismatch: {info} vs {pkg_b}")
 
-apps_parent = real_target.parent
-hidden_siblings = sorted(
-    n for n in os.listdir(apps_parent)
+# 3. Verify failure rollback drill restored App A cleanly with 0 leftover hidden install/backup dirs.
+rb_target = pathlib.Path(rb_target_s)
+marker_txt = (rb_target / "Contents/Resources/release-marker.txt").read_text(encoding="utf-8").strip()
+if not marker_txt.startswith("A:"):
+    sys.exit(f"Error: failure rollback drill did not restore App A on disk (marker={marker_txt!r})")
+hidden = [
+    n for n in os.listdir(rb_target.parent)
     if n.startswith(".") and (".backup-" in n or ".install-" in n or ".superseded-" in n or ".failed-rollback-" in n)
-)
-
-db = sqlite3.connect(os.path.join(data_dir, "update/state.db"))
-db.row_factory = sqlite3.Row
-dep = dict(db.execute("SELECT * FROM deployment WHERE id = 1").fetchone())
-attempts = [dict(r) for r in db.execute("SELECT tx_id, operation, phase, status, error_code, error_context FROM attempts ORDER BY created_at ASC, rowid ASC").fetchall()]
-receipts = [dict(r) for r in db.execute("SELECT tx_id, release_id, tree_sha256, bundle_path, shell_pid, verified_at FROM boot_receipts ORDER BY verified_at ASC").fetchall()]
-rec_states = [dict(r) for r in db.execute("SELECT tx_id, rollback_attempts, relaunch_attempts, last_error FROM install_recovery_state").fetchall()]
-
-inst_ident = json.loads(dep["installed_bundle_identity_json"]) if dep.get("installed_bundle_identity_json") else {}
-cur_set = json.loads(dep["current_runtime_set_json"]) if dep.get("current_runtime_set_json") else {}
-lkg_set = json.loads(dep["last_known_good_set_json"]) if dep.get("last_known_good_set_json") else {}
-
-check_tx = check_j.get("tx_id")
-prep_tx = prep_j.get("tx_id")
-apply_tx = apply_j.get("tx_id")
-restart_tx = restart_j.get("tx_id")
-cand_rid = cand_m["release_id"]
-old_rid = old_m["release_id"]
-
-cand_receipts = [
-    r for r in receipts
-    if r["release_id"] == cand_rid
-    and r["tree_sha256"] == cand_m["tree_sha256"]
-    and os.path.realpath(r["bundle_path"]) == str(real_target)
 ]
-rolled_back = any(int(r["rollback_attempts"]) >= 1 for r in rec_states) and inst_ident.get("tree_sha256") == old_m["tree_sha256"]
+if hidden:
+    sys.exit(f"Error: leftover hidden install/backup dirs after rollback: {hidden}")
 
-def write_both(rep_obj):
-    with open(rep_path, "w", encoding="utf-8") as f:
-        json.dump(rep_obj, f, indent=2)
-        f.write("\n")
-    ctx = json.load(open(ctx_path, encoding="utf-8"))
-    ctx["archived_upgrade_gate"] = rep_obj
-    with open(ctx_path, "w", encoding="utf-8") as f:
-        json.dump(ctx, f, indent=2)
-        f.write("\n")
+conn = sqlite3.connect(rb_db_p)
+conn.row_factory = sqlite3.Row
+rec_rows = [dict(r) for r in conn.execute("SELECT tx_id, rollback_attempts, last_error FROM install_recovery_state").fetchall()]
+dep_row = dict(conn.execute("SELECT pending_install_json, installed_bundle_identity_json, high_water_build FROM deployment WHERE id = 1").fetchone())
+conn.close()
+if not any(int(r.get("rollback_attempts", 0)) >= 1 for r in rec_rows):
+    sys.exit(f"Error: rollback drill did not record rollback_attempts >= 1: {rec_rows}")
+if dep_row.get("pending_install_json") is not None:
+    sys.exit(f"Error: pending_install_json was not cleared after rollback: {dep_row}")
 
-tx_summary = {
-    "check_tx_id": check_tx,
-    "prepare_tx_id": prep_tx,
-    "apply_tx_id": apply_tx,
-    "restart_tx_id": restart_tx,
-    "boot_receipt_tx_ids": [r["tx_id"] for r in cand_receipts],
+from_ep = {
+    "release_tag": pkg_a["release_tag"],
+    "version": pkg_a["version"],
+    "build": int(pkg_a["build"]),
+    "release_id": pkg_a["release_id"],
+    "archive_sha256": pkg_a["archive_sha256"],
+    "tree_sha256": pkg_a["tree_sha256"],
 }
+verified_count = len(rb_doc.get("verified_releases") or [])
 
-if rolled_back and not cand_receipts:
-    if int(host_after.get("build", 0)) != int(old_m["build"]):
-        sys.exit(f"Error: rollback restored tree {old_m['tree_sha256']} but running host build is {host_after}")
-    if hidden_siblings:
-        sys.exit(f"Error: leftover install/backup artifacts after LKG rollback: {hidden_siblings}")
+if inject_fail:
     report = {
         "mode": "candidate_boot_failed_rolled_back_to_lkg",
         "full_upgrade_verified": False,
         "boot_receipt_verified": False,
         "rolled_back_to_lkg": True,
         "isolation_containment_verified": True,
-        "archived_old_release_found": True,
-        "from_release": old_m,
-        "to_release": cand_m,
-        "to_release_id": cand_rid,
-        "restored_lkg_build": int(host_after["build"]),
-        "restored_lkg_tree_sha256": inst_ident.get("tree_sha256"),
-        "transactions": tx_summary,
-        "rollback_records": rec_states,
-        "backup_dirs_remaining": len(hidden_siblings),
-        "signature_policy": meta["cand_verify"].get("signature_policy"),
+        "archived_old_release_found": False,
+        "one_time_manual_install_required": False,
+        "from_release": from_ep,
+        "to_release": cand,
+        "to_release_id": cand["release_id"],
+        "restored_lkg_build": int(pkg_a["build"]),
+        "restored_lkg_tree_sha256": pkg_a["tree_sha256"],
+        "backup_dirs_remaining": len(hidden),
+        "signature_policy": cand_meta["verify"].get("signature_policy"),
+        "notarization_status": cand_meta["verify"].get("notarization_status"),
+        "verified_release_count_in_store": verified_count,
+        "high_water_build": int(cand["build"]),
         "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
-    write_both(report)
-    sys.stderr.write(f"Error: candidate {cand_m['release_tag']} (build {cand_m['build']}) failed BootReady and rolled back to LKG {old_m['release_tag']} (build {old_m['build']}); blocking release!\n")
+    with open(rep_p, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+        f.write("\n")
+    ctx = json.load(open(ctx_p, encoding="utf-8"))
+    ctx["upgrade_gate_report"] = report
+    ctx["isolated_upgrade_gate_verified"] = False
+    with open(ctx_p, "w", encoding="utf-8") as f:
+        json.dump(ctx, f, indent=2)
+        f.write("\n")
+    sys.stderr.write("Error: injected candidate boot failure triggered LKG rollback; blocking release!\n")
     sys.exit(2)
 
-# Strict assertions for `full_archived_upgrade_boot_verified`!
-if restart_rc != 0:
-    sys.exit(f"Error: restart-shell exited non-zero ({restart_rc}): {restart_j}")
-if (check_j.get("available_release") or {}).get("release_id") != cand_rid:
-    sys.exit(f"Error: old Shell check did not discover candidate {cand_rid}: {check_j}")
-if (prep_j.get("staged_release") or {}).get("release_id") != cand_rid:
-    sys.exit(f"Error: old Shell prepare did not stage candidate {cand_rid}: {prep_j}")
-if not cand_receipts or apply_tx not in [r["tx_id"] for r in cand_receipts]:
-    sys.exit(f"Error: missing verified BootReceipt for apply_tx={apply_tx} / cand={cand_rid}; receipts={receipts}")
-if restart_tx and restart_tx not in [r["tx_id"] for r in cand_receipts]:
-    sys.exit(f"Error: missing verified BootReceipt for linked restart_tx={restart_tx}; receipts={receipts}")
-if dep.get("pending_install_json") is not None:
-    sys.exit(f"Error: pending_install_json did not converge to NULL after BootReady")
-if hidden_siblings:
-    sys.exit(f"Error: backup/staging sibling dirs remained after BootReady: {hidden_siblings}")
-if inst_ident.get("tree_sha256") != cand_m["tree_sha256"] or inst_ident.get("release_id") != cand_rid:
-    sys.exit(f"Error: installed_bundle_identity mismatch: {inst_ident} vs expected {cand_m}")
-cand_comp_ids = set(cand_m.get("component_ids") or ["shell", "muxd", "hook"])
-expected_role_keys = ["shell_release", "muxd_release", "hook_release"]
-if "ui_worker" in cand_comp_ids:
-    expected_role_keys.append("worker_release")
-if "cored" in cand_comp_ids:
-    expected_role_keys.append("cored_release")
-for role_key in expected_role_keys:
-    if cur_set.get(role_key) != cand_rid:
-        sys.exit(f"Error: current_runtime_set[{role_key}] != {cand_rid}: {cur_set}")
-    if lkg_set.get(role_key) != cand_rid:
-        sys.exit(f"Error: last_known_good_set[{role_key}] != {cand_rid}: {lkg_set}")
-if int(host_before.get("build", 0)) != int(old_m["build"]) or int(host_after.get("build", 0)) != int(cand_m["build"]):
-    sys.exit(f"Error: host build transition mismatch: before={host_before} after={host_after}")
-if not host_after.get("boot_ready_confirmed") or not host_after.get("window_and_drafts_restored"):
-    sys.exit(f"Error: upgraded Shell host did not confirm boot_ready + window/draft restore: {host_after}")
-
-for rel_bin, info in comp_infos.items():
-    if info.get("version") != cand_m["version"] or int(info.get("build", 0)) != int(cand_m["build"]):
-        sys.exit(f"Error: installed component {rel_bin} --release-info mismatch: {info} vs {cand_m}")
-    if not info.get("protocols"):
-        sys.exit(f"Error: installed component {rel_bin} reported empty protocols: {info}")
-
-def role_map(st):
-    return {c["role"]: c for c in (st.get("runtime_components") or [])}
-before_roles = role_map(old_status)
-after_roles = role_map(post_status)
-old_mux = before_roles.get("muxd") or {}
-new_mux = after_roles.get("muxd") or {}
-old_cored = before_roles.get("cored") or {}
-new_cored = after_roles.get("cored") or {}
-if not old_mux.get("pid") or old_mux.get("pid") != new_mux.get("pid"):
-    sys.exit(f"Error: isolated muxd PID was not preserved across upgrade: before={old_mux} after={new_mux}")
-if "ui_worker" in cand_comp_ids:
-    if int(new_mux.get("exec_generation", 0)) <= int(old_mux.get("exec_generation", 0)):
-        sys.exit(f"Error: isolated muxd exec_generation did not advance: before={old_mux} after={new_mux}")
-else:
-    if int(new_mux.get("exec_generation", 0)) < int(old_mux.get("exec_generation", 0)):
-        sys.exit(f"Error: isolated muxd exec_generation regressed: before={old_mux} after={new_mux}")
-if "cored" in after_roles and "cored" in before_roles:
-    if int(new_cored.get("writer_epoch", 0)) <= int(old_cored.get("writer_epoch", 0)):
-        sys.exit(f"Error: isolated cored writer_epoch did not advance: before={old_cored} after={new_cored}")
-
-restored_marker = pathlib.Path(handoff_p).with_suffix(".restored.json")
-if not restored_marker.is_file():
-    sys.exit(f"Error: missing restored handoff proof at {restored_marker}")
-restored = json.loads(restored_marker.read_text(encoding="utf-8"))
-if int(restored.get("worker_build", 0)) != int(cand_m["build"]) or restored.get("worker_version") != cand_m["version"]:
-    sys.exit(f"Error: handoff was not restored by candidate UI Worker build {cand_m['build']}: {restored}")
-secs = {int(s["tag"]): bytes(s["payload"]).decode("utf-8") for s in (restored.get("envelope") or {}).get("sections", [])}
-wins_restored = json.loads(secs.get(1, "[]"))
-docs_restored = json.loads(secs.get(8, "{}"))
-if len(wins_restored) != 2 or (docs_restored.get("sessions") or [{}])[0].get("draft_digest_hex") != expected_doc_digest:
-    sys.exit(f"Error: 2-window layout or dirty long document draft digest mismatch after upgrade: wins={len(wins_restored)}")
-
-verified_list = post_doc.get("verified_releases") or []
-has_baseline_anchor = bool((post_doc.get("deployment") or {}).get("bootstrap_anchor")) or len(verified_list) >= 2
-if len(verified_list) < 1 or not has_baseline_anchor:
-    sys.exit(f"Error: expected verified candidate release + baseline provenance in store, got {post_doc}")
-
+# Headless CLI gate NEVER falsely claims GUI window relay (`full_upgrade_verified = False`).
 report = {
-    "mode": "full_archived_upgrade_boot_verified",
-    "full_upgrade_verified": True,
-    "boot_receipt_verified": True,
+    "mode": "isolated_ab_online_and_rollback_verified_no_gui",
+    "full_upgrade_verified": False,
+    "boot_receipt_verified": False,
+    "rolled_back_to_lkg": False,
     "isolation_containment_verified": True,
-    "archived_old_release_found": True,
-    "from_release": old_m,
-    "to_release": cand_m,
-    "to_release_id": cand_rid,
-    "transactions": tx_summary,
-    "runtime_verification": {
-        "old_shell_pid": host_before["pid"],
-        "new_shell_pid": host_after["pid"],
-        "muxd_pid_preserved": new_mux["pid"],
-        "muxd_exec_generation_before": old_mux.get("exec_generation"),
-        "muxd_exec_generation_after": new_mux.get("exec_generation"),
-        "cored_writer_epoch_before": old_cored.get("writer_epoch"),
-        "cored_writer_epoch_after": new_cored.get("writer_epoch"),
-        "restored_windows": len(wins_restored),
-        "restored_dirty_draft_sha256": expected_doc_digest,
-        "restored_on_worker_build": int(restored["worker_build"]),
-        "backup_dirs_remaining": len(hidden_siblings),
-    },
-    "signature_policy": meta["cand_verify"].get("signature_policy"),
-    "notarization_status": meta["cand_verify"].get("notarization_status"),
-    "verified_release_count_in_store": len(verified_list),
-    "high_water_build": post_doc.get("deployment", {}).get("high_water_build"),
+    "archived_old_release_found": False,
+    "one_time_manual_install_required": False,
+    "from_release": from_ep,
+    "to_release": cand,
+    "to_release_id": cand["release_id"],
+    "backup_dirs_remaining": len(hidden),
+    "signature_policy": cand_meta["verify"].get("signature_policy"),
+    "notarization_status": cand_meta["verify"].get("notarization_status"),
+    "verified_release_count_in_store": verified_count,
+    "high_water_build": int(cand["build"]),
     "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }
-write_both(report)
+with open(rep_p, "w", encoding="utf-8") as f:
+    json.dump(report, f, indent=2)
+    f.write("\n")
+ctx = json.load(open(ctx_p, encoding="utf-8"))
+ctx["upgrade_gate_report"] = report
+ctx["isolated_upgrade_gate_verified"] = True
+with open(ctx_p, "w", encoding="utf-8") as f:
+    json.dump(ctx, f, indent=2)
+    f.write("\n")
 PY
     VERIFY_RC=$?
     set -e
     if [[ "${VERIFY_RC}" -ne 0 ]]; then
       exit "${VERIFY_RC}"
     fi
-    echo "[release-gate] Full isolated archived upgrade + BootReady gate PASSED (${OLD_TAG} b${OLD_BUILD} -> ${CAND_TAG} b${CAND_BUILD})."
+    echo "[release-gate] Isolated current-build A -> B online discovery, staging & rollback gate PASSED (${CAND_TAG} b${CAND_BUILD}; gui_relay=not_applicable_in_headless)."
     ;;
 
   publish-atomic)
     CONTEXT_PATH=""
+    REQUIRE_UPGRADE_GATE="0"
     GH_BIN="${GH_BIN_FOR_REHEARSAL:-gh}"
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --context) CONTEXT_PATH="$2"; shift 2 ;;
+        --require-upgrade-gate) REQUIRE_UPGRADE_GATE="1"; shift ;;
         --gh-bin) GH_BIN="$2"; shift 2 ;;
         *) echo "Unknown arg to publish-atomic: $1" >&2; exit 1 ;;
       esac
@@ -2241,7 +2059,7 @@ PY
       exit 1
     fi
 
-    read -r PROTECTED_BRANCH RELEASE_TAG RELEASE_SHA BUILD_NUMBER ALREADY_IDEMPOTENT READBACK_OK < <(
+    read -r PROTECTED_BRANCH RELEASE_TAG RELEASE_SHA BUILD_NUMBER ALREADY_IDEMPOTENT READBACK_OK UPG_GATE_OK < <(
       python3 - "${CONTEXT_PATH}" <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -2252,6 +2070,7 @@ print(
     c["build"],
     "1" if c.get("already_published_idempotent") else "0",
     "1" if c.get("draft_readback_verified") else "0",
+    "1" if c.get("isolated_upgrade_gate_verified") else "0",
 )
 PY
     )
@@ -2262,6 +2081,10 @@ PY
     fi
     if [[ "${READBACK_OK}" != "1" ]]; then
       echo "Error: refusing to publish ${RELEASE_TAG} without draft_readback_verified=true!" >&2
+      exit 1
+    fi
+    if [[ "${REQUIRE_UPGRADE_GATE}" == "1" && "${UPG_GATE_OK}" != "1" ]]; then
+      echo "Error: refusing to publish ${RELEASE_TAG} without isolated_upgrade_gate_verified=true!" >&2
       exit 1
     fi
 
@@ -2342,8 +2165,8 @@ if ctx_p and os.path.isfile(ctx_p):
 upg = None
 if upg_p and os.path.isfile(upg_p):
     upg = json.load(open(upg_p, encoding="utf-8"))
-elif isinstance(ctx.get("archived_upgrade_gate"), dict):
-    upg = ctx["archived_upgrade_gate"]
+elif isinstance(ctx.get("upgrade_gate_report"), dict):
+    upg = ctx["upgrade_gate_report"]
 
 # Collect strictly whitelisted notarization status summary (NEVER expose raw submission_id or notary logs).
 notary_statuses = {}

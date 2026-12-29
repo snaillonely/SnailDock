@@ -443,15 +443,14 @@ impl SnailDockCoordinator {
     }
 
     pub(crate) fn save_worktree_store(&self) {
-        if crate::cored_client::is_tier2_shadow_readonly() {
+        if crate::is_standby_relay_mode()
+            || crate::is_runtime_handed_off_skip_quit_save()
+            || snaildock_storage::is_storage_standby_readonly()
+        {
             return;
         }
-        if let Some(cored) = crate::cored_client::active_cored_client() {
-            let _ = cored.save_worktree_store(self.worktree_store.clone());
-        } else {
-            self.storage
-                .enqueue_save_session_worktrees(self.worktree_store.clone());
-        }
+        self.storage
+            .enqueue_save_session_worktrees(self.worktree_store.clone());
         self.sync_worktrees_to_hub();
     }
 
@@ -632,18 +631,16 @@ impl SnailDockCoordinator {
     }
 
     fn save_orchestration_store(&mut self) -> Result<(), String> {
-        if crate::cored_client::is_tier2_shadow_readonly() {
+        if crate::is_standby_relay_mode()
+            || crate::is_runtime_handed_off_skip_quit_save()
+            || snaildock_storage::is_storage_standby_readonly()
+        {
             return Ok(());
         }
-        let persist_res = if let Some(cored) = crate::cored_client::active_cored_client() {
-            cored
-                .publish_orchestration(self.orchestration_store.clone())
-                .map_err(|e| e.to_string())
-        } else {
-            self.storage
-                .save_orchestration_runs(&self.orchestration_store)
-                .map_err(|e| e.to_string())
-        };
+        let persist_res = self
+            .storage
+            .save_orchestration_runs(&self.orchestration_store)
+            .map_err(|e| e.to_string());
         if let Err(e) = persist_res {
             let err = format!("持久化 orchestration_runs.json 失败：{e}");
             eprintln!("[snaildock-runtime] {err}");
@@ -1683,42 +1680,7 @@ impl SnailDockCoordinator {
 
     pub fn poll_ctl_requests(&mut self) -> bool {
         let mut changed = self.drain_completed_ctl_bg_ops();
-        let mut envelopes = std::mem::take(&mut *self.incoming_ctl.lock());
-        if !crate::cored_client::is_tier2_shadow_readonly() {
-            if let Some(cored) = crate::cored_client::active_cored_client() {
-                if let Ok(deliveries) = cored.poll_ctl_requests() {
-                    for d in deliveries {
-                        let role = if d.caller.role == "worker" {
-                            crate::CtlRole::Worker
-                        } else {
-                            crate::CtlRole::Lead
-                        };
-                        let trusted_identity = TrustedCtlIdentity {
-                            session_id: d.caller.session_id,
-                            role,
-                            depth: d.caller.depth,
-                            run_id: d.caller.run_id,
-                            step_id: d.caller.step_id,
-                        };
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let cored_reply = Arc::clone(&cored);
-                        let delivery_id = d.delivery_id;
-                        let _ = std::thread::Builder::new()
-                            .name("snaildock-cored-ctl-reply".into())
-                            .spawn(move || {
-                                if let Ok(resp) = rx.recv() {
-                                    let _ = cored_reply.reply_ctl_request(delivery_id, resp);
-                                }
-                            });
-                        envelopes.push(crate::IncomingCtlEnvelope {
-                            request: d.request,
-                            trusted_identity,
-                            reply_tx: tx,
-                        });
-                    }
-                }
-            }
-        }
+        let envelopes = std::mem::take(&mut *self.incoming_ctl.lock());
         if envelopes.is_empty() {
             return changed;
         }

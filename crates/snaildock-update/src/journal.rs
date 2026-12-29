@@ -3,7 +3,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -13,7 +12,7 @@ use snaildock_domain::{DeferredComponentDto, UpdateOperation, UpdatePhase};
 use crate::contract::{ComponentId, ReleaseChannel, ReleaseId};
 use crate::errors::{ErrorStage, UpdateError, UpdateErrorCode, UpdateResult};
 
-pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
+pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
 /// Maximum age of an unrefreshed transaction lease before GC treats it as expired (30m, matches
 /// maximum transfer/install timeout; R09).
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 1800;
@@ -164,53 +163,6 @@ pub struct InstallRecoveryStateRow {
     pub updated_at: i64,
 }
 
-/// Single-SQLite-transaction batch committing measured runtime components, active runtime set,
-/// previous healthy LKG set, step outcome, and attempt status atomically BEFORE releasing standby (R02).
-#[derive(Debug, Clone)]
-pub struct RuntimeCommitBatch {
-    pub tx_id: String,
-    pub step_no: Option<u32>,
-    pub step_outcome: Option<serde_json::Value>,
-    pub step_observed_identity: Option<serde_json::Value>,
-    pub component_instances: Vec<ComponentInstanceRow>,
-    pub new_runtime_set: RuntimeSetRecord,
-    pub new_phase: UpdatePhase,
-    pub new_attempt_status: AttemptStatus,
-    pub pending_shell_release_id: Option<ReleaseId>,
-    pub clear_inflight_tx: bool,
-    pub cleanup_pending: bool,
-    pub note: Option<String>,
-    pub committed_at: i64,
-    /// Optional status metadata persisted atomically alongside `current_runtime_set` (R07).
-    pub status_meta: Option<DeploymentStatusMeta>,
-}
-
-/// Programmatic test-only fault boundaries for journal durability & crash-recovery testing (R02).
-/// Never populated from environment variables or CLI flags.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JournalFaultPoint {
-    BeforeStepIntent { step_kind: String },
-    AfterStepIntentBeforeAction { step_kind: String },
-    BeforeStepOutcome { step_kind: String },
-    DuringComponentRowWrite { after_rows: usize },
-    BeforeRuntimeCommit,
-    AfterRuntimeCommit,
-    BeforeDiskSync,
-}
-
-pub type JournalFaultHook = Arc<dyn Fn(&JournalFaultPoint) -> UpdateResult<()> + Send + Sync>;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StepRow {
-    pub tx_id: String,
-    pub step_no: u32,
-    pub step_kind: String,
-    pub intent_json: String,
-    pub outcome_json: Option<String>,
-    pub observed_identity_json: Option<String>,
-    pub created_at: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComponentInstanceRow {
     pub role: ComponentId,
@@ -231,10 +183,8 @@ pub struct ComponentInstanceRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSetRecord {
     pub set_id: String,
-    pub shell_release: Option<String>,
-    pub worker_release: Option<String>,
+    pub app_release: Option<String>,
     pub muxd_release: Option<String>,
-    pub cored_release: Option<String>,
     pub hook_release: Option<String>,
     pub verified_healthy_at: Option<i64>,
 }
@@ -268,8 +218,6 @@ pub struct BootstrapAnchor {
     pub component_hashes: BTreeMap<String, String>,
 }
 
-/// Persisted deployment status metadata ensuring offline `snapshot_from_journal`, `doctor_report`,
-/// and online `UpgradeCoordinator` evaluate the exact same outcome (R07).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeploymentStatusMeta {
@@ -279,10 +227,9 @@ pub struct DeploymentStatusMeta {
     pub waiting_safe_reason: Option<String>,
     pub recovery_required_reason: Option<String>,
     pub has_managed_disk_bundle: bool,
-    /// Set when the running Tier 1 Shell's embedded source code fingerprint (`SHELL_CODE_FP_V1`)
-    /// matched the desired release's Shell binary (so only build metadata / bundle signature
-    /// differed and no Shell restart is required). Used by offline journal evaluation for parity.
-    pub shell_code_matched_release_id: Option<ReleaseId>,
+    /// Set when the running App's embedded functional source fingerprint (`SNAILDOCK_APP_CODE_FP`)
+    /// matched the desired release's App binary (`InstallOnly`).
+    pub app_code_matched_release_id: Option<ReleaseId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -291,7 +238,7 @@ pub struct DeploymentRecord {
     pub last_known_good_set: Option<RuntimeSetRecord>,
     pub installed_bundle_identity: Option<InstalledBundleIdentity>,
     pub desired_release_id: Option<ReleaseId>,
-    pub pending_shell_release_id: Option<ReleaseId>,
+    pub pending_app_release_id: Option<ReleaseId>,
     pub inflight_tx_id: Option<String>,
     pub boot_epoch: u64,
     pub high_water_build: u64,
@@ -323,7 +270,6 @@ pub struct GcJournalSnapshot {
     pub leases: Vec<LeaseRow>,
     pub all_releases: Vec<StoredReleaseRow>,
     pub open_attempts: Vec<AttemptRow>,
-    pub open_steps: Vec<StepRow>,
     pub boot_receipts: Vec<BootReceiptRow>,
 }
 
@@ -412,7 +358,6 @@ pub struct UpdateJournal {
     log_path: PathBuf,
     conn: Mutex<Connection>,
     log_lock: Mutex<()>,
-    fault_hook: Mutex<Option<JournalFaultHook>>,
 }
 
 impl UpdateJournal {
@@ -479,21 +424,7 @@ impl UpdateJournal {
             log_path,
             conn: Mutex::new(conn),
             log_lock: Mutex::new(()),
-            fault_hook: Mutex::new(None),
         })
-    }
-
-    #[doc(hidden)]
-    pub fn set_fault_hook_for_tests(&self, hook: Option<JournalFaultHook>) {
-        *self.fault_hook.lock() = hook;
-    }
-
-    pub fn check_fault(&self, point: &JournalFaultPoint) -> UpdateResult<()> {
-        let hook = self.fault_hook.lock().clone();
-        if let Some(h) = hook {
-            h(point)?;
-        }
-        Ok(())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -897,194 +828,6 @@ impl UpdateJournal {
         Ok(())
     }
 
-    /// Record a durable step intent BEFORE executing an irreversible side effect (Doc 07 §6.1, R02).
-    /// Callers MUST NOT execute the external action if this returns `Err`.
-    pub fn record_step_intent(
-        &self,
-        tx_id: &str,
-        step_no: u32,
-        step_kind: &str,
-        intent: &serde_json::Value,
-    ) -> UpdateResult<()> {
-        self.check_fault(&JournalFaultPoint::BeforeStepIntent {
-            step_kind: step_kind.to_string(),
-        })?;
-        let conn = self.conn.lock();
-        let now = chrono::Utc::now().timestamp();
-        let intent_json = serde_json::to_string(intent).unwrap_or_else(|_| "{}".into());
-        conn.execute(
-            "INSERT INTO steps (tx_id, step_no, step_kind, intent_json, outcome_json, observed_identity_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
-            params![tx_id, step_no as i64, step_kind, intent_json, now],
-        )
-        .map_err(db_err("record_step_intent"))?;
-        Ok(())
-    }
-
-    /// Record the observed outcome of an already-recorded step intent (never overwrites completed facts).
-    pub fn record_step_outcome(
-        &self,
-        tx_id: &str,
-        step_no: u32,
-        outcome: &serde_json::Value,
-        observed_identity: Option<&serde_json::Value>,
-    ) -> UpdateResult<()> {
-        let step_kind: String = {
-            let conn = self.conn.lock();
-            conn.query_row(
-                "SELECT step_kind FROM steps WHERE tx_id = ?1 AND step_no = ?2",
-                params![tx_id, step_no as i64],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err("lookup_step_kind"))?
-            .unwrap_or_default()
-        };
-        self.check_fault(&JournalFaultPoint::BeforeStepOutcome { step_kind })?;
-        let conn = self.conn.lock();
-        let outcome_json = serde_json::to_string(outcome).unwrap_or_else(|_| "{}".into());
-        let obs_json = observed_identity.and_then(|v| serde_json::to_string(v).ok());
-        conn.execute(
-            "UPDATE steps
-             SET outcome_json = ?3, observed_identity_json = ?4
-             WHERE tx_id = ?1 AND step_no = ?2 AND outcome_json IS NULL",
-            params![tx_id, step_no as i64, outcome_json, obs_json],
-        )
-        .map_err(db_err("record_step_outcome"))?;
-        Ok(())
-    }
-
-    /// Atomically record a step outcome together with an observed component instance row (used by
-    /// daemon handoffs and startup probe backfill so steps & component_instances never diverge).
-    pub fn record_step_outcome_with_component(
-        &self,
-        tx_id: &str,
-        step_no: u32,
-        outcome: &serde_json::Value,
-        observed_identity: Option<&serde_json::Value>,
-        component: Option<&ComponentInstanceRow>,
-    ) -> UpdateResult<()> {
-        let step_kind: String = {
-            let conn = self.conn.lock();
-            conn.query_row(
-                "SELECT step_kind FROM steps WHERE tx_id = ?1 AND step_no = ?2",
-                params![tx_id, step_no as i64],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err("lookup_step_kind"))?
-            .unwrap_or_default()
-        };
-        self.check_fault(&JournalFaultPoint::BeforeStepOutcome { step_kind })?;
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err("begin_step_outcome_tx"))?;
-        let outcome_json = serde_json::to_string(outcome).unwrap_or_else(|_| "{}".into());
-        let obs_json = observed_identity.and_then(|v| serde_json::to_string(v).ok());
-        tx.execute(
-            "UPDATE steps
-             SET outcome_json = ?3, observed_identity_json = ?4
-             WHERE tx_id = ?1 AND step_no = ?2 AND outcome_json IS NULL",
-            params![tx_id, step_no as i64, outcome_json, obs_json],
-        )
-        .map_err(db_err("record_step_outcome_tx"))?;
-        if let Some(inst) = component {
-            upsert_component_instance_in_tx(&tx, inst)?;
-        }
-        tx.commit().map_err(db_err("commit_step_outcome_tx"))?;
-        Ok(())
-    }
-
-    /// Atomically commit measured component instances, active runtime set, previous healthy LKG,
-    /// step outcome, and attempt state in ONE SQLite transaction (R02).
-    /// Must NEVER include disk `.app` swap or child process operations inside the DB transaction!
-    pub fn commit_runtime_transaction(&self, batch: &RuntimeCommitBatch) -> UpdateResult<()> {
-        {
-            let mut conn = self.conn.lock();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(db_err("begin_runtime_commit"))?;
-
-            for (idx, inst) in batch.component_instances.iter().enumerate() {
-                upsert_component_instance_in_tx(&tx, inst)?;
-                self.check_fault(&JournalFaultPoint::DuringComponentRowWrite {
-                    after_rows: idx + 1,
-                })?;
-            }
-
-            let mut dep = load_deployment_in_tx(&tx)?;
-            if let Some(prev) = dep.current_runtime_set.take() {
-                if let Some(prev_ts) = prev.verified_healthy_at {
-                    mark_runtime_set_releases_healthy_in_tx(&tx, &prev, prev_ts)?;
-                }
-                if prev.set_id != batch.new_runtime_set.set_id {
-                    dep.last_known_good_set = Some(prev);
-                }
-            }
-            if batch.new_phase != UpdatePhase::RecoveryRequired {
-                if let Some(healthy_ts) = batch.new_runtime_set.verified_healthy_at {
-                    mark_runtime_set_releases_healthy_in_tx(&tx, &batch.new_runtime_set, healthy_ts)?;
-                }
-            }
-            dep.current_runtime_set = Some(batch.new_runtime_set.clone());
-            if let Some(pending_shell) = batch.pending_shell_release_id {
-                dep.pending_shell_release_id = Some(pending_shell);
-            }
-            if batch.clear_inflight_tx {
-                dep.inflight_tx_id = None;
-            }
-            if let Some(ref meta) = batch.status_meta {
-                dep.status_meta = meta.clone();
-            }
-            save_deployment_in_tx(&tx, &dep)?;
-
-            if let Some(step_no) = batch.step_no {
-                let outcome_json = batch
-                    .step_outcome
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_else(|| "{\"ok\":true}".into());
-                let obs_json = batch
-                    .step_observed_identity
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok());
-                tx.execute(
-                    "UPDATE steps
-                     SET outcome_json = ?3, observed_identity_json = ?4
-                     WHERE tx_id = ?1 AND step_no = ?2 AND outcome_json IS NULL",
-                    params![batch.tx_id, step_no as i64, outcome_json, obs_json],
-                )
-                .map_err(db_err("runtime_commit_step_outcome"))?;
-            }
-
-            let phase_json =
-                serde_json::to_string(&batch.new_phase).unwrap_or_else(|_| "\"runtime_committed\"".into());
-            tx.execute(
-                "UPDATE attempts
-                 SET phase = ?2,
-                     status = ?3,
-                     cleanup_pending = ?4,
-                     updated_at = ?5,
-                     error_context = COALESCE(?6, error_context)
-                 WHERE tx_id = ?1",
-                params![
-                    batch.tx_id,
-                    phase_json,
-                    batch.new_attempt_status.as_str(),
-                    i64::from(batch.cleanup_pending),
-                    batch.committed_at,
-                    batch.note,
-                ],
-            )
-            .map_err(db_err("runtime_commit_attempt"))?;
-
-            self.check_fault(&JournalFaultPoint::BeforeRuntimeCommit)?;
-            tx.commit().map_err(db_err("commit_runtime_transaction"))?;
-        }
-        Ok(())
-    }
-
     pub fn release_leases_for_tx(&self, tx_id: &str) -> UpdateResult<usize> {
         let conn = self.conn.lock();
         let n = conn
@@ -1207,34 +950,6 @@ impl UpdateJournal {
         Ok(())
     }
 
-    pub fn list_steps(&self, tx_id: &str) -> UpdateResult<Vec<StepRow>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT tx_id, step_no, step_kind, intent_json, outcome_json, observed_identity_json, created_at
-                 FROM steps WHERE tx_id = ?1 ORDER BY step_no ASC",
-            )
-            .map_err(db_err("list_steps"))?;
-        let rows = stmt
-            .query_map(params![tx_id], |r| {
-                Ok(StepRow {
-                    tx_id: r.get(0)?,
-                    step_no: r.get::<_, i64>(1)?.max(0) as u32,
-                    step_kind: r.get(2)?,
-                    intent_json: r.get(3)?,
-                    outcome_json: r.get(4)?,
-                    observed_identity_json: r.get(5)?,
-                    created_at: r.get(6)?,
-                })
-            })
-            .map_err(db_err("list_steps"))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(db_err("list_steps_row"))?);
-        }
-        Ok(out)
-    }
-
     pub fn upsert_component_instance(&self, inst: &ComponentInstanceRow) -> UpdateResult<()> {
         let conn = self.conn.lock();
         upsert_component_instance_in_tx(&conn, inst)
@@ -1250,59 +965,9 @@ impl UpdateJournal {
         Ok(())
     }
 
-    /// Prune defunct legacy 4-process rows (`ui_worker`, `cored`) when running in unified
-    /// 2-process (`App + muxd`) mode so journal status and doctor reflect only real live roles.
-    pub fn retain_two_process_component_instances(&self) -> UpdateResult<usize> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM component_instances WHERE role IN ('ui_worker', 'cored')",
-            [],
-        )
-        .map_err(db_err("retain_two_process_component_instances"))
-    }
-
     pub fn list_component_instances(&self) -> UpdateResult<Vec<ComponentInstanceRow>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT role, release_id, bootstrap_id, component_hash, build_id, pid, pid_start_identity,
-                        exec_generation, protocol_json, writer_epoch, health, tx_id, updated_at
-                 FROM component_instances",
-            )
-            .map_err(db_err("list_component_instances"))?;
-        let rows = stmt
-            .query_map([], |r| {
-                let role_s: String = r.get(0)?;
-                let rid_s: Option<String> = r.get(1)?;
-                let role = match role_s.as_str() {
-                    "shell" => ComponentId::Shell,
-                    "ui_worker" => ComponentId::UiWorker,
-                    "muxd" => ComponentId::Muxd,
-                    "cored" => ComponentId::Cored,
-                    _ => ComponentId::Hook,
-                };
-                Ok(ComponentInstanceRow {
-                    role,
-                    release_id: rid_s.and_then(|s| ReleaseId::from_hex(&s).ok()),
-                    bootstrap_id: r.get(2)?,
-                    component_hash: r.get(3)?,
-                    build_id: r.get(4)?,
-                    pid: r.get::<_, i64>(5)?.max(0) as u32,
-                    pid_start_identity: r.get(6)?,
-                    exec_generation: r.get::<_, i64>(7)?.max(0) as u64,
-                    protocol_json: r.get(8)?,
-                    writer_epoch: r.get::<_, i64>(9)?.max(0) as u64,
-                    health: r.get(10)?,
-                    tx_id: r.get(11)?,
-                    updated_at: r.get(12)?,
-                })
-            })
-            .map_err(db_err("list_component_instances"))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(db_err("list_component_instances_row"))?);
-        }
-        Ok(out)
+        query_component_instances_in_tx(&conn)
     }
 
     pub fn load_deployment(&self) -> UpdateResult<DeploymentRecord> {
@@ -1370,10 +1035,8 @@ impl UpdateJournal {
         .flatten()
         {
             for r in [
-                set.shell_release.as_deref(),
-                set.worker_release.as_deref(),
+                set.app_release.as_deref(),
                 set.muxd_release.as_deref(),
-                set.cored_release.as_deref(),
                 set.hook_release.as_deref(),
             ]
             .into_iter()
@@ -1387,10 +1050,10 @@ impl UpdateJournal {
         if let Some(id) = dep.desired_release_id {
             target_ids.insert(id.to_hex());
         }
-        if let Some(id) = dep.pending_shell_release_id {
+        if let Some(id) = dep.pending_app_release_id {
             target_ids.insert(id.to_hex());
         }
-        if let Some(id) = dep.status_meta.shell_code_matched_release_id {
+        if let Some(id) = dep.status_meta.app_code_matched_release_id {
             target_ids.insert(id.to_hex());
         }
         if let Some(ref inst) = dep.installed_bundle_identity {
@@ -1511,10 +1174,6 @@ impl UpdateJournal {
              FROM releases ORDER BY build DESC, verified_at DESC",
         )?;
         let open_attempts = query_open_attempts_in_tx(&tx)?;
-        let mut open_steps = Vec::new();
-        for att in &open_attempts {
-            open_steps.extend(query_steps_in_tx(&tx, &att.tx_id)?);
-        }
         let boot_receipts = query_boot_receipts_in_tx(&tx)?;
         tx.commit().map_err(db_err("commit_gc_snapshot_tx"))?;
         Ok(GcJournalSnapshot {
@@ -1523,7 +1182,6 @@ impl UpdateJournal {
             leases,
             all_releases,
             open_attempts,
-            open_steps,
             boot_receipts,
         })
     }
@@ -1680,28 +1338,6 @@ fn mark_release_healthy_in_tx(
     Ok(())
 }
 
-fn mark_runtime_set_releases_healthy_in_tx(
-    conn: &Connection,
-    set: &RuntimeSetRecord,
-    healthy_at: i64,
-) -> UpdateResult<()> {
-    for rel_str in [
-        set.shell_release.as_deref(),
-        set.worker_release.as_deref(),
-        set.muxd_release.as_deref(),
-        set.cored_release.as_deref(),
-        set.hook_release.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Ok(rid) = ReleaseId::from_hex(rel_str) {
-            mark_release_healthy_in_tx(conn, rid, healthy_at)?;
-        }
-    }
-    Ok(())
-}
-
 fn upsert_lease_in_tx(conn: &Connection, lease: &LeaseRow) -> UpdateResult<()> {
     conn.execute(
         "INSERT INTO leases (lease_id, tx_id, role, target_id, owner_pid, owner_start_identity, heartbeat_epoch, kind)
@@ -1786,33 +1422,44 @@ fn query_component_instances_in_tx(conn: &Connection) -> UpdateResult<Vec<Compon
         .query_map([], |r| {
             let role_s: String = r.get(0)?;
             let rid_s: Option<String> = r.get(1)?;
-            let role = match role_s.as_str() {
-                "shell" => ComponentId::Shell,
-                "ui_worker" => ComponentId::UiWorker,
-                "muxd" => ComponentId::Muxd,
-                "cored" => ComponentId::Cored,
-                _ => ComponentId::Hook,
-            };
-            Ok(ComponentInstanceRow {
-                role,
-                release_id: rid_s.and_then(|s| ReleaseId::from_hex(&s).ok()),
-                bootstrap_id: r.get(2)?,
-                component_hash: r.get(3)?,
-                build_id: r.get(4)?,
-                pid: r.get::<_, i64>(5)?.max(0) as u32,
-                pid_start_identity: r.get(6)?,
-                exec_generation: r.get::<_, i64>(7)?.max(0) as u64,
-                protocol_json: r.get(8)?,
-                writer_epoch: r.get::<_, i64>(9)?.max(0) as u64,
-                health: r.get(10)?,
-                tx_id: r.get(11)?,
-                updated_at: r.get(12)?,
-            })
+            Ok((
+                role_s,
+                rid_s,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?.max(0) as u32,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?.max(0) as u64,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?.max(0) as u64,
+                r.get::<_, String>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, i64>(12)?,
+            ))
         })
         .map_err(db_err("list_component_instances"))?;
     let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(db_err("list_component_instances_row"))?);
+    for item in rows {
+        let t = item.map_err(db_err("list_component_instances_row"))?;
+        let Some(role) = ComponentId::parse(&t.0) else {
+            continue;
+        };
+        out.push(ComponentInstanceRow {
+            role,
+            release_id: t.1.and_then(|s| ReleaseId::from_hex(&s).ok()),
+            bootstrap_id: t.2,
+            component_hash: t.3,
+            build_id: t.4,
+            pid: t.5,
+            pid_start_identity: t.6,
+            exec_generation: t.7,
+            protocol_json: t.8,
+            writer_epoch: t.9,
+            health: t.10,
+            tx_id: t.11,
+            updated_at: t.12,
+        });
     }
     Ok(out)
 }
@@ -1862,33 +1509,6 @@ fn query_open_attempts_in_tx(conn: &Connection) -> UpdateResult<Vec<AttemptRow>>
     let mut out = Vec::new();
     for r in rows {
         out.push(r.map_err(db_err("list_open_attempts_row"))?);
-    }
-    Ok(out)
-}
-
-fn query_steps_in_tx(conn: &Connection, tx_id: &str) -> UpdateResult<Vec<StepRow>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT tx_id, step_no, step_kind, intent_json, outcome_json, observed_identity_json, created_at
-             FROM steps WHERE tx_id = ?1 ORDER BY step_no ASC",
-        )
-        .map_err(db_err("list_steps"))?;
-    let rows = stmt
-        .query_map(params![tx_id], |r| {
-            Ok(StepRow {
-                tx_id: r.get(0)?,
-                step_no: r.get::<_, i64>(1)?.max(0) as u32,
-                step_kind: r.get(2)?,
-                intent_json: r.get(3)?,
-                outcome_json: r.get(4)?,
-                observed_identity_json: r.get(5)?,
-                created_at: r.get(6)?,
-            })
-        })
-        .map_err(db_err("list_steps"))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(db_err("list_steps_row"))?);
     }
     Ok(out)
 }
@@ -1971,7 +1591,7 @@ fn load_deployment_in_tx(conn: &Connection) -> UpdateResult<DeploymentRecord> {
     let row = conn
         .query_row(
             "SELECT current_runtime_set_json, last_known_good_set_json, installed_bundle_identity_json,
-                    desired_release_id, pending_shell_release_id, inflight_tx_id, boot_epoch,
+                    desired_release_id, pending_app_release_id, inflight_tx_id, boot_epoch,
                     high_water_build, high_water_release_id, bootstrap_anchor_json, pending_install_json,
                     deployment_status_meta_json
              FROM deployment WHERE id = 1",
@@ -2003,7 +1623,7 @@ fn load_deployment_in_tx(conn: &Connection) -> UpdateResult<DeploymentRecord> {
         last_known_good_set: t.1.and_then(|s| serde_json::from_str(&s).ok()),
         installed_bundle_identity: t.2.and_then(|s| serde_json::from_str(&s).ok()),
         desired_release_id: t.3.and_then(|s| ReleaseId::from_hex(&s).ok()),
-        pending_shell_release_id: t.4.and_then(|s| ReleaseId::from_hex(&s).ok()),
+        pending_app_release_id: t.4.and_then(|s| ReleaseId::from_hex(&s).ok()),
         inflight_tx_id: t.5,
         boot_epoch: t.6.max(0) as u64,
         high_water_build: t.7.max(0) as u64,
@@ -2038,7 +1658,7 @@ fn save_deployment_in_tx(conn: &Connection, dep: &DeploymentRecord) -> UpdateRes
     conn.execute(
         "INSERT INTO deployment (
             id, current_runtime_set_json, last_known_good_set_json, installed_bundle_identity_json,
-            desired_release_id, pending_shell_release_id, inflight_tx_id, boot_epoch,
+            desired_release_id, pending_app_release_id, inflight_tx_id, boot_epoch,
             high_water_build, high_water_release_id, bootstrap_anchor_json, pending_install_json,
             deployment_status_meta_json
          ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -2047,7 +1667,7 @@ fn save_deployment_in_tx(conn: &Connection, dep: &DeploymentRecord) -> UpdateRes
             last_known_good_set_json = excluded.last_known_good_set_json,
             installed_bundle_identity_json = excluded.installed_bundle_identity_json,
             desired_release_id = excluded.desired_release_id,
-            pending_shell_release_id = excluded.pending_shell_release_id,
+            pending_app_release_id = excluded.pending_app_release_id,
             inflight_tx_id = excluded.inflight_tx_id,
             boot_epoch = excluded.boot_epoch,
             high_water_build = excluded.high_water_build,
@@ -2060,7 +1680,7 @@ fn save_deployment_in_tx(conn: &Connection, dep: &DeploymentRecord) -> UpdateRes
             lkg_json,
             inst_json,
             dep.desired_release_id.map(|r| r.to_hex()),
-            dep.pending_shell_release_id.map(|r| r.to_hex()),
+            dep.pending_app_release_id.map(|r| r.to_hex()),
             dep.inflight_tx_id,
             dep.boot_epoch as i64,
             dep.high_water_build as i64,
@@ -2120,21 +1740,6 @@ fn db_err(op: &'static str) -> impl Fn(rusqlite::Error) -> UpdateError {
     }
 }
 
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> UpdateResult<bool> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(db_err("table_info"))?;
-    let cols = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(db_err("table_info_rows"))?;
-    for c in cols {
-        if c.map_err(db_err("table_info_col"))? == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn migrate_schema(conn: &Connection) -> UpdateResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (
@@ -2170,16 +1775,6 @@ fn migrate_schema(conn: &Connection) -> UpdateResult<()> {
             error_context TEXT,
             cleanup_pending INTEGER NOT NULL DEFAULT 0
         );
-        CREATE TABLE IF NOT EXISTS steps (
-            tx_id TEXT NOT NULL,
-            step_no INTEGER NOT NULL,
-            step_kind TEXT NOT NULL,
-            intent_json TEXT NOT NULL,
-            outcome_json TEXT,
-            observed_identity_json TEXT,
-            created_at INTEGER NOT NULL,
-            UNIQUE(tx_id, step_no)
-        );
         CREATE TABLE IF NOT EXISTS component_instances (
             role TEXT PRIMARY KEY,
             release_id TEXT,
@@ -2201,7 +1796,7 @@ fn migrate_schema(conn: &Connection) -> UpdateResult<()> {
             last_known_good_set_json TEXT,
             installed_bundle_identity_json TEXT,
             desired_release_id TEXT,
-            pending_shell_release_id TEXT,
+            pending_app_release_id TEXT,
             inflight_tx_id TEXT,
             boot_epoch INTEGER NOT NULL DEFAULT 0,
             high_water_build INTEGER NOT NULL DEFAULT 0,
@@ -2251,29 +1846,6 @@ fn migrate_schema(conn: &Connection) -> UpdateResult<()> {
         );",
     )
     .map_err(db_err("migrate_schema"))?;
-
-    // Idempotent v1 -> v2 column migrations.
-    if !table_has_column(conn, "attempts", "cleanup_pending")? {
-        conn.execute(
-            "ALTER TABLE attempts ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(db_err("migrate_v2_attempts_cleanup_pending"))?;
-    }
-    if !table_has_column(conn, "deployment", "deployment_status_meta_json")? {
-        conn.execute(
-            "ALTER TABLE deployment ADD COLUMN deployment_status_meta_json TEXT",
-            [],
-        )
-        .map_err(db_err("migrate_v2_deployment_status_meta"))?;
-    }
-    if !table_has_column(conn, "releases", "last_healthy_at")? {
-        conn.execute(
-            "ALTER TABLE releases ADD COLUMN last_healthy_at INTEGER",
-            [],
-        )
-        .map_err(db_err("migrate_v2_releases_last_healthy_at"))?;
-    }
 
     let existing_ver: Option<String> = conn
         .query_row(

@@ -13,8 +13,6 @@ mod screen_capture;
 mod metal_atlas;
 #[cfg(not(feature = "macos-blade"))]
 pub mod metal_renderer;
-#[cfg(not(feature = "macos-blade"))]
-pub mod remote_surface;
 
 use core_video::image_buffer::CVImageBuffer;
 #[cfg(not(feature = "macos-blade"))]

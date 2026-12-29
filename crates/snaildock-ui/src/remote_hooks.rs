@@ -1,5 +1,5 @@
-//! Bridge hooks connecting `snaildock-ui` (GPUI views) to Tier 2 `snaildock-ui-worker` and
-//! Tier 1 `SnailDockShell` without breaking `--direct` single-process diagnostic mode.
+//! In-process bridge hooks connecting `snaildock-ui` (GPUI views) to the `UnifiedAppUpdateManager`
+//! and dual-window relay coordinator inside `apps/snaildock`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,17 +7,17 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 use snaildock_domain::{
-    DeckDraftSnapshot, DocumentWorkbenchHandoffV2, HandoffEnvelope, OpAckRecord, OpCommitStatus,
-    ReleaseSummaryDto, TerminalScrollSnapshot, UpdatePhase, UpdateSnapshotDto,
-    WindowLayoutSnapshot, WorkerActivityReport, WorkerUpdateAction, SECTION_DECK_DRAFTS,
-    SECTION_DOCUMENT_WORKBENCH_V2, SECTION_TERMINAL_SCROLLS, SECTION_WINDOWS_LAYOUT,
+    DeckDraftSnapshot, DocumentWorkbenchHandoffV2, HandoffEnvelope, ReleaseSummaryDto,
+    TerminalScrollSnapshot, UpdatePhase, UpdateSnapshotDto, WindowLayoutSnapshot,
+    WorkerActivityReport, WorkerUpdateAction, SECTION_DECK_DRAFTS, SECTION_DOCUMENT_WORKBENCH_V2,
+    SECTION_TERMINAL_SCROLLS, SECTION_WINDOWS_LAYOUT,
 };
 
-/// Callbacks implemented by `apps/snaildock-ui-worker` to forward OS-chrome and unified update
-/// intents over `HostSurfaceProtocol` to Tier 1 `SnailDockShell`.
+/// Callbacks implemented by `apps/snaildock` to forward OS-chrome and unified update intents
+/// from GPUI views to the in-process `UnifiedAppUpdateManager`.
 ///
-/// Notice: GPUI NEVER downloads, verifies, stages, or writes update files! It only sends
-/// `WorkerUpdateAction` intents and observes read-only `UpdateSnapshotDto` pushed by Shell.
+/// Notice: GPUI views NEVER download, verify, stage, or write update files directly; they dispatch
+/// `WorkerUpdateAction` intents and observe read-only `UpdateSnapshotDto` snapshots.
 pub trait RemoteUiHostCallbacks: Send + Sync + 'static {
     #[allow(clippy::too_many_arguments)]
     fn sync_webview(
@@ -77,79 +77,11 @@ struct HandoffMirrorState {
     conflict_notices: VecDeque<ConflictRecoveryNotice>,
 }
 
-#[derive(Default)]
-struct ActiveInputOpState {
-    current: Option<(String, u64, u64)>,
-    current_outcomes: Vec<OpAckRecord>,
-    recent_acks: VecDeque<OpAckRecord>,
-}
-
 static REMOTE_CB: OnceLock<RwLock<Option<Arc<dyn RemoteUiHostCallbacks>>>> = OnceLock::new();
 static HANDOFF_MIRROR: OnceLock<Mutex<HandoffMirrorState>> = OnceLock::new();
-static ACTIVE_INPUT_OP: OnceLock<Mutex<ActiveInputOpState>> = OnceLock::new();
 static UPDATE_SNAPSHOT: OnceLock<Mutex<UpdateSnapshotDto>> = OnceLock::new();
 static UPDATE_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 static STANDBY_RESTORED_FLAG: AtomicBool = AtomicBool::new(false);
-
-fn active_input_op_slot() -> &'static Mutex<ActiveInputOpState> {
-    ACTIVE_INPUT_OP.get_or_init(|| Mutex::new(ActiveInputOpState::default()))
-}
-
-/// Bind the currently executing sequenced input event's stable `event_id` on GPUI's main thread
-/// so PTY writes, cored RPCs, and atomic saves correlate with the exact triggering input (R04).
-pub fn begin_active_input_op(event_id: String, input_seq: u64, window_id: u64) {
-    let mut g = active_input_op_slot().lock();
-    g.current = (!event_id.is_empty()).then_some((event_id, input_seq, window_id));
-    g.current_outcomes.clear();
-}
-
-/// Read the active input event's `(op_id, input_seq, window_id)` if currently inside a sequenced input.
-pub fn current_active_input_op() -> Option<(String, u64, u64)> {
-    active_input_op_slot().lock().current.clone()
-}
-
-/// Record a business-operation commit outcome for the current or explicit `op_id` (R04).
-pub fn record_active_input_op_outcome(
-    op_id: String,
-    status: OpCommitStatus,
-    detail: Option<String>,
-) {
-    let mut g = active_input_op_slot().lock();
-    let (input_seq, window_id) = g
-        .current
-        .as_ref()
-        .map(|(_, seq, wid)| (*seq, *wid))
-        .unwrap_or((0, 0));
-    let rec = OpAckRecord {
-        op_id,
-        input_seq,
-        window_id,
-        status,
-        detail,
-    };
-    g.current_outcomes.push(rec.clone());
-    if g.recent_acks.len() >= 512 {
-        g.recent_acks.pop_front();
-    }
-    g.recent_acks.push_back(rec);
-}
-
-/// Finalize the active sequenced input scope and return all recorded business-op outcomes (R04).
-pub fn finish_active_input_op() -> Vec<OpAckRecord> {
-    let mut g = active_input_op_slot().lock();
-    g.current = None;
-    std::mem::take(&mut g.current_outcomes)
-}
-
-/// Snapshot recent committed/known business-op outcomes for `HandoffExported` (R04).
-pub fn recent_worker_op_acks() -> Vec<OpAckRecord> {
-    active_input_op_slot()
-        .lock()
-        .recent_acks
-        .iter()
-        .cloned()
-        .collect()
-}
 
 /// Store the latest read-only `UpdateSnapshotDto` pushed by Tier 1 Shell (strictly monotonic by `seq`, R10).
 /// Out-of-order or stale lower/equal `seq` snapshots NEVER overwrite a newer snapshot!
@@ -205,12 +137,12 @@ fn mirror_slot() -> &'static Mutex<HandoffMirrorState> {
     HANDOFF_MIRROR.get_or_init(|| Mutex::new(HandoffMirrorState::default()))
 }
 
-/// Register the active Tier 2 UI Worker callback implementation before starting GPUI.
+/// Register the active in-process host callback implementation before starting GPUI.
 pub fn register_remote_ui_callbacks(cb: Arc<dyn RemoteUiHostCallbacks>) {
     *cb_slot().write() = Some(cb);
 }
 
-/// Return the registered Tier 2 UI Worker callbacks, or `None` when running in `--direct` mode.
+/// Return the registered in-process host callbacks, if any.
 pub fn remote_ui_callbacks() -> Option<Arc<dyn RemoteUiHostCallbacks>> {
     cb_slot().read().clone()
 }
@@ -236,8 +168,7 @@ pub fn any_remote_window_active() -> bool {
     remote_ui_callbacks().is_some_and(|cb| cb.any_remote_window_active())
 }
 
-/// Route `WKWebView` geometry/URL updates to Tier 1 Shell in 3-tier mode, or directly to AppKit
-/// when running in `--direct` diagnostic mode.
+/// Route `WKWebView` geometry/URL updates to the registered host callback or directly to AppKit.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_preview_webview_bridged(
     window_uid: u64,

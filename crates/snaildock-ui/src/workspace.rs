@@ -1413,7 +1413,6 @@ impl Ws {
         self.cfg_mut().auto_check_updates = enabled;
         if !enabled {
             self.cfg_mut().auto_install_updates = false;
-            self.cfg_mut().allow_background_shell_restart = false;
         }
         self.save();
         sync_update_policy_to_shell(self.cfg());
@@ -1423,22 +1422,6 @@ impl Ws {
         self.cfg_mut().auto_install_updates = enabled;
         if enabled {
             self.cfg_mut().auto_check_updates = true;
-        } else {
-            self.cfg_mut().allow_background_shell_restart = false;
-        }
-        self.save();
-        sync_update_policy_to_shell(self.cfg());
-        cx.notify();
-    }
-    pub fn set_allow_background_shell_restart_enabled(
-        &mut self,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.cfg_mut().allow_background_shell_restart = enabled;
-        if enabled {
-            self.cfg_mut().auto_check_updates = true;
-            self.cfg_mut().auto_install_updates = true;
         }
         self.save();
         sync_update_policy_to_shell(self.cfg());
@@ -1510,11 +1493,6 @@ impl Ws {
                 if self.hot_update.last_toast_key.as_deref() != Some(key.as_str()) {
                     let en = self.cfg().language == Language::En;
                     let maybe_msg = match snap.phase {
-                        dom::UpdatePhase::FullyApplied
-                            if snap.operation == Some(dom::UpdateOperation::ReloadUi) =>
-                        {
-                            Some(sel!(en => "✓ UI reloaded without interrupting terminals".into(); "✓ 界面重载完成（窗口与终端未中断）".into()))
-                        }
                         dom::UpdatePhase::AwaitingShellRestart => {
                             let v = snap
                                 .installed_release
@@ -1592,20 +1570,6 @@ impl Ws {
     }
 
     pub fn trigger_hot_relaunch(&mut self, cx: &mut Context<Self>) {
-        self.flush_persisted_state_without_window();
-        flush_other_window_states(self.window_uid, cx);
-        if crate::remote_hooks::is_remote_worker_mode() {
-            if crate::remote_hooks::send_remote_update_action(dom::WorkerUpdateAction::ReloadUi) {
-                let m = sel!(
-                    self.cfg().language == Language::En => "Reloading UI without interrupting terminals…";
-                    "正在同版本重载界面（窗口与终端保持不动）…"
-                );
-                self.toast_n(m, cx);
-            } else {
-                self.toast_n("发送界面重载请求失败", cx);
-            }
-            return;
-        }
         self.restart_app_preserving_sessions(cx);
     }
 
@@ -2869,38 +2833,7 @@ impl Ws {
             if lim { let m = self.tr("deck.editor.limitExceeded"); self.toast_n(m, cx); } else if chg { seq!(self.on_input_surface_mutated(surf, cx); cx.notify()); }
         }
         fn send_to_active_pty(&mut self, bytes: &[u8], keep_scroll: bool) {
-            if let Some((op_id, _, _)) = crate::remote_hooks::current_active_input_op() {
-                match self.coordinator.send_input_to_active_op(&op_id, bytes, keep_scroll) {
-                    Ok(out) if out.accepted && out.bytes_written >= bytes.len() => {
-                        crate::remote_hooks::record_active_input_op_outcome(
-                            op_id,
-                            snaildock_domain::OpCommitStatus::Committed,
-                            Some(format!("pty_write bytes={} dedup={}", out.bytes_written, out.deduplicated)),
-                        );
-                    }
-                    Ok(out) => {
-                        crate::remote_hooks::record_active_input_op_outcome(
-                            op_id,
-                            snaildock_domain::OpCommitStatus::ConfirmedNotExecuted,
-                            Some(format!("pty_not_written accepted={} bytes={}", out.accepted, out.bytes_written)),
-                        );
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        let status = if msg.contains("not_input_owner")
-                            || msg.contains("stale_generation")
-                            || msg.contains("session_exited")
-                        {
-                            snaildock_domain::OpCommitStatus::ConfirmedNotExecuted
-                        } else {
-                            snaildock_domain::OpCommitStatus::UnknownExternalEffect
-                        };
-                        crate::remote_hooks::record_active_input_op_outcome(op_id, status, Some(msg));
-                    }
-                }
-            } else {
-                when!(keep_scroll => self.coordinator.send_input_to_active_keep_scroll(bytes); else => self.coordinator.send_input_to_active(bytes));
-            }
+            when!(keep_scroll => self.coordinator.send_input_to_active_keep_scroll(bytes); else => self.coordinator.send_input_to_active(bytes));
         }
         fn dismiss_transient_popovers(&mut self) -> bool {
             clear_any!(b: [self.show_telemetry_popover, self.show_system_popover, self.show_app_menu_popover, self.show_checklist_popover];
@@ -5030,7 +4963,6 @@ pub(crate) fn build_update_policy_dto(cfg: &Settings) -> dom::UpdatePolicyDto {
     dom::UpdatePolicyDto {
         auto_check: cfg.auto_check_updates,
         auto_install: cfg.auto_install_updates,
-        allow_background_shell_restart: cfg.allow_background_shell_restart,
         check_interval_secs: 600,
         proxy_mode: proxy_mode.to_string(),
         proxy_custom_url: cfg.proxy.custom_url.clone(),
@@ -5044,13 +4976,13 @@ pub(crate) fn sync_update_policy_to_shell(cfg: &Settings) {
 }
 
 pub(crate) fn request_shell_restart_now() -> Result<(), String> {
-    rt::prepare_hot_detach_all("shell-restart", 300);
+    rt::prepare_hot_detach_all("app-relaunch", 300);
     if crate::remote_hooks::send_remote_update_action(dom::WorkerUpdateAction::RestartShell {
         silent: false,
     }) {
         return Ok(());
     }
-    Err("当前未连接 SnailDock 外壳，请通过 `snaildock update restart-shell` 重启".into())
+    Err("当前未连接更新管理器，请通过 `snaildock update relaunch-app` 执行接力".into())
 }
 pub(crate) fn resolve_palette_for_settings(
     cfg: &Settings,
@@ -5165,7 +5097,7 @@ mod tests {
         let sp = step_preview_font_scale;
         chk_eq!(sp(1.0, 0.1) => 1.1; sp(1.4, 0.1) => 1.5; sp(1.5, 0.1) => 1.5; sp(1.5, -0.1) => 1.4; sp(0.8, -0.1) => 0.8);
         let policy = build_update_policy_dto(&Settings::default());
-        chk!(policy.allow_background_shell_restart);
+        chk!(policy.auto_check; !policy.auto_install);
     }
 
     #[test]

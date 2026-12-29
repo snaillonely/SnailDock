@@ -642,10 +642,6 @@ impl SnailDockCoordinator {
             return (false, false, false);
         }
         let mut hooks = std::mem::take(&mut *self.incoming_hooks.lock());
-        let cored_hooks = crate::cored_client::drain_cored_hooks_since_last();
-        if !cored_hooks.is_empty() {
-            hooks.extend(cored_hooks);
-        }
         if hooks.is_empty() {
             return (false, false, false);
         }

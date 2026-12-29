@@ -844,7 +844,6 @@ impl SettingsWindowView {
             self.cfg_mut().auto_check_updates = enabled;
             if !enabled {
                 self.cfg_mut().auto_install_updates = false;
-                self.cfg_mut().allow_background_shell_restart = false;
             }
             self.save_and_sync(false, cx);
         }
@@ -861,29 +860,6 @@ impl SettingsWindowView {
             self.cfg_mut().auto_install_updates = enabled;
             if enabled {
                 self.cfg_mut().auto_check_updates = true;
-            } else {
-                self.cfg_mut().allow_background_shell_restart = false;
-            }
-            self.save_and_sync(false, cx);
-        }
-        cx.notify();
-    }
-
-    fn set_allow_background_shell_restart_enabled(
-        &mut self,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(host) = self.host.clone() {
-            let _ = host.update(cx, |ws, cx| {
-                ws.set_allow_background_shell_restart_enabled(enabled, cx)
-            });
-            self.coordinator.pull_from_hub_if_newer();
-        } else {
-            self.cfg_mut().allow_background_shell_restart = enabled;
-            if enabled {
-                self.cfg_mut().auto_check_updates = true;
-                self.cfg_mut().auto_install_updates = true;
             }
             self.save_and_sync(false, cx);
         }
@@ -2442,22 +2418,22 @@ fn render_settings_general(view: &SV, u: Ui<'_>, cx: SvCx<'_, '_>) -> Div {
         d.tint(col, ba, bda, 7.0 * s)
     });
     let u_shell_el = (!uv.busy).then_some(uv.shell_ready).flatten().map(|(old_sv, new_v)| {
-        let auto_bg = st.allow_background_shell_restart;
+        let auto_bg = st.auto_install_updates;
         let msg = if m.4 == Language::En {
             if auto_bg {
-                format!("App shell v{new_v} is installed on disk (running v{old_sv}). Will restart silently when idle in background, or click to restart now.")
+                format!("App v{new_v} is installed on disk (running v{old_sv}). Will relay silently when idle in background, or click to relaunch now.")
             } else {
-                format!("App shell v{new_v} is installed on disk (running v{old_sv}). Restart shell to activate; terminals stay alive.")
+                format!("App v{new_v} is installed on disk (running v{old_sv}). Relaunch to activate; terminals stay alive.")
             }
         } else if auto_bg {
-            format!("应用外壳已安装至 v{new_v}（当前运行 v{old_sv}），切至后台安全空闲后将静默重启外壳，也可立即手动重启，终端不断流。")
+            format!("新版应用 v{new_v} 已写入磁盘（当前运行 v{old_sv}），切至后台安全空闲后将自动无感接力，也可立即切换，终端不断流。")
         } else {
-            format!("应用外壳已安装至 v{new_v}（当前运行 v{old_sv}），重启后启用新版外壳与输入法，终端不断流。")
+            format!("新版应用 v{new_v} 已写入磁盘（当前运行 v{old_sv}），点击立即双窗口无感接力，终端不断流。")
         };
-        let btn_lbl = m.bi("重启外壳", "Restart Shell");
+        let btn_lbl = m.bi("立即接力切换", "Relaunch App");
         let cb = cx.listener(|v, _, _, cx| {
             if let Err(err) = request_shell_restart_now() {
-                v.show_toast(format!("重启外壳失败：{err}"), cx);
+                v.show_toast(format!("接力切换失败：{err}"), cx);
             }
         });
         let rbtn = u
@@ -2474,33 +2450,21 @@ fn render_settings_general(view: &SV, u: Ui<'_>, cx: SvCx<'_, '_>) -> Div {
             .pad(10.0 * s, 7.0 * s)
             .tint(p.accent, 0.11, 0.34, 7.0 * s)
     });
-    let (ac_u, ai_u, ab_u) = (
-        st.auto_check_updates,
-        st.auto_install_updates,
-        st.allow_background_shell_restart,
-    );
+    let (ac_u, ai_u) = (st.auto_check_updates, st.auto_install_updates);
     let ut1_cb = cx.listener(move |v, _, _, cx| v.set_scheduled_update_check_enabled(!ac_u, cx));
     let ut2_cb = cx.listener(move |v, _, _, cx| v.set_auto_install_updates_enabled(!ai_u, cx));
-    let ut3_cb =
-        cx.listener(move |v, _, _, cx| v.set_allow_background_shell_restart_enabled(!ab_u, cx));
-    let t1 = m.bi("自动检测", "Auto Check");
-    let t2 = m.bi("自动下载并热更新", "Auto Download & Hot Update");
-    let t3 = m.bi("允许后台安全重启外壳", "Allow Silent Background Shell Restart");
+    let t1 = m.bi("自动检查", "Auto Check");
+    let t2 = m.bi("自动应用", "Auto Apply");
     let d1 = m.bi(
-        "定期在后台检测新版本",
-        "Periodically check for new versions in the background",
+        "定期检测新版本（前台可下载与验证候选包，不抢焦点）",
+        "Periodically check for new versions (downloads and verifies without stealing focus)",
     );
     let d2 = m.bi(
-        "检测到新版本后自动下载、校验并在安全时机执行热更新",
-        "Automatically download, verify, and hot-update at a safe point",
-    );
-    let d3 = m.bi(
-        "应用切到后台后自动无感重启外壳（支持全屏后台重启并自动保留草稿、窗口与终端会话）",
-        "Silently restart Shell when switched to background (supports fullscreen background restart while preserving drafts, windows, and terminal sessions)",
+        "默认关闭；开启后仅在后台交互安全时自动无感接力切换（保留草稿、窗口布局与终端会话）",
+        "Off by default; when enabled, automatically relays in background at safe points while preserving drafts, windows, and terminal sessions",
     );
     let ut1 = u.toggle("st-toggle-auto-check-updates", t1, d1, ac_u, ut1_cb);
     let ut2 = u.toggle("st-toggle-auto-install-updates", t2, d2, ai_u, ut2_cb);
-    let ut3 = u.toggle("st-toggle-auto-bg-shell-restart", t3, d3, ab_u, ut3_cb);
     let uc = pick(uv.hot, uv.bdg_col, p.border_subtle);
     let ua = pick(uv.hot, 0.48, 0.72);
     let u_ft = u
@@ -2511,7 +2475,7 @@ fn render_settings_general(view: &SV, u: Ui<'_>, cx: SvCx<'_, '_>) -> Div {
         .pt(u.px(8.0))
         .bt(m.bd(0.45))
         .je();
-    let u_togs = u.col(10.0).c3(ut1, ut2, ut3).pt(u.px(2.0));
+    let u_togs = u.col(10.0).c2(ut1, ut2).pt(u.px(2.0));
     let card_upd = u
         .card(15.0, 12.0)
         .border_color(u.a(uc, ua))

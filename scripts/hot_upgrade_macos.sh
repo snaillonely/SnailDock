@@ -24,20 +24,17 @@ redact_home_path_shell_arg() {
 
 # Local one-command build, sign, package, and unified 2-process (`App + muxd`) hot-upgrade workflow.
 #
-# By default, upgrades `/Applications/SnailDock.app` (`com.isnailbook.snaildock`) directly in place
-# through the exact same background warmup & dual-window overlap relay as an online GitHub upgrade
-# (preserving windows, drafts, and live muxd PTY terminals while keeping the old window interactive
-# during build/verify/disk-sync/warmup). Everyday upgrades do NOT require `--relaunch-app` or
-# `--restart-shell`; pass `--relaunch-app` when explicitly verifying a build/signature-only candidate,
-# or `--profile <slug>` when an isolated `SnailDock Dev <slug>` side-by-side instance is desired.
+# Compiles the current workspace, packages a signed 3-component (`app / muxd / hook`) v2 bundle +
+# UDZO DMG + Ed25519-signed `snaildock-release.json`, and submits the verified candidate to the
+# unified update manager (`update import-local`). Never probes binary bytes or kills processes by name.
 #
 # Usage:
 #   ./scripts/hot_upgrade_macos.sh [release|debug] [--offline] [--stage-only] \
-#       [--relaunch-app] [--restart-shell] [--notarize] [--wait] [--profile <slug>]
+#       [--relaunch-app] [--notarize] [--wait] [--profile <slug>]
 #
 # Exit codes:
-#   0 = FullyApplied (or Verified when --stage-only)
-#   2 = Pending / WaitingSafe / CommittedHandoff / PartialCompatible
+#   0 = FullyApplied (or Ready when --stage-only)
+#   2 = Deferred / WaitingSafe / PartialCompatible
 #   1 = Build, signing, verification, install error, or RecoveryRequired (inspect `update status`/`doctor`)
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,7 +51,7 @@ while [[ $# -gt 0 ]]; do
     release|debug) PROFILE="$1"; shift ;;
     --offline) OFFLINE="1"; shift ;;
     --stage-only) STAGE_ONLY="1"; shift ;;
-    --relaunch-app|--restart-shell) RELAUNCH_APP="1"; shift ;;
+    --relaunch-app) RELAUNCH_APP="1"; shift ;;
     --notarize) NOTARIZE="1"; shift ;;
     --wait) WAIT="1"; shift ;;
     --profile)
@@ -65,16 +62,12 @@ while [[ $# -gt 0 ]]; do
       DEV_PROFILE_SLUG="$2"
       shift 2
       ;;
-    --force-fullscreen|--skip-signature|--target)
-      echo "Error: legacy option '$1' is not supported by the unified Rust update engine (Doc 07 §4.2.2)." >&2
-      exit 1
-      ;;
     -h|--help)
-      sed -n '16,30p' "$0" >&2
+      sed -n '25,38p' "$0" >&2
       exit 0
       ;;
     *)
-      echo "Unknown option: $1" >&2
+      echo "Error: unknown or unsupported option '$1'" >&2
       exit 1
       ;;
   esac
@@ -111,7 +104,6 @@ else
   mkdir -p "${TRUST_DIR}"
 fi
 
-# Exclusive per-target build/apply lock (allows parallel different worktrees/profiles safely).
 LOCK_FILE="${DATA_DIR}/local-build.lock"
 exec 9>"${LOCK_FILE}"
 if ! python3 -c 'import fcntl, sys; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
@@ -119,11 +111,9 @@ if ! python3 -c 'import fcntl, sys; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB
   python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 fi
 
-# Allocate monotonic local build number resilient to corrupted counter files (Doc 07 §4.2, R10):
-# takes max(build_counter.txt, state.db high_water_build / releases.build, installed Info.plist build) + 1
-# and writes atomically so a corrupted counter file NEVER rolls build numbers backwards!
+# Allocate monotonic local build number from `build_counter.txt`, `update-v2/state.db`, and `Info.plist`.
 COUNTER_FILE="${TRUST_DIR}/build_counter.txt"
-STATE_DB="${DATA_DIR}/update/state.db"
+STATE_DB="${DATA_DIR}/update-v2/state.db"
 NEXT_BUILD="$(python3 - "${COUNTER_FILE}" "${STATE_DB}" "${TARGET_APP}/Contents/Info.plist" <<'PY'
 import os, pathlib, plistlib, sqlite3, sys, tempfile
 
@@ -139,7 +129,6 @@ if counter_path.is_file():
         if v > 0:
             floor = max(floor, v)
     except Exception:
-        # Preserve corrupt file for diagnostics rather than silently resetting to 0!
         try:
             counter_path.with_suffix(".txt.corrupt").write_text(raw + "\n", encoding="utf-8")
         except Exception:
@@ -188,10 +177,6 @@ print(nxt)
 PY
 )"
 
-# Resolve signing mode:
-# - Direct `SnailDock.app` (`stable`) local upgrade ALWAYS requires a valid Developer ID Application
-#   identity so bundle signature, Team ID, and macOS TCC permissions match online releases.
-# - Isolated `--profile <slug>` dev builds allow ad-hoc signing strictly on `debug`.
 SIGN_MODE_FLAGS=()
 DETECTED_SIGN_ID="${APPLE_SIGN_IDENTITY:-}"
 
@@ -228,7 +213,7 @@ else
       exit 1
     fi
     if [[ "${PROFILE}" != "debug" ]]; then
-      echo "Error: 'release' profile requires a Developer ID Application signing identity (ad-hoc signing is restricted to isolated 'debug' dev builds per Doc 07 §4.2)." >&2
+      echo "Error: 'release' profile requires a Developer ID Application signing identity (ad-hoc signing is restricted to isolated 'debug' dev builds)." >&2
       exit 1
     fi
     unset APPLE_SIGN_IDENTITY || true
@@ -238,7 +223,6 @@ else
   fi
 fi
 
-# Worktree-isolated Cargo target dir & dirty-tree-bound immutable output dir.
 WORKTREE_TARGET="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 APP_VERSION="$("${ROOT_DIR}/scripts/bump_patch_version.sh" --print)"
 GIT_SHORT="$(git -C "${ROOT_DIR}" rev-parse --short=10 HEAD 2>/dev/null || echo 'nogit')"
@@ -281,26 +265,12 @@ echo "[hot-upgrade] Building local ${PROFILE} binaries (version=${APP_VERSION}, 
 cargo "${CARGO_BUILD_ARGS[@]}"
 
 BUILT_CLI="${WORKTREE_TARGET}/aarch64-apple-darwin/${PROFILE}/snaildock"
-
-# Check whether an already-installed `${TARGET_APP}/Contents/MacOS/snaildock` supports the unified v1
-# update engine + local trust commands WITHOUT executing the binary (avoids launching legacy pre-v1 GUIs).
-INSTALLED_CLI_SUPPORTS_V1="0"
-INSTALLED_CLI_SUPPORTS_LOCAL_TRUST="0"
-INSTALLED_CLI_SUPPORTS_RELAUNCH_FLAG="0"
+TRUSTED_CLI="${BUILT_CLI}"
 if [[ -x "${TARGET_APP}/Contents/MacOS/snaildock" ]]; then
-  INSTALLED_CAPS="$(python3 - "${TARGET_APP}/Contents/MacOS/snaildock" <<'PY'
-import sys
-data = open(sys.argv[1], "rb").read()
-v1 = "1" if b"update_import_local" in data else "0"
-lt = "1" if b"init-local-trust" in data else "0"
-ra = "1" if b"--relaunch-app" in data else "0"
-print(f"{v1} {lt} {ra}")
-PY
-)"
-  read -r INSTALLED_CLI_SUPPORTS_V1 INSTALLED_CLI_SUPPORTS_LOCAL_TRUST INSTALLED_CLI_SUPPORTS_RELAUNCH_FLAG <<<"${INSTALLED_CAPS}"
+  TRUSTED_CLI="${TARGET_APP}/Contents/MacOS/snaildock"
 fi
 
-# Pre-established trust root MUST NOT be overwritten or mutated by a newly compiled candidate CLI!
+# Pre-established trust root MUST NEVER be overwritten or weakened by a candidate build (`B4`).
 TRUST_PROFILE_FILE="${TRUST_DIR}/profile.json"
 SIGN_KEY_FILE="${TRUST_DIR}/${TRUST_KEY_FILENAME}"
 SIGN_PUB_HEX=""
@@ -339,16 +309,9 @@ PY
   SIGN_KEY_ID="${TRUST_READ_OUT%% *}"
   SIGN_PUB_HEX="${TRUST_READ_OUT#* }"
 else
-  BOOTSTRAP_TRUST_CLI="${BUILT_CLI}"
   if [[ "${ISOLATED_DEV_PROFILE}" == "1" ]]; then
-    if [[ "${INSTALLED_CLI_SUPPORTS_V1}" == "1" ]]; then
-      BOOTSTRAP_TRUST_CLI="${TARGET_APP}/Contents/MacOS/snaildock"
-    fi
-    TRUST_JSON="$("${BOOTSTRAP_TRUST_CLI}" release init-dev-trust "${DEV_TRUST_FLAGS[@]}")"
+    TRUST_JSON="$("${TRUSTED_CLI}" release init-dev-trust "${DEV_TRUST_FLAGS[@]}")"
   else
-    if [[ "${INSTALLED_CLI_SUPPORTS_LOCAL_TRUST}" == "1" ]]; then
-      BOOTSTRAP_TRUST_CLI="${TARGET_APP}/Contents/MacOS/snaildock"
-    fi
     DETECTED_TEAM_ID="${SNAILDOCK_APPLE_TEAM_ID:-}"
     if [[ -z "${DETECTED_TEAM_ID}" && -d "${TARGET_APP}" ]]; then
       DETECTED_TEAM_ID="$(/usr/bin/codesign -dvv "${TARGET_APP}" 2>&1 | awk -F= '/^TeamIdentifier=/{if ($2 != "not set") print $2; exit}' || true)"
@@ -369,14 +332,13 @@ PY
     if [[ "${NOTARIZE}" == "1" ]]; then
       LOCAL_TRUST_FLAGS+=(--notarize)
     fi
-    TRUST_JSON="$("${BOOTSTRAP_TRUST_CLI}" release init-local-trust "${LOCAL_TRUST_FLAGS[@]}")"
+    TRUST_JSON="$("${TRUSTED_CLI}" release init-local-trust "${LOCAL_TRUST_FLAGS[@]}")"
   fi
   SIGN_KEY_FILE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["private_key_path"])' "${TRUST_JSON}")"
   SIGN_KEY_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["key_id"])' "${TRUST_JSON}")"
   SIGN_PUB_HEX="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["public_key_hex"])' "${TRUST_JSON}")"
 fi
 
-# Package signed .app + UDZO DMG + signed snaildock-release.json via the unified packager.
 PACK_FLAGS=(
   "${PROFILE}"
   --channel "${CHANNEL}"
@@ -409,137 +371,15 @@ echo "[hot-upgrade] Packaging & verifying immutable local candidate in $(redact_
 DMG_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dmg_path"])' "${OUT_DIR}/release_outputs.json")"
 ENVELOPE_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["envelope_path"])' "${OUT_DIR}/release_outputs.json")"
 
-# Prefer already-installed trusted App CLI when it already supports the 2-process 3-component engine
-# (`INSTALLED_CLI_SUPPORTS_RELAUNCH_FLAG == "1"`); during the one-time migration from a legacy
-# 4-process build (`ui_worker` + `cored`), use `${BUILT_CLI}` against the pre-established trust root.
-TRUSTED_CLI="${BUILT_CLI}"
-if [[ "${INSTALLED_CLI_SUPPORTS_V1}" == "1" && "${INSTALLED_CLI_SUPPORTS_RELAUNCH_FLAG}" == "1" ]]; then
-  if [[ "${ISOLATED_DEV_PROFILE}" == "1" || "${INSTALLED_CLI_SUPPORTS_LOCAL_TRUST}" == "1" ]]; then
-    TRUSTED_CLI="${TARGET_APP}/Contents/MacOS/snaildock"
-  fi
+IMPORT_ARGS=(update import-local "${DMG_PATH}" "${ENVELOPE_PATH}" --data-dir "${DATA_DIR}" --json)
+if [[ "${STAGE_ONLY}" == "1" ]]; then
+  IMPORT_ARGS+=(--stage-only)
 fi
-
-# One-time migration bridge when upgrading from a pre-2-process 4-process installation (`ui_worker` /
-# `cored` present on disk or in live `runtime_components`): gracefully retire legacy Shell / ui-worker /
-# cored processes while keeping `snaildock-muxd` and ALL live PTY / Agent sessions running untouched,
-# then bootstrap-install and launch the unified 2-process `App` bundle cleanly!
-IS_LEGACY_4PROC="0"
-if [[ "${INSTALLED_CLI_SUPPORTS_V1}" == "1" && "${INSTALLED_CLI_SUPPORTS_RELAUNCH_FLAG}" == "0" && -d "${TARGET_APP}" ]]; then
-  IS_LEGACY_4PROC="1"
+if [[ "${RELAUNCH_APP}" == "1" ]]; then
+  IMPORT_ARGS+=(--relaunch-app)
 fi
-if [[ "${IS_LEGACY_4PROC}" == "0" && -S "${DATA_DIR}/snaildock-shell-ctl-v1.sock" ]]; then
-  LIVE_STATUS_JSON="$(SNAILDOCK_DATA_DIR="${DATA_DIR}" "${TRUSTED_CLI}" update status --data-dir "${DATA_DIR}" --json 2>/dev/null || true)"
-  if [[ -n "${LIVE_STATUS_JSON}" ]]; then
-    IS_LEGACY_4PROC="$(python3 - "${LIVE_STATUS_JSON}" <<'PY' 2>/dev/null || echo "0"
-import json, sys
-snap = json.loads(sys.argv[1])
-roles = {c.get("role", "") for c in (snap.get("runtime_components") or [])}
-print("1" if ("ui_worker" in roles or "cored" in roles) else "0")
-PY
-    )"
-  fi
-fi
-
-if [[ "${IS_LEGACY_4PROC}" == "1" ]]; then
-  TRUSTED_CLI="${BUILT_CLI}"
-  if [[ "${STAGE_ONLY}" == "1" ]]; then
-    IMPORT_ARGS=(update import-local "${DMG_PATH}" "${ENVELOPE_PATH}" --data-dir "${DATA_DIR}" --shell-ctl-socket "${DATA_DIR}/update/.legacy-4proc-stage.sock" --stage-only --json)
-  else
-    echo "[hot-upgrade] One-time 4-process -> 2-process migration: retiring legacy Shell/ui-worker/cored while keeping snaildock-muxd and all live terminal/Agent tasks running..."
-    LEGACY_PIDS="$(python3 - "${TARGET_APP}" "${DATA_DIR}" <<'PY'
-import os, subprocess, sys
-target_app = os.path.realpath(sys.argv[1])
-data_dir = os.path.realpath(sys.argv[2])
-out = subprocess.check_output(["/bin/ps", "-axo", "pid=,command="], encoding="utf-8", errors="replace")
-pids = []
-for line in out.splitlines():
-    parts = line.strip().split(None, 1)
-    if len(parts) != 2:
-        continue
-    pid_s, cmd = parts
-    if "snaildock-muxd" in cmd or "SnailDockMuxd.app" in cmd:
-        continue
-    if (
-        cmd.startswith(target_app + "/Contents/MacOS/snaildock")
-        or (target_app + "/Contents/Helpers/SnailDockCored.app") in cmd
-        or ("snaildock-ui-worker" in cmd and (target_app in cmd or data_dir in cmd))
-        or ("snaildock-cored" in cmd and (target_app in cmd or data_dir in cmd))
-    ):
-        pids.append(pid_s)
-print(" ".join(pids))
-PY
-    )"
-    if [[ -n "${LEGACY_PIDS}" ]]; then
-      # shellcheck disable=SC2086
-      kill -TERM ${LEGACY_PIDS} 2>/dev/null || true
-      for _ in $(seq 1 60); do
-        STILL_ALIVE="0"
-        for p in ${LEGACY_PIDS}; do
-          if kill -0 "${p}" 2>/dev/null; then
-            STILL_ALIVE="1"
-            break
-          fi
-        done
-        [[ "${STILL_ALIVE}" == "0" ]] && break
-        sleep 0.1
-      done
-    fi
-    rm -f "${DATA_DIR}/snaildock-shell-ctl-v1.sock" "${DATA_DIR}/snaildock-cored-v1.sock" 2>/dev/null || true
-    IMPORT_ARGS=(update import-local "${DMG_PATH}" "${ENVELOPE_PATH}" --data-dir "${DATA_DIR}" --json)
-    if [[ "${WAIT}" == "1" ]]; then
-      IMPORT_ARGS+=(--wait)
-    fi
-  fi
-else
-  IMPORT_ARGS=(update import-local "${DMG_PATH}" "${ENVELOPE_PATH}" --data-dir "${DATA_DIR}" --json)
-  if [[ "${STAGE_ONLY}" == "1" ]]; then
-    IMPORT_ARGS+=(--stage-only)
-  fi
-  if [[ "${RELAUNCH_APP}" == "1" ]]; then
-    IMPORT_ARGS+=(--relaunch-app)
-  fi
-  if [[ "${WAIT}" == "1" ]]; then
-    IMPORT_ARGS+=(--wait)
-  fi
-fi
-
-# One-time seamless bridge when upgrading an already-running pre-v1 SnailDock (<= v0.1.6, which lacks
-# `UpdateImportLocal` on `snaildock-shell-ctl-v1.sock`):
-LEGACY_BRIDGE_NOTICE="0"
-if [[ "${INSTALLED_CLI_SUPPORTS_V1}" == "0" && -d "${TARGET_APP}" ]]; then
-  LEGACY_SHELL_PID="$(python3 - "${TARGET_APP}/Contents/MacOS/snaildock" <<'PY'
-import os, subprocess, sys
-target_exe = os.path.realpath(sys.argv[1])
-out = subprocess.check_output(["/bin/ps", "-axo", "pid=,command="], text=True)
-for line in out.splitlines():
-    parts = line.strip().split(None, 1)
-    if len(parts) != 2:
-        continue
-    pid_s, cmd = parts
-    if cmd == target_exe or cmd.startswith(target_exe + " "):
-        print(pid_s)
-        break
-PY
-  )"
-  if [[ "${STAGE_ONLY}" == "1" ]]; then
-    IMPORT_ARGS+=(--shell-ctl-socket "${DATA_DIR}/update/.legacy-stage-only.sock")
-  elif [[ -n "${LEGACY_SHELL_PID}" ]]; then
-    if [[ "${RELAUNCH_APP}" == "1" ]]; then
-      echo "[hot-upgrade] Stopping pre-v1 SnailDock Shell (pid=${LEGACY_SHELL_PID}; live muxd terminal sessions preserved)..."
-      kill -TERM "${LEGACY_SHELL_PID}" 2>/dev/null || true
-      for _ in $(seq 1 100); do
-        kill -0 "${LEGACY_SHELL_PID}" 2>/dev/null || break
-        sleep 0.1
-      done
-      rm -f "${DATA_DIR}/snaildock-shell-ctl-v1.sock" 2>/dev/null || true
-    else
-      # Replace `/Applications/SnailDock.app` atomically on disk while keeping the open pre-v1 window alive!
-      IMPORT_ARGS+=(--shell-ctl-socket "${DATA_DIR}/update/.legacy-sync-disk.sock" --no-launch)
-      LEGACY_BRIDGE_NOTICE="1"
-    fi
-  else
-    rm -f "${DATA_DIR}/snaildock-shell-ctl-v1.sock" 2>/dev/null || true
-  fi
+if [[ "${WAIT}" == "1" ]]; then
+  IMPORT_ARGS+=(--wait)
 fi
 
 echo "[hot-upgrade] Submitting verified local candidate via trusted engine ($(redact_home_path "${TRUSTED_CLI}"))..."
@@ -557,11 +397,7 @@ case "${RC}" in
     fi
     ;;
   2)
-    if [[ "${LEGACY_BRIDGE_NOTICE}" == "1" ]]; then
-      echo "[hot-upgrade] Upgraded $(redact_home_path "${TARGET_APP}") on disk to v${APP_VERSION} (build ${NEXT_BUILD}). Restart SnailDock (or run './scripts/hot_upgrade_macos.sh --relaunch-app --wait') once to enter the unified 2-process App."
-    else
-      echo "[hot-upgrade] Candidate safely accepted and pending follow-up action (exit 2; see JSON above for tx_id/phase)."
-    fi
+    echo "[hot-upgrade] Candidate safely accepted and pending follow-up action (exit 2; see JSON above for tx_id/phase)."
     ;;
   *)
     CLI_HINT="$(redact_home_path_shell_arg "${TRUSTED_CLI}")"

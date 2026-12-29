@@ -128,7 +128,7 @@ def_struct! {
         HashMap<String, MatrixSplitRatios>: project_matrix_splits;
         SplitWorkspaceLayout: split_workspace_layout;
         f32 = [0.5]: split_workspace_ratio_h, split_workspace_ratio_v;
-        bool: auto_check_updates = true, auto_install_updates, allow_background_shell_restart = true;
+        bool: auto_check_updates = true, auto_install_updates;
         Option<String>: update_repo;
     }
 }

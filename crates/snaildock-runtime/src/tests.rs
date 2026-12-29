@@ -22,8 +22,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::thread::sleep;
 use snaildock_terminal::mux_protocol::{
     read_frame_into, write_frame_no_flush, MuxEvent, MuxEventEnvelope, MuxRequest,
-    MuxRequestEnvelope, CAP_CLAIM_INPUT, CAP_SEQUENCED_OUTPUT, FRAME_TAG_EVENT_JSON,
-    FRAME_TAG_REQUEST_JSON, MUX_PROTOCOL_VERSION,
+    MuxRequestEnvelope, FRAME_TAG_EVENT_JSON, FRAME_TAG_REQUEST_JSON, MUX_PROTOCOL_VERSION,
 };
 use FilePreviewKind as Fpk;
 use PrApproveBgOutcome as Pbo;
@@ -436,8 +435,7 @@ fn mux_att(sid: String, pid: i32, cwd: &str, title: &str, own: bool, seed: &[u8]
     let mut g = snaildock_terminal::HostedGrid::new(24, 80, cwd);
     let _ = g.feed_bytes_collect_replies(seed);
     mk!(MuxEvent::Attached => session_id: sid, child_pid: pid, rows: 24, cols: 80, cwd: cwd.into(),
-        title: title.into(), exited: false, exit_code: 0, seed_history_b64: None,
-        seed_divider: None, seed_scrollback_only: false, replay_b64: d(), used_raw_only: false,
+        title: title.into(), exited: false, exit_code: 0, replay_b64: d(),
         modes: None, generation: 1, seq: 3, owner_claimed: own,
         checkpoint: Some(Box::new(g.export_checkpoint(50))), used_binary_checkpoint: false)
 }
@@ -468,17 +466,28 @@ fn spawn_mock_mux(
             let mut stop = false;
             let ev = match req.req {
                 MuxRequest::Hello { .. } if is_drop => {
-                    mux_wel("0.1.0", 9999, "g-drop", "b-drop", &[CAP_SEQUENCED_OUTPUT])
+                    mux_wel(
+                        "0.1.0",
+                        9999,
+                        "g-drop",
+                        "b-drop",
+                        snaildock_terminal::MUX_REQUIRED_CAPABILITIES,
+                    )
                 }
                 MuxRequest::Hello { .. } => {
-                    let c = [CAP_CLAIM_INPUT, CAP_SEQUENCED_OUTPUT];
-                    mux_wel("0.0.1-stale", 4242, "gen-4242", "b-1", &c)
+                    mux_wel(
+                        "0.0.1-stale",
+                        4242,
+                        "gen-4242",
+                        "b-1",
+                        snaildock_terminal::MUX_REQUIRED_CAPABILITIES,
+                    )
                 }
                 MuxRequest::Ping => mk!(MuxEvent::Pong => protocol_version: MUX_PROTOCOL_VERSION,
                     daemon_version: "0.0.1-stale".into(), daemon_pid: 4242, exec_generation: 0,
                     live_sessions: live, total_sessions: live,
                     daemon_generation: "gen-4242".into(), daemon_build_id: "b-1".into(),
-                    last_tx_id: None, daemon_exe_sha256: None, daemon_build: None),
+                    last_tx_id: None, daemon_exe_sha256: None, daemon_build: None, daemon_code_fp: None),
                 MuxRequest::Spawn {
                     session_id,
                     rows,

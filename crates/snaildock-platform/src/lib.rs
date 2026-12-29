@@ -480,7 +480,6 @@ pub fn spawn_detached_app_relaunch_after_pid_with_options(
             "SNAILDOCK_MUX_SOCK",
             "SNAILDOCK_CORED_SOCK",
             "SNAILDOCK_SHELL_CTL_SOCK",
-            "SNAILDOCK_DIRECT_GPUI",
         ] {
             if let Ok(val) = env::var(key) {
                 let t = val.trim();

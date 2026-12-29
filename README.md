@@ -148,8 +148,8 @@ rustup target add aarch64-apple-darwin
 # 给并行开发的工作树指定独立隔离实例（无证书时可用 debug）
 ./scripts/hot_upgrade_macos.sh debug --profile search --wait
 
-# 检查整个 Rust 工作区
-cargo check --locked --workspace
+# 检查整个 Rust 工作区所有目标
+cargo check --workspace --all-targets --locked
 ```
 
 跨进程测试需要预先构建辅助程序，并允许创建本地 Unix Socket。完整命令和发布检查见[安全与发布](docs/release.md)。
@@ -161,7 +161,7 @@ cargo check --locked --workspace
 | 如果你想修改 | 可以从这里开始 |
 | --- | --- |
 | Agent 探测、账号、会话和用量 | [adapters](crates/snaildock-adapters) · [runtime](crates/snaildock-runtime) · [storage](crates/snaildock-storage) |
-| 工作台、窗口与渲染 | [ui](crates/snaildock-ui) · [platform](crates/snaildock-platform) · [shell](crates/snaildock-shell) |
+| 工作台、窗口与渲染 | [snaildock](apps/snaildock) · [ui](crates/snaildock-ui) · [platform](crates/snaildock-platform) |
 | 文档编辑与预览 | [document](crates/snaildock-document) · [code](crates/snaildock-code) · [markdown](crates/snaildock-markdown) |
 | 终端与 Hook 工具 | [terminal](crates/snaildock-terminal) · [muxd](apps/snaildock-muxd) · [hook](apps/snaildock-hook) |
 | 命令行、升级与安装 | [snaildock](apps/snaildock) · [update](crates/snaildock-update) · [scripts](scripts) |

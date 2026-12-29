@@ -18,7 +18,6 @@ const MAX_APPLIER_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 const WRITE_INPUT_CHUNK_BYTES: usize = 64 * 1024;
 
 enum ApplierItem {
-    PtyOutput(Vec<u8>),
     PtyOutputSeq(Vec<u8>),
     AttachedBin(Vec<u8>),
     SessionEvent(Box<MuxEventEnvelope>),
@@ -26,9 +25,8 @@ enum ApplierItem {
 
 impl ApplierItem {
     fwd! {
-        #[inline] fn approx_bytes(&self) -> usize => match self { Self::PtyOutput(b) | Self::PtyOutputSeq(b) | Self::AttachedBin(b) => b.len(), Self::SessionEvent(_) => 512 };
+        #[inline] fn approx_bytes(&self) -> usize => match self { Self::PtyOutputSeq(b) | Self::AttachedBin(b) => b.len(), Self::SessionEvent(_) => 512 };
         fn fallback(&self) -> (Option<u64>, Option<String>) => match self {
-            Self::PtyOutput(b) => (None, decode_session_bytes(b).map(|(s, _)| s.into())),
             Self::PtyOutputSeq(b) => (None, decode_sequenced_session_bytes(b).map(|(s, _, _)| s.into())),
             Self::AttachedBin(b) => ((b.len() >= 9 && b[0] != 0).then(|| u64::from_be_bytes(b[1..9].try_into().unwrap())), None),
             Self::SessionEvent(env) => (env.req_id, None),
@@ -74,7 +72,7 @@ pub_struct! {
         protocol_version: u32, daemon_version: String, daemon_pid: u32,
         live_sessions: usize, total_sessions: usize, daemon_generation: String,
         daemon_build_id: String, exec_generation: u64, last_tx_id: Option<String>,
-        daemon_exe_sha256: Option<String>, daemon_build: Option<u64>,
+        daemon_exe_sha256: Option<String>, daemon_build: Option<u64>, daemon_code_fp: Option<String>,
     }
     #[derive(Debug, Clone)]
     pub struct MuxAttachResult {
@@ -90,8 +88,8 @@ fwd! { fn
         let (cwd, title) = (b.checkpoint.meta.cwd.clone(), b.checkpoint.meta.title.clone());
         MuxEvent::Attached {
             session_id: b.session_id, child_pid: b.child_pid, rows, cols, cwd, title,
-            exited: b.exited, exit_code: b.exit_code, seed_history_b64: None, seed_divider: None,
-            seed_scrollback_only: false, replay_b64: String::new(), used_raw_only: false,
+            exited: b.exited, exit_code: b.exit_code,
+            replay_b64: String::new(),
             modes: None, generation: b.generation, seq: b.seq, owner_claimed: b.owner_claimed,
             checkpoint: Some(Box::new(b.checkpoint)), used_binary_checkpoint: true,
         }
@@ -120,28 +118,21 @@ fwd! { fn
     #[allow(clippy::too_many_arguments)]
     fn apply_attach_replay(
         sink: &MuxSessionSink, rows: usize, cols: usize, cwd: &str, title: &str, exited: bool,
-        exit_code: i32, seed_b64: Option<&str>, seed_div: Option<&str>, seed_sb: bool,
-        replay_b64: &str, raw_only: bool, modes: Option<&MuxTerminalModes>, gen: u64, seq: u64,
+        exit_code: i32, replay_b64: &str, modes: Option<&MuxTerminalModes>, gen: u64, seq: u64,
         cp: Option<GridCheckpoint>
     ) => {
         let mut fresh = if let Some(cp) = cp {
             ScreenGrid::from_checkpoint(cp)
         } else {
             let mut g = ScreenGrid::new(rows.max(6), cols.max(20), cwd);
-            if raw_only {
-                when!(let Some(sb) = seed_b64 => { let b = b64_decode(sb); when!(!b.is_empty() => g.seed_history_ansi(&b, seed_div, seed_sb)); });
-                let raw = b64_decode(replay_b64);
-                when!(!raw.is_empty() => g.feed_bytes_no_io(&raw, false));
-            } else {
-                let snap = b64_decode(replay_b64);
-                when!(!snap.is_empty() => g.seed_history_ansi(&snap, None, false));
-                if let Some(m) = modes {
-                    (g.in_alt_screen, g.app_cursor_keys, g.bracketed_paste) = (m.in_alt_screen, m.app_cursor_keys, m.bracketed_paste);
-                    (g.mouse_tracking, g.sgr_mouse, g.alt_scroll, g.cursor_visible) = (m.mouse_tracking, m.sgr_mouse, m.alt_scroll, m.cursor_visible);
-                    g.cursor_row = m.cursor_row.min(g.rows.saturating_sub(1));
-                    g.cursor_col = m.cursor_col.min(g.cols.saturating_sub(1));
-                    g.last_visible_cursor = (g.cursor_row, g.cursor_col);
-                }
+            let snap = b64_decode(replay_b64);
+            when!(!snap.is_empty() => g.seed_history_ansi(&snap, None, false));
+            if let Some(m) = modes {
+                (g.in_alt_screen, g.app_cursor_keys, g.bracketed_paste) = (m.in_alt_screen, m.app_cursor_keys, m.bracketed_paste);
+                (g.mouse_tracking, g.sgr_mouse, g.alt_scroll, g.cursor_visible) = (m.mouse_tracking, m.sgr_mouse, m.alt_scroll, m.cursor_visible);
+                g.cursor_row = m.cursor_row.min(g.rows.saturating_sub(1));
+                g.cursor_col = m.cursor_col.min(g.cols.saturating_sub(1));
+                g.last_visible_cursor = (g.cursor_row, g.cursor_col);
             }
             g
         };
@@ -162,14 +153,12 @@ fwd! { fn
     };
     fn apply_session_event(core: &MuxCore, ev: &mut MuxEvent) => match ev {
         MuxEvent::Attached {
-            session_id: sid, rows, cols, cwd, title, exited, exit_code, seed_history_b64,
-            seed_divider, seed_scrollback_only, replay_b64, used_raw_only, modes, generation, seq,
-            checkpoint, ..
+            session_id: sid, rows, cols, cwd, title, exited, exit_code,
+            replay_b64, modes, generation, seq, checkpoint, ..
         } => {
             when!(let Some(s) = core.sink(sid) => apply_attach_replay(
                 &s, *rows as usize, *cols as usize, cwd, title, *exited, *exit_code,
-                seed_history_b64.as_deref(), seed_divider.as_deref(), *seed_scrollback_only,
-                replay_b64, *used_raw_only, modes.as_ref(), *generation, *seq, checkpoint.take().map(|b| *b),
+                replay_b64, modes.as_ref(), *generation, *seq, checkpoint.take().map(|b| *b),
             ));
         }
         MuxEvent::InputClaimed { session_id: sid, owner_claimed: oc, generation: g, seq, was_subscribed: ws, .. } => {
@@ -313,7 +302,6 @@ impl MuxClient {
             CAP_SEQUENCED_OUTPUT,
             CAP_INPUT_OWNERSHIP,
             CAP_CLAIM_INPUT,
-            CAP_HOT_EXEC_UPGRADE,
             CAP_IDEMPOTENT_WRITE_OP,
             CAP_STRICT_READONLY_ATTACH,
             CAP_TRANSFER_OWNERS,
@@ -344,6 +332,14 @@ impl MuxClient {
         if pv != MUX_PROTOCOL_VERSION {
             bail!("mux protocol mismatch: client v{MUX_PROTOCOL_VERSION} vs daemon v{pv}");
         }
+        for &req_cap in MUX_REQUIRED_CAPABILITIES {
+            if !caps.iter().any(|c| c == req_cap) {
+                bail!("muxd missing required capability '{req_cap}'");
+            }
+        }
+        if gen.trim().is_empty() {
+            bail!("muxd welcome missing daemon_generation");
+        }
         let mut info = client.daemon_info.lock();
         (
             info.connected,
@@ -353,13 +349,21 @@ impl MuxClient {
             info.exec_generation,
             info.client_id,
             info.standby_readonly,
-        ) = (true, pv, dv, pid, exec_gen, client_id, standby_readonly);
-        info.daemon_generation = if gen.is_empty() {
-            format!("pid-{pid}")
-        } else {
-            gen
-        };
-        (info.daemon_build_id, info.capabilities) = (bid, caps);
+            info.daemon_generation,
+            info.daemon_build_id,
+            info.capabilities,
+        ) = (
+            true,
+            pv,
+            dv,
+            pid,
+            exec_gen,
+            client_id,
+            standby_readonly,
+            gen,
+            bid,
+            caps,
+        );
         drop(info);
         Ok(client)
     }
@@ -376,6 +380,17 @@ impl MuxClient {
         }
         for sink in sinks.values() {
             sink.strict_readonly.store(false, Ordering::Release);
+        }
+    }
+
+    /// Fence this client read-only immediately after transferring write ownership (or when
+    /// single-writer ownership is ambiguous after an interrupted handoff, `A4`).
+    pub fn demote_to_standby_readonly(&self) {
+        self.core.standby_readonly.store(true, Ordering::Release);
+        self.daemon_info.lock().standby_readonly = true;
+        let sinks = self.core.sinks.lock();
+        for sink in sinks.values() {
+            sink.strict_readonly.store(true, Ordering::Release);
         }
     }
 
@@ -433,24 +448,10 @@ impl MuxClient {
             ret!(self.is_standby_readonly());
             let _ = self.rpc(MuxRequest::ShutdownIfIdle, Duration::from_secs(2));
         };
-        pub fn hot_exec_upgrade(&self, binary_path: &Path, expected_version: Option<&str>) -> Result<(u32, usize)> => self.hot_exec_upgrade_with_tx(binary_path, expected_version, None, None);
-        pub fn hot_exec_upgrade_with_tx(&self, binary_path: &Path, expected_version: Option<&str>, tx_id: Option<&str>, expected_exec_generation: Option<u64>) -> Result<(u32, usize)> => rpc_expect(
-            self.rpc(MuxRequest::HotExecUpgrade {
-                binary_path: binary_path.to_string_lossy().into_owned(),
-                expected_version: expected_version.map(str::to_string),
-                tx_id: tx_id.map(str::to_string),
-                expected_exec_generation,
-            }, Duration::from_secs(10))?,
-            "muxd hot_exec_upgrade failed: ",
-            |e| match e {
-                MuxEvent::HotExecScheduled { pid, session_count, .. } => Ok((pid, session_count)),
-                other => Err(Box::new(other)),
-            },
-        );
         fn send_ff(&self, req: MuxRequest) => { ret!(!self.is_connected()); let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed); when!(let Ok(p) = serde_json::to_vec(&MuxRequestEnvelope { req_id, req }) => { let _ = self.enqueue_outbound(FRAME_TAG_REQUEST_JSON, p); }); };
         pub(crate) fn attach_existing_with_options(&self, sid: &str, claim: bool, cp: bool, sink: Arc<MuxSessionSink>) -> Result<MuxAttachResult> => self.attach_existing_with_timeout(sid, claim, cp, sink, Duration::from_secs(10));
         pub fn ping(&self) -> Result<(String, u32, usize, usize)> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { daemon_version, daemon_pid, live_sessions, total_sessions, .. } => Ok((daemon_version, daemon_pid, live_sessions, total_sessions)), other => Err(Box::new(other)) });
-        pub fn ping_detailed(&self) -> Result<MuxPingDetails> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id, daemon_exe_sha256, daemon_build } => Ok(MuxPingDetails { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id, daemon_exe_sha256, daemon_build }), other => Err(Box::new(other)) });
+        pub fn ping_detailed(&self) -> Result<MuxPingDetails> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id, daemon_exe_sha256, daemon_build, daemon_code_fp } => Ok(MuxPingDetails { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id, daemon_exe_sha256, daemon_build, daemon_code_fp }), other => Err(Box::new(other)) });
         pub fn list_sessions(&self) -> Result<Vec<MuxSessionSummary>> => rpc_expect(self.rpc(MuxRequest::ListSessions, Duration::from_secs(5))?, "", |e| match e { MuxEvent::SessionList { sessions } => Ok(sessions), other => Err(Box::new(other)) });
         pub fn claim_input(&self, session_id: &str, timeout: Duration) -> Result<MuxClaimInputOutcome> => {
             if self.is_standby_readonly() {
@@ -466,7 +467,7 @@ impl MuxClient {
             allow_recovery_reclaim: bool,
             timeout: Duration
         ) -> Result<MuxTransferOutcome> => {
-            if self.is_standby_readonly() {
+            if self.is_standby_readonly() && !allow_recovery_reclaim {
                 bail!("muxd transfer_owners forbidden on standby read-only client");
             }
             let out = rpc_expect(
@@ -661,9 +662,6 @@ fn writer_loop(stream: UnixStream, core: Arc<MuxCore>) {
 
 fn apply_applier_item(core: &MuxCore, item: ApplierItem, fallback_req: Option<u64>) {
     match item {
-        ApplierItem::PtyOutput(buf) => {
-            when!(let Some((sid, b)) = decode_session_bytes(&buf) => when!(let Some(s) = core.sink(sid) => apply_output_bytes(&s, b)));
-        }
         ApplierItem::PtyOutputSeq(buf) => {
             let Some((sid, seq, b)) = decode_sequenced_session_bytes(&buf) else {
                 return;
@@ -775,7 +773,6 @@ fn reader_loop(read_stream: UnixStream, core: Arc<MuxCore>) {
     );
     while let Ok(Some(tag)) = read_frame_into(&mut rdr, &mut pay) {
         let item = match tag {
-            FRAME_TAG_PTY_OUTPUT => Some(ApplierItem::PtyOutput(std::mem::take(&mut pay))),
             FRAME_TAG_PTY_OUTPUT_SEQ => Some(ApplierItem::PtyOutputSeq(std::mem::take(&mut pay))),
             FRAME_TAG_ATTACHED_BIN => Some(ApplierItem::AttachedBin(std::mem::take(&mut pay))),
             FRAME_TAG_EVENT_JSON => serde_json::from_slice::<MuxEventEnvelope>(&pay)
@@ -811,8 +808,8 @@ mod tests {
     fwd! { fn
         fn send_ev(w: &mut UnixStream, req_id: Option<u64>, event: MuxEvent) => { let raw = serde_json::to_vec(&MuxEventEnvelope { req_id, event }).unwrap(); write_frame_no_flush(w, FRAME_TAG_EVENT_JSON, &raw).unwrap(); let _ = w.flush(); };
         fn read_req(r: &mut UnixStream) -> Option<MuxRequestEnvelope> => { let mut b = Vec::new(); (read_frame_into(r, &mut b).ok()?? == FRAME_TAG_REQUEST_JSON).then(|| serde_json::from_slice(&b).ok()).flatten() };
-        fn welcome(pv: u32, pid: u32, bid: &str, caps: &[&str]) -> MuxEvent => MuxEvent::Welcome { protocol_version: pv, daemon_version: "0.1.0".into(), daemon_pid: pid, exec_generation: 0, sessions: vec![], daemon_generation: String::new(), daemon_build_id: bid.into(), capabilities: caps.iter().map(|s| (*s).into()).collect(), last_tx_id: None, client_id: 1 };
-        fn mk_att(sid: String, cp: GridCheckpoint) -> MuxEvent => MuxEvent::Attached { session_id: sid, child_pid: 11, rows: 10, cols: 40, cwd: "/tmp".into(), title: "T2".into(), exited: false, exit_code: 0, seed_history_b64: None, seed_divider: None, seed_scrollback_only: false, replay_b64: String::new(), used_raw_only: false, modes: None, generation: 1, seq: 2, owner_claimed: false, checkpoint: Some(Box::new(cp)), used_binary_checkpoint: false };
+        fn welcome(pv: u32, pid: u32, bid: &str, caps: &[&str]) -> MuxEvent => MuxEvent::Welcome { protocol_version: pv, daemon_version: "0.1.0".into(), daemon_pid: pid, exec_generation: 0, sessions: vec![], daemon_generation: format!("mux-{pid}"), daemon_build_id: bid.into(), capabilities: caps.iter().map(|s| (*s).into()).collect(), last_tx_id: None, client_id: 1 };
+        fn mk_att(sid: String, cp: GridCheckpoint) -> MuxEvent => MuxEvent::Attached { session_id: sid, child_pid: 11, rows: 10, cols: 40, cwd: "/tmp".into(), title: "T2".into(), exited: false, exit_code: 0, replay_b64: String::new(), modes: None, generation: 1, seq: 2, owner_claimed: false, checkpoint: Some(Box::new(cp)), used_binary_checkpoint: false };
         fn mk_claim(sid: String) -> MuxEvent => MuxEvent::InputClaimed { session_id: sid, owner_claimed: true, generation: 1, seq: 5, was_subscribed: true, rows: 10, cols: 40 };
         fn mk_resync(sid: &str) -> MuxEvent => MuxEvent::ResyncRequired { session_id: sid.into(), current_seq: 9, reason: "overflow".into() };
         fn mk_exit(sid: &str, code: i32) -> MuxEvent => MuxEvent::Exited { session_id: sid.into(), exit_code: code };
@@ -821,7 +818,7 @@ mod tests {
             g.feed_bytes(b"BIN_OK\r\n", -1);
             let bin = g.encode_binary_attached_frame(Some(req_id), sid, 10, false, 0, 1, 1, true, 50).unwrap();
             write_frame_no_flush(s, FRAME_TAG_ATTACHED_BIN, &bin).unwrap();
-            write_frame_no_flush(s, FRAME_TAG_PTY_OUTPUT, &encode_session_bytes(sid, b"LEG_OUT\r\n")).unwrap();
+            write_frame_no_flush(s, FRAME_TAG_PTY_OUTPUT_SEQ, &encode_sequenced_session_bytes(sid, 2, b"SEQ_OUT\r\n")).unwrap();
             write_frame_no_flush(s, FRAME_TAG_PTY_OUTPUT_SEQ, &encode_sequenced_session_bytes(sid, 5, b"GAP")).unwrap();
             let _ = s.flush();
         };
@@ -842,19 +839,20 @@ mod tests {
         let sock_bad = dir.join("bad.sock");
         let l_bad = UnixListener::bind(&sock_bad).unwrap();
         let t_bad = std::thread::spawn(move || {
-            for idx in 0..2 {
+            for idx in 0..3 {
                 let (mut s, _) = l_bad.accept().unwrap();
                 let req = read_req(&mut s).unwrap();
-                let ev = if idx == 0 {
-                    welcome(99, 1, "", &[])
-                } else {
-                    mux_err("hello", "denied")
+                let ev = match idx {
+                    0 => welcome(99, 1, "", MUX_REQUIRED_CAPABILITIES),
+                    1 => welcome(MUX_PROTOCOL_VERSION, 1, "", &[CAP_SEQUENCED_OUTPUT]),
+                    _ => mux_err("hello", "denied"),
                 };
                 send_ev(&mut s, Some(req.req_id), ev);
             }
         });
         assert!(
             MuxClient::connect(&sock_bad, "0.1").is_err()
+                && MuxClient::connect(&sock_bad, "0.1").is_err()
                 && MuxClient::connect(&sock_bad, "0.1").is_err()
         );
         t_bad.join().unwrap();
@@ -864,7 +862,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let hello = read_req(&mut s).unwrap();
-            let caps = [CAP_CLAIM_INPUT, CAP_SEQUENCED_OUTPUT, CAP_BINARY_CHECKPOINT];
+            let mut caps = MUX_REQUIRED_CAPABILITIES.to_vec();
+            caps.push(CAP_BINARY_CHECKPOINT);
             send_ev(
                 &mut s,
                 Some(hello.req_id),
@@ -884,34 +883,7 @@ mod tests {
                             mk_att(session_id, g.to_checkpoint(50)),
                         );
                     }
-                    MuxRequest::Attach { session_id, .. } if session_id == "s-legacy-raw" => {
-                        send_ev(
-                            &mut s,
-                            Some(env.req_id),
-                            MuxEvent::Attached {
-                                session_id,
-                                child_pid: 12,
-                                rows: 10,
-                                cols: 40,
-                                cwd: "/tmp".into(),
-                                title: "LegacyRaw".into(),
-                                exited: false,
-                                exit_code: 0,
-                                seed_history_b64: Some(b64_encode(b"SEED_OK\r\n")),
-                                seed_divider: None,
-                                seed_scrollback_only: false,
-                                replay_b64: b64_encode(b"RAW_OK\r\n"),
-                                used_raw_only: true,
-                                modes: None,
-                                generation: 1,
-                                seq: 3,
-                                owner_claimed: true,
-                                checkpoint: None,
-                                used_binary_checkpoint: false,
-                            },
-                        );
-                    }
-                    MuxRequest::Attach { session_id, .. } if session_id == "s-legacy-ansi" => {
+                    MuxRequest::Attach { session_id, .. } if session_id == "s-ansi" => {
                         let modes = MuxTerminalModes {
                             app_cursor_keys: true,
                             bracketed_paste: true,
@@ -926,14 +898,10 @@ mod tests {
                                 rows: 10,
                                 cols: 40,
                                 cwd: "/tmp".into(),
-                                title: "LegacyAnsi".into(),
+                                title: "AnsiAttach".into(),
                                 exited: false,
                                 exit_code: 0,
-                                seed_history_b64: None,
-                                seed_divider: None,
-                                seed_scrollback_only: false,
                                 replay_b64: b64_encode(b"ANSI_OK\r\n"),
-                                used_raw_only: false,
                                 modes: Some(modes),
                                 generation: 1,
                                 seq: 4,
@@ -971,7 +939,7 @@ mod tests {
 
         let client = MuxClient::connect(&sock, "0.1.0").unwrap();
         assert_eq!(client.socket_path(), sock.as_path());
-        assert_eq!(client.status().daemon_generation, "pid-4242");
+        assert_eq!(client.status().daemon_generation, "mux-4242");
         let att = |id: &str, cl: bool| {
             PtyTerminal::attach_via_mux_with_options(client.clone(), id, cl, true, None)
         };
@@ -981,15 +949,9 @@ mod tests {
         let lines = p_bin.snapshot().plain_lines;
         assert!(
             lines.iter().any(|l| l.contains("BIN_OK"))
-                && lines.iter().any(|l| l.contains("LEG_OUT"))
+                && lines.iter().any(|l| l.contains("SEQ_OUT"))
         );
-        let p_raw = att("s-legacy-raw", true).unwrap();
-        let raw_lines = p_raw.snapshot().plain_lines;
-        assert!(
-            raw_lines.iter().any(|l| l.contains("SEED_OK"))
-                && raw_lines.iter().any(|l| l.contains("RAW_OK"))
-        );
-        let p_ansi = att("s-legacy-ansi", true).unwrap();
+        let p_ansi = att("s-ansi", true).unwrap();
         assert!(
             p_ansi
                 .snapshot()

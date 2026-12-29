@@ -1,13 +1,10 @@
 pub mod daemon;
 pub mod fd_passing;
-pub mod mach_surface;
 pub mod trust;
 pub use daemon::*;
 pub use fd_passing::{
-    atomic_swap_paths_apfs, read_surface_frame, recv_fds_with_payload, send_fds_with_payload,
-    write_surface_frame, MAX_SCM_RIGHTS_FDS,
+    atomic_swap_paths_apfs, recv_fds_with_payload, send_fds_with_payload, MAX_SCM_RIGHTS_FDS,
 };
-pub use mach_surface::*;
 pub use trust::*;
 
 use std::{
@@ -130,11 +127,6 @@ pub fn mux_socket_path() -> PathBuf {
             "snaildock-muxd-v{MUX_DEFAULT_PROTOCOL_VERSION}.sock"
         ))
     })
-}
-
-pub fn cored_socket_path() -> PathBuf {
-    env_path(&["SNAILDOCK_CORED_SOCK"])
-        .unwrap_or_else(|| app_data_dir().join("snaildock-cored-v1.sock"))
 }
 
 pub fn shell_control_socket_path() -> PathBuf {
@@ -265,13 +257,7 @@ pub fn try_locate_workspace_binary_with(
         norm_profile_dir
     };
 
-    let mut cand = candidate_dir.join(name);
-    if !is_executable_regular_file(&cand) && name == "snaildock-cored" {
-        let ex_cand = candidate_dir.join("examples").join(name);
-        if is_executable_regular_file(&ex_cand) {
-            cand = ex_cand;
-        }
-    }
+    let cand = candidate_dir.join(name);
     ensure! {
         is_executable_regular_file(&cand) =>
         "compiled workspace binary '{name}' not found at {} (current_exe={}); pre-build `-p {name}` in the active CARGO_TARGET_DIR/profile first",
@@ -1130,7 +1116,7 @@ mod tests {
         // 2. Cargo 1.100+ `<target>/debug/build/<pkg>/<hash>/out/<test_exe>` layout
         //    even when `<target>/debug/build/snaildock` exists as a directory!
         let t2 = root.join("t-build-out");
-        let exe2 = t2.join("debug/build/snaildock-shell/cb25745327cece2a/out/r10-cb257453");
+        let exe2 = t2.join("debug/build/snaildock-update/cb25745327cece2a/out/r10-cb257453");
         let bin2 = t2.join("debug/snaildock");
         fs::create_dir_all(t2.join("debug/build/snaildock/deadbeef/out")).unwrap();
         mk_exec(&exe2);
@@ -1174,11 +1160,11 @@ mod tests {
         );
 
         // 5. Explicit JSON/driver override succeeds when executable and fails closed when missing.
-        let custom = root.join("custom-driver/snaildock-cored");
+        let custom = root.join("custom-driver/snaildock-hook");
         mk_exec(&custom);
         assert_eq!(
             try_locate_workspace_binary_with(
-                "snaildock-cored",
+                "snaildock-hook",
                 &exe2,
                 Some(&custom),
                 Some(&t4_empty),
@@ -1188,7 +1174,7 @@ mod tests {
             custom
         );
         assert!(try_locate_workspace_binary_with(
-            "snaildock-cored",
+            "snaildock-hook",
             &exe2,
             Some(&root.join("missing-bin")),
             Some(&t2),

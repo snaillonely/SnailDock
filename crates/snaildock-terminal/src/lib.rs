@@ -81,10 +81,10 @@ pub use crate::mux_protocol::{
     GridCheckpoint, MuxEvent, MuxEventEnvelope, MuxOwnerTransferItem, MuxRequest,
     MuxRequestEnvelope, MuxSessionOwnerStatus, MuxSessionSummary, MuxTerminalModes,
     MuxTransferredSession, ParseStateSnapshot, SavedCursorSnapshot, CAP_BINARY_CHECKPOINT,
-    CAP_CLAIM_INPUT, CAP_GRID_CHECKPOINT, CAP_HOT_EXEC_UPGRADE, CAP_IDEMPOTENT_WRITE_OP,
-    CAP_INPUT_OWNERSHIP, CAP_SEQUENCED_OUTPUT, CAP_STRICT_READONLY_ATTACH, CAP_TRANSFER_OWNERS,
-    FRAME_TAG_ATTACHED_BIN, FRAME_TAG_EVENT_JSON, FRAME_TAG_PTY_OUTPUT, FRAME_TAG_PTY_OUTPUT_SEQ,
-    FRAME_TAG_REQUEST_JSON, FRAME_TAG_WRITE_INPUT, MUX_PROTOCOL_VERSION,
+    CAP_CLAIM_INPUT, CAP_GRID_CHECKPOINT, CAP_IDEMPOTENT_WRITE_OP, CAP_INPUT_OWNERSHIP,
+    CAP_SEQUENCED_OUTPUT, CAP_STRICT_READONLY_ATTACH, CAP_TRANSFER_OWNERS, FRAME_TAG_ATTACHED_BIN,
+    FRAME_TAG_EVENT_JSON, FRAME_TAG_PTY_OUTPUT_SEQ, FRAME_TAG_REQUEST_JSON, FRAME_TAG_WRITE_INPUT,
+    MUX_PROTOCOL_VERSION, MUX_REQUIRED_CAPABILITIES,
 };
 pub use crate::pty::{spawn_posix_pty, write_pty_fd_bounded, PtyInputWriter, PtyTerminal};
 pub use crate::types::{
@@ -429,11 +429,11 @@ mod tests {
 
             assert!(write_frame_no_flush(&mut Vec::new(), 1, &vec![0u8; MAX_FRAME_LEN + 1]).is_err());
             let mut wire = Vec::new();
-            write_frame_no_flush(&mut wire, FRAME_TAG_PTY_OUTPUT, &encode_session_bytes("s1", b"ok")).unwrap();
+            write_frame_no_flush(&mut wire, FRAME_TAG_WRITE_INPUT, &encode_session_bytes("s1", b"ok")).unwrap();
             write_frame_no_flush(&mut wire, FRAME_TAG_PTY_OUTPUT_SEQ, &encode_sequenced_session_bytes("s2", 77, b"seq")).unwrap();
 
             let (mut rdr, mut pay) = (SlowRdr(&wire, 0, false), Vec::with_capacity(1024 * 1024));
-            eq(read_frame_into(&mut rdr, &mut pay).unwrap(), Some(FRAME_TAG_PTY_OUTPUT));
+            eq(read_frame_into(&mut rdr, &mut pay).unwrap(), Some(FRAME_TAG_WRITE_INPUT));
             assert!(pay.capacity() <= 64 * 1024);
             eq(decode_session_bytes(&pay).unwrap(), ("s1", b"ok".as_slice()));
             eq(read_frame_into(&mut rdr, &mut pay).unwrap(), Some(FRAME_TAG_PTY_OUTPUT_SEQ));

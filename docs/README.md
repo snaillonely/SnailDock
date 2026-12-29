@@ -18,4 +18,6 @@ SnailDock 是面向 Apple Silicon Mac 的编程工作台。你可以在一个项
 | --- | --- |
 | 本地构建和运行独立的开发实例 | [从源码构建](../README.md#从源码构建) |
 | 窗口、渲染、终端和后台服务如何协作 | [系统架构](architecture.md) |
+| 如何移除旧架构并统一双进程升级路径 | [App + muxd 瘦身计划](app-muxd-refactor-plan.md) |
+| 重构前的代码依赖和风险定位 | [热更新兼容代码审计](update-compatibility-audit.md) |
 | 签名、公证、自动化检查与发布前验证 | [安全与发布](release.md) |

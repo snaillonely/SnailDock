@@ -151,19 +151,6 @@ impl Application {
         ))
     }
 
-    /// Build a Dock-free macOS UI Worker app rendering directly into cross-process `IOSurface`s
-    /// owned by an external Immortal Window Shell via [`crate::remote_surface::RemoteSurfaceBridge`].
-    #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
-    pub fn with_remote_surface(
-        bridge: Arc<dyn crate::remote_surface::RemoteSurfaceBridge>,
-    ) -> Self {
-        Self(App::new_app(
-            crate::platform::remote_surface_platform(bridge),
-            Arc::new(()),
-            Arc::new(NullHttpClient),
-        ))
-    }
-
     /// Assign
     pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
         let mut context_lock = self.0.borrow_mut();

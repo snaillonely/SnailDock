@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{
     decode_hex_32, encode_hex_lower, parse_json_strict_no_duplicate_keys, parse_release_envelope,
     EnvelopeSignature, ReleaseChannel, ReleaseEnvelope, ReleaseId, ReleasePayload,
-    DEV_BUNDLE_ID, ENVELOPE_FORMAT_V1, MAX_ENVELOPE_BYTES, RELEASE_SIGNING_DOMAIN_V1,
+    DEV_BUNDLE_ID, ENVELOPE_FORMAT_V2, MAX_ENVELOPE_BYTES, RELEASE_SIGNING_DOMAIN_V2,
     STABLE_BUNDLE_ID,
 };
 use crate::errors::{ErrorStage, UpdateError, UpdateErrorCode, UpdateResult};
@@ -323,10 +323,10 @@ pub fn check_high_water_monotonic(
     Ok(())
 }
 
-/// Build the domain-separated message signed by Ed25519: `SnailDock.Release.v1\0 || raw_payload`.
+/// Build the domain-separated message signed by Ed25519: `SnailDock.Release.v2\0 || raw_payload`.
 pub fn build_signing_input(raw_payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RELEASE_SIGNING_DOMAIN_V1.len() + raw_payload.len());
-    out.extend_from_slice(RELEASE_SIGNING_DOMAIN_V1);
+    let mut out = Vec::with_capacity(RELEASE_SIGNING_DOMAIN_V2.len() + raw_payload.len());
+    out.extend_from_slice(RELEASE_SIGNING_DOMAIN_V2);
     out.extend_from_slice(raw_payload);
     out
 }
@@ -421,7 +421,7 @@ pub fn sign_release_payload(
     let msg = build_signing_input(&raw_payload);
     let sig = kp.sign(&msg);
     let envelope = ReleaseEnvelope {
-        format: ENVELOPE_FORMAT_V1.to_string(),
+        format: ENVELOPE_FORMAT_V2.to_string(),
         payload_b64: base64::engine::general_purpose::STANDARD.encode(&raw_payload),
         signature: EnvelopeSignature {
             key_id: key_id.to_string(),

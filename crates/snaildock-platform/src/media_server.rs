@@ -5,13 +5,12 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use snaildock_domain::{CoredRequest, CoredResponse, SerializedMediaGrant};
+use snaildock_domain::SerializedMediaGrant;
 pub use snaildock_domain::{MediaViewerMode, PreviewThemeColors};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
@@ -72,7 +71,6 @@ pub struct LocalMediaServer {
 }
 
 static SERVER_INSTANCE: OnceLock<LocalMediaServer> = OnceLock::new();
-static CORED_GENERATION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MEDIA_STANDBY_DEFERRED: AtomicBool = AtomicBool::new(false);
 
 /// Defer automatic loopback listener binding on `LocalMediaServer` while Standby App B warms up
@@ -83,30 +81,6 @@ pub fn set_media_server_standby_deferred(deferred: bool) {
 
 pub fn is_media_server_standby_deferred() -> bool {
     MEDIA_STANDBY_DEFERRED.load(Ordering::Acquire)
-}
-
-/// Configure the active Tier 3b `cored` fencing generation used by the transparent media proxy.
-pub fn set_media_proxy_generation_id(generation_id: u64) {
-    CORED_GENERATION_ID.store(generation_id, Ordering::Release);
-}
-
-fn cored_proxy_socket_if_explicit() -> Option<PathBuf> {
-    let raw = std::env::var("SNAILDOCK_CORED_SOCK").ok()?;
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-}
-
-fn send_cored_media_rpc(sock: &Path, req: &CoredRequest) -> Option<CoredResponse> {
-    let mut s = UnixStream::connect(sock).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut b = serde_json::to_vec(req).ok()?;
-    b.push(b'\n');
-    s.write_all(&b).ok()?;
-    s.flush().ok()?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line).ok()?;
-    serde_json::from_str(line.trim()).ok()
 }
 
 fn make_nonblocking_pipe() -> (RawFd, RawFd) {
@@ -578,20 +552,6 @@ impl LocalMediaServer {
     }
 
     pub fn release_window(window: u64) {
-        if let Some(sock) = cored_proxy_socket_if_explicit() {
-            let gen_id = CORED_GENERATION_ID.load(Ordering::Acquire);
-            if send_cored_media_rpc(
-                &sock,
-                &CoredRequest::ReleaseMediaWindow {
-                    generation_id: gen_id,
-                    window_id: window,
-                },
-            )
-            .is_some()
-            {
-                return;
-            }
-        }
         if let Some(inst) = SERVER_INSTANCE.get() {
             let g = inst.slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref s) = *g {
@@ -608,21 +568,6 @@ impl LocalMediaServer {
         mode: MediaViewerMode,
         colors: PreviewThemeColors,
     ) -> String {
-        if let Some(sock) = cored_proxy_socket_if_explicit() {
-            let gen_id = CORED_GENERATION_ID.load(Ordering::Acquire);
-            let req = CoredRequest::GrantMediaPreview {
-                generation_id: gen_id,
-                window_id: window,
-                project_root: project_root.map(|p| p.to_string_lossy().into_owned()),
-                file_path: file_path.to_string_lossy().into_owned(),
-                mode,
-                colors,
-            };
-            if let Some(CoredResponse::MediaGranted { url, .. }) = send_cored_media_rpc(&sock, &req)
-            {
-                return url;
-            }
-        }
         let Some(srv) = self.ensure_started() else {
             return String::new();
         };

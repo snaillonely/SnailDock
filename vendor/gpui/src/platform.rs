@@ -95,16 +95,6 @@ pub(crate) fn current_platform(headless: bool) -> Rc<dyn Platform> {
     Rc::new(MacPlatform::new(headless))
 }
 
-#[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
-pub(crate) fn remote_surface_platform(
-    bridge: Arc<dyn mac::remote_surface::RemoteSurfaceBridge>,
-) -> Rc<dyn Platform> {
-    Rc::new(mac::remote_surface::RemoteMacPlatform::new(bridge))
-}
-
-#[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
-pub use mac::remote_surface;
-
 #[cfg(target_os = "macos")]
 pub use mac::{
     MacosQueuedInputItem, drain_macos_frozen_inputs, force_render_all_macos_windows_synchronously,

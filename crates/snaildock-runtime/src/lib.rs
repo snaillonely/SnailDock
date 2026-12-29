@@ -1,8 +1,6 @@
-pub mod cored_client;
 mod ctl_runtime;
 mod git_files;
 mod handoff;
-pub mod isolated_rehearsal;
 pub mod orchestration;
 mod pty_signals;
 mod session;
@@ -11,11 +9,6 @@ mod tests;
 mod tick;
 pub mod worktree;
 
-pub use cored_client::{
-    active_cored_client, configure_tier2_worker_mode, drain_cored_hooks_since_last,
-    enter_tier2_standby_mode, is_tier2_shadow_readonly, promote_tier2_worker_generation,
-    CoredClient, CoredPingDetails,
-};
 pub use ctl_runtime::{PrApproveBgJob, PrApproveBgOutcome, PrApproveCleanupTask};
 pub use git_files::{
     attribute_review_git_changes, build_review_send_back_prompt, classify_file, classify_file_kind,
@@ -739,9 +732,6 @@ pub fn shutdown_all_sessions_and_muxd() {
     if let Some(c) = client {
         c.shutdown_if_idle();
     }
-    if let Some(cored) = active_cored_client() {
-        let _ = cored.shutdown();
-    }
 }
 
 /// Snapshot the running runtime's `muxd` `client_id` and per-session output sequence numbers
@@ -879,67 +869,140 @@ pub fn abort_quiesce_and_resume_runtime() {
     snaildock_platform::LocalMediaServer::resume_after_aborted_handoff();
 }
 
-/// Atomically transfer `muxd` write ownership from Old App A to Standby App B (`target_client_id`).
+/// Atomically transfer `muxd` write ownership from Old App A to Standby App B (`target_client_id`)
+/// and immediately fence Old App A's `MuxClient` read-only (`A4`).
 pub fn transfer_mux_owners_from_active(
     tx_id: &str,
     target_client_id: u64,
     sessions: &[MuxOwnerTransferItem],
     timeout: Duration,
 ) -> Result<Vec<MuxTransferredSession>> {
-    if sessions.is_empty() || target_client_id == 0 {
-        return Ok(Vec::new());
-    }
     let client = runtime_hub()
         .lock()
         .mux_client
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("active runtime has no muxd connection"))?;
+        .clone();
+    if sessions.is_empty() || target_client_id == 0 {
+        if let Some(ref c) = client {
+            c.demote_to_standby_readonly();
+        }
+        return Ok(Vec::new());
+    }
+    let client = client.ok_or_else(|| anyhow::anyhow!("active runtime has no muxd connection"))?;
     let res = client.transfer_owners(tx_id, target_client_id, sessions.to_vec(), false, timeout)?;
+    client.demote_to_standby_readonly();
     Ok(res.sessions)
 }
 
-/// Authorized recovery reclaim on Old App A if `muxd` ownership was transferred to Candidate App B
-/// (`transferred`), B crashed BEFORE `Committed`, and B's connection is confirmed gone.
-pub fn reclaim_mux_owners_after_candidate_crash(
+/// Query real `muxd` ownership & generation by transaction, reclaim write ownership at a new
+/// generation after Candidate App B fails, and verify the new ownership via `query_transfer`
+/// before unfencing Old App A (`A4`).
+pub fn query_and_reclaim_mux_owners_verified(
     tx_id: &str,
-    transferred: &[MuxTransferredSession],
+    session_ids: &[String],
     timeout: Duration,
 ) -> Result<()> {
-    if transferred.is_empty() {
+    if std::env::var("SNAILDOCK_RELAY_FAULT_POINT")
+        .ok()
+        .as_deref()
+        == Some("reclaim_query_fail_ambiguous")
+    {
+        anyhow::bail!("injected ambiguous muxd ownership fault during reclaim");
+    }
+    let client = runtime_hub().lock().mux_client.clone();
+    if session_ids.is_empty() {
+        if let Some(ref c) = client {
+            c.promote_from_standby_readonly(&[]);
+        }
         return Ok(());
     }
-    let client = runtime_hub()
-        .lock()
-        .mux_client
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("active runtime has no muxd connection for reclaim"))?;
+    let client =
+        client.ok_or_else(|| anyhow::anyhow!("active runtime has no muxd connection for reclaim"))?;
     let my_cid = client.client_id();
-    let items: Vec<MuxOwnerTransferItem> = transferred
-        .iter()
-        .filter(|t| !t.exited)
-        .map(|t| MuxOwnerTransferItem {
-            session_id: t.session_id.clone(),
-            expected_generation: t.generation,
-        })
-        .collect();
-    if items.is_empty() {
-        return Ok(());
+    if my_cid == 0 {
+        anyhow::bail!("cannot reclaim muxd ownership with client_id == 0");
     }
+
     let reclaim_tx = format!("{tx_id}:recovery-reclaim");
-    let dl = Instant::now() + Duration::from_millis(300);
+    let dl = Instant::now() + Duration::from_millis(450);
     loop {
-        match client.transfer_owners(&reclaim_tx, my_cid, items.clone(), true, timeout) {
-            Ok(res) => {
-                client.promote_from_standby_readonly(&res.sessions);
+        let queried = match client.query_transfer(tx_id, session_ids.to_vec(), timeout) {
+            Ok(q) => q,
+            Err(e) if Instant::now() < dl => {
+                std::thread::sleep(Duration::from_millis(12));
+                let _ = e;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let mut need_reclaim = Vec::new();
+        let mut already_mine = Vec::new();
+        for st in &queried.sessions {
+            if st.exited {
+                continue;
+            }
+            if st.owner_client_id == Some(my_cid) {
+                already_mine.push(MuxTransferredSession {
+                    session_id: st.session_id.clone(),
+                    generation: st.generation,
+                    seq: st.seq,
+                    exited: false,
+                });
+            } else {
+                need_reclaim.push(MuxOwnerTransferItem {
+                    session_id: st.session_id.clone(),
+                    expected_generation: st.generation,
+                });
+            }
+        }
+
+        if need_reclaim.is_empty() {
+            client.promote_from_standby_readonly(&already_mine);
+            return Ok(());
+        }
+
+        match client.transfer_owners(&reclaim_tx, my_cid, need_reclaim, true, timeout) {
+            Ok(transferred) => {
+                let verify = client.query_transfer(&reclaim_tx, session_ids.to_vec(), timeout)?;
+                let all_confirmed = verify
+                    .sessions
+                    .iter()
+                    .all(|s| s.exited || s.owner_client_id == Some(my_cid));
+                if !all_confirmed {
+                    if Instant::now() < dl {
+                        std::thread::sleep(Duration::from_millis(12));
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "muxd ownership verification after reclaim did not confirm sole ownership for client {my_cid}"
+                    );
+                }
+                let mut combined = already_mine;
+                combined.extend(transferred.sessions);
+                client.promote_from_standby_readonly(&combined);
                 return Ok(());
             }
             Err(e) if Instant::now() < dl => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(12));
                 let _ = e;
             }
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Keep Old App A strictly fenced in read-only mode (both SQLite/JSON storage and `MuxClient`)
+/// whenever write ownership cannot be unambiguously reclaimed (`A4`).
+pub fn fence_runtime_readonly_on_ambiguous_ownership() {
+    snaildock_storage::set_storage_standby_readonly(true);
+    if let Some(ref c) = runtime_hub().lock().mux_client {
+        c.demote_to_standby_readonly();
+    }
+}
+
+/// Attach or clear `mux_client` in the runtime hub for isolated integration tests (`A4`).
+pub fn set_active_mux_client_for_tests(client: Option<Arc<MuxClient>>) {
+    runtime_hub().lock().mux_client = client;
 }
 
 /// Stop Old App A's socket acceptors after `Committed` WITHOUT unlinking bound socket files.
@@ -1479,8 +1542,7 @@ impl SnailDockCoordinator {
         let (orch_init, orch_warn) = st.load_orchestration_runs_checked();
         let wait_hub = Arc::new(OrchestrationWaitHub::new(orch_init.clone()));
         let ids = CtlIdentityRegistry::load_or_new(st.data_dir().join("ctl_identities.json"));
-        let use_cored = active_cored_client().is_some();
-        let hook_ipc = if use_cored || standby {
+        let hook_ipc = if standby {
             None
         } else {
             if let Ok(offline_hooks) = snaildock_sys::drain_offline_hook_envelopes(&hook_socket_path())
@@ -1581,7 +1643,7 @@ impl SnailDockCoordinator {
                 .collect();
             c.ctl_identities.prune_to_sessions(&keep);
         }
-        let ctl_ipc = if use_cored || standby {
+        let ctl_ipc = if standby {
             None
         } else {
             start_ctl_ipc_server(
@@ -2368,8 +2430,7 @@ impl SnailDockCoordinator {
     }
 
     pub fn persist_workspace(&self) {
-        if is_tier2_shadow_readonly()
-            || is_standby_relay_mode()
+        if is_standby_relay_mode()
             || is_runtime_handed_off_skip_quit_save()
             || snaildock_storage::is_storage_standby_readonly()
         {
@@ -2381,13 +2442,7 @@ impl SnailDockCoordinator {
             &self.sessions,
             self.active_session_id.clone(),
         );
-        if let Some(cored) = active_cored_client() {
-            if let Ok(json) = serde_json::to_string_pretty(&st) {
-                let _ = cored.persist_workspace(json);
-            }
-        } else {
-            self.storage.enqueue_save_workspace_state(st);
-        }
+        self.storage.enqueue_save_workspace_state(st);
         self.sync_workspace_to_hub();
     }
 
@@ -2436,34 +2491,24 @@ impl SnailDockCoordinator {
     }
 
     pub fn save_settings(&mut self) {
-        if is_tier2_shadow_readonly()
-            || is_standby_relay_mode()
+        if is_standby_relay_mode()
             || is_runtime_handed_off_skip_quit_save()
             || snaildock_storage::is_storage_standby_readonly()
         {
             return;
         }
-        if let Some(cored) = active_cored_client() {
-            let _ = cored.save_settings(self.settings.clone());
-        } else {
-            self.storage.enqueue_save_settings(self.settings.clone());
-        }
+        self.storage.enqueue_save_settings(self.settings.clone());
         self.sync_settings_to_hub();
     }
     pub fn save_settings_sync(&mut self) {
-        if is_tier2_shadow_readonly()
-            || is_standby_relay_mode()
+        if is_standby_relay_mode()
             || is_runtime_handed_off_skip_quit_save()
             || snaildock_storage::is_storage_standby_readonly()
         {
             return;
         }
-        if let Some(cored) = active_cored_client() {
-            let _ = cored.save_settings(self.settings.clone());
-        } else {
-            self.storage.flush_async_writes();
-            let _ = self.storage.save_settings(&self.settings);
-        }
+        self.storage.flush_async_writes();
+        let _ = self.storage.save_settings(&self.settings);
         self.sync_settings_to_hub();
     }
     pub fn record_milestone(&mut self, key: &str) {

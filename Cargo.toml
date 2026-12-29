@@ -9,7 +9,6 @@ members = [
     "crates/snaildock-terminal",
     "crates/snaildock-runtime",
     "crates/snaildock-update",
-    "crates/snaildock-shell",
     "crates/snaildock-document",
     "crates/snaildock-code",
     "crates/snaildock-code-gpui",
@@ -101,7 +100,6 @@ snaildock-adapters = { path = "crates/snaildock-adapters" }
 snaildock-terminal = { path = "crates/snaildock-terminal" }
 snaildock-runtime = { path = "crates/snaildock-runtime" }
 snaildock-update = { path = "crates/snaildock-update" }
-snaildock-shell = { path = "crates/snaildock-shell" }
 snaildock-document = { path = "crates/snaildock-document" }
 snaildock-code = { path = "crates/snaildock-code" }
 snaildock-code-gpui = { path = "crates/snaildock-code-gpui" }

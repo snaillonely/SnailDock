@@ -445,14 +445,9 @@ impl PtyTerminal {
                     Ok(crate::MuxWriteOpOutcome { accepted: ok, deduplicated: false, bytes_written: if ok { data.len() } else { 0 }, generation: 1 })
                 }
                 PtyBackend::Mux(m) => {
-                    if m.client.supports_capability(crate::CAP_IDEMPOTENT_WRITE_OP) {
-                        let g = m.sink.generation.load(Ordering::Acquire);
-                        let exp = (g > 0).then_some(g);
-                        m.client.write_input_op(&m.session_id, op_id, data, exp, Duration::from_secs(5))
-                    } else {
-                        m.client.write_input(&m.session_id, data);
-                        Ok(crate::MuxWriteOpOutcome { accepted: true, deduplicated: false, bytes_written: data.len(), generation: m.sink.generation.load(Ordering::Acquire) })
-                    }
+                    let g = m.sink.generation.load(Ordering::Acquire);
+                    let exp = (g > 0).then_some(g);
+                    m.client.write_input_op(&m.session_id, op_id, data, exp, Duration::from_secs(5))
                 }
             }
         };

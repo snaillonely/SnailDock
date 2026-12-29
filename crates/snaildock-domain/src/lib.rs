@@ -47,7 +47,7 @@ macro_rules! checks { ($($cond:expr => $fmt:literal $(, $arg:expr)*);+ $(;)?) =>
 #[cfg(test)]
 macro_rules! assert_cases { ($f:expr; $($($a:expr),+ => $e:expr;)+) => { $(assert_eq!($f($($a),+), $e);)+ }; }
 
-pub mod cored;
+pub mod media;
 pub mod i18n;
 pub mod model;
 pub mod orchestration;
@@ -56,7 +56,7 @@ pub mod settings;
 pub mod surface_protocol;
 pub mod worktree;
 
-pub use cored::*;
+pub use media::*;
 pub use i18n::*;
 pub use model::*;
 pub use orchestration::*;

@@ -194,7 +194,7 @@ jobs:
           for script in scripts/*.sh; do bash -n "$script"; done
           python3 -B -m py_compile scripts/sign_release_envelope.py
           cargo build --locked -p snaildock -p snaildock-muxd -p snaildock-hook
-          cargo test --locked --no-fail-fast -p snaildock-update -p snaildock-shell -p snaildock-muxd -p snaildock-hook -p snaildock -p snaildock-domain -p snaildock-sys -- --test-threads=1
+          cargo test --locked --no-fail-fast -p snaildock-update -p snaildock-muxd -p snaildock-hook -p snaildock -p snaildock-domain -p snaildock-sys -- --test-threads=1
           cargo test --locked -p snaildock-ui --lib -- r06_ r10_ --test-threads=1
           cargo check --locked --workspace
 
@@ -441,12 +441,12 @@ jobs:
             --temp-dir "${SIGN_TEMP_CREDS:-${RUNNER_TEMP}}"
 
   # ---------------------------------------------------------------------------
-  # Job 4: Draft upload, asset read-back verification, isolated archived
-  # old->new upgrade rehearsal, and atomic release publication (`environment: release`,
-  # `persist-credentials: false`, ZERO Apple or Ed25519 private keys; S01, S02).
+  # Job 4: Draft upload, asset read-back verification, isolated current-build
+  # A -> B online discovery/staging/rollback gate, and atomic release publication
+  # (`environment: release`, `persist-credentials: false`, ZERO Apple or Ed25519 private keys; S01, S02).
   # ---------------------------------------------------------------------------
   verify-and-publish:
-    name: 4 · Draft Read-Back, Archived Upgrade Gate & Atomic Publish
+    name: 4 · Draft Read-Back, Isolated A/B Upgrade Gate & Atomic Publish
     needs:
       - allocate-version
       - sign-and-notarize
@@ -574,27 +574,27 @@ jobs:
             --verify-bin "${VERIFY_BIN}" \
             --download-dir "${JOB_DOWNLOAD_DIR}"
 
-      - name: Execute Real Archived Old-Version -> New-Version Upgrade Gate (or Explicit Bootstrap Record)
+      - name: Execute Isolated Current-Build A -> B Online Discovery, Staging & Rollback Gate
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERIFY_BIN: ${{ steps.rebind.outputs.verify_bin }}
         run: |
           set -euo pipefail
-          ./scripts/release_gate_macos.sh verify-archived-upgrade \
+          ./scripts/release_gate_macos.sh verify-isolated-upgrade \
             --context "${RELEASE_CONTEXT_PATH}" \
             --downloaded-dir "${JOB_DOWNLOAD_DIR}" \
             --verify-bin "${VERIFY_BIN}" \
             --report-out "${UPGRADE_GATE_REPORT_PATH}"
 
-      - name: Re-Verify Protected Branch Ordering & Highest Published Build, Then Publish Atomically
+      - name: Re-Verify Protected Branch Ordering, Upgrade Gate & Highest Published Build, Then Publish Atomically
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ./scripts/release_gate_macos.sh publish-atomic \
-            --context "${RELEASE_CONTEXT_PATH}"
+            --context "${RELEASE_CONTEXT_PATH}" \
+            --require-upgrade-gate
 
       - name: Export whitelisted public release audit summary (no paths, identities, or notary IDs)
         if: always()

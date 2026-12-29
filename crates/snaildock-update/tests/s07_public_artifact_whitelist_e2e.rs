@@ -9,7 +9,7 @@ use snaildock_update::{
     encode_hex_lower, generate_ed25519_keypair, sha256_bytes_hex, sign_release_payload,
     AppleSignaturePolicy, ArchiveSpec, BundleSpec, ComponentId, ComponentSpec, ProtocolRange,
     ReleaseChannel, ReleasePayload, TrustRoot, TrustedPublicKey, PRODUCT_NAME, STABLE_BUNDLE_ID,
-    UPDATE_ENGINE_SCHEMA_V1,
+    UPDATE_ENGINE_SCHEMA_V2,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -55,20 +55,15 @@ fn s07_public_audit_bundles_and_release_notes_enforce_whitelist_while_preserving
     for cid in ComponentId::ALL {
         let mut protocols = BTreeMap::new();
         match cid {
-            ComponentId::Shell => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
+            ComponentId::App => {
                 protocols.insert("control".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::UiWorker => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
                 protocols.insert("mux".into(), ProtocolRange(1, 1));
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
             }
             ComponentId::Muxd => {
                 protocols.insert("mux".into(), ProtocolRange(1, 1));
             }
-            ComponentId::Cored | ComponentId::Hook => {
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
+            ComponentId::Hook => {
+                protocols.insert("hook".into(), ProtocolRange(1, 1));
             }
         }
         components.push(ComponentSpec {
@@ -79,23 +74,12 @@ fn s07_public_audit_bundles_and_release_notes_enforce_whitelist_while_preserving
             code_id: cid.expected_code_id(STABLE_BUNDLE_ID),
             build_id: format!("{}-0.1.8-b310", cid.as_str()),
             protocols,
-            activation_epoch: (cid == ComponentId::Shell).then_some(1),
-            handoff_read: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(ProtocolRange(1, 1)),
-            handoff_write: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(1),
-            db_read: (cid == ComponentId::Cored).then_some(ProtocolRange(1, 1)),
-            db_write: (cid == ComponentId::Cored).then_some(1),
+            handoff_read: None,
+            handoff_write: None,
         });
     }
     let payload = ReleasePayload {
-        schema: UPDATE_ENGINE_SCHEMA_V1,
+        schema: UPDATE_ENGINE_SCHEMA_V2,
         product: PRODUCT_NAME.into(),
         bundle_id: STABLE_BUNDLE_ID.into(),
         channel: ReleaseChannel::Stable,
@@ -108,7 +92,7 @@ fn s07_public_audit_bundles_and_release_notes_enforce_whitelist_while_preserving
         published_at: "2026-12-27T11:00:00Z".into(),
         key_id: "release-2026".into(),
         min_macos: "13.0".into(),
-        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V1,
+        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V2,
         apple_team_id: "TEAM777777".into(),
         archive: ArchiveSpec {
             format: "dmg".into(),

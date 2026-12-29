@@ -144,7 +144,7 @@ impl LspBroker {
         scope_trust: TrustScope,
         language: &LanguageId,
     ) -> SemanticStatus {
-        if scope_trust != TrustScope::Trusted || snaildock_runtime::is_tier2_shadow_readonly() {
+        if scope_trust != TrustScope::Trusted || snaildock_runtime::is_standby_relay_mode() {
             return SemanticStatus::UntrustedWorkspace;
         }
         if let Some((_, _, name)) = Self::discover_server_binary(language) {
@@ -159,7 +159,7 @@ impl LspBroker {
     /// Notify any running LSP server for `(scope, language)` that `file_path` was saved.
     pub fn did_save(&self, snapshot: &SourceSnapshot, _file_path: &Path, language: &LanguageId) {
         self.evict_idle();
-        if snapshot.scope.trust != TrustScope::Trusted || snaildock_runtime::is_tier2_shadow_readonly() {
+        if snapshot.scope.trust != TrustScope::Trusted || snaildock_runtime::is_standby_relay_mode() {
             return;
         }
         let Some(root_dir) = snapshot.scope.root_path() else {
@@ -246,7 +246,7 @@ impl LspBroker {
 
         // Security gate (Doc 05 §10 / Doc 06 §4.2): NEVER spawn LSP for untrusted or shadow worker!
         if snapshot.scope.trust != TrustScope::Trusted
-            || snaildock_runtime::is_tier2_shadow_readonly()
+            || snaildock_runtime::is_standby_relay_mode()
         {
             return (syntax_fallback(), SemanticStatus::UntrustedWorkspace);
         }

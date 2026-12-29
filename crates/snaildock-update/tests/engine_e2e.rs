@@ -11,24 +11,20 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use snaildock_domain::{build_component_release_info, ComponentReleaseInfo, ProxyConfig, ProxyMode};
 use snaildock_update::{
-    check_high_water_monotonic, check_shell_restart_safepoint, compute_bundle_tree_seal,
-    current_pid_start_identity, download_verified_archive, encode_hex_lower,
-    execute_install_request, extract_shell_code_fingerprint, generate_ed25519_keypair,
-    init_or_load_dev_trust_profile, init_or_load_local_trust_profile, is_strong_etag,
-    load_dev_trust_root, load_local_trust_key, parse_content_range,
-    parse_json_strict_no_duplicate_keys, plan_activation, plan_activation_with_shell_fp,
-    reconcile_interrupted_install, rollback_installed_bundle_to_backup, sha256_file_hex,
-    sign_release_payload, verify_and_confirm_boot_ready, ActivationPlan, ActivationStep,
-    ActivityInventory, AppleSignaturePolicy, ArchiveSpec, BootReadyOutcome,
+    check_high_water_monotonic, compute_bundle_tree_seal, current_pid_start_identity,
+    download_verified_archive, encode_hex_lower, execute_install_request,
+    generate_ed25519_keypair, init_or_load_dev_trust_profile, init_or_load_local_trust_profile,
+    is_strong_etag, load_dev_trust_root, load_local_trust_key, parse_content_range,
+    parse_json_strict_no_duplicate_keys, reconcile_interrupted_install,
+    rollback_installed_bundle_to_backup, sha256_file_hex, sign_release_payload,
+    verify_and_confirm_boot_ready, AppleSignaturePolicy, ArchiveSpec, BootReadyOutcome,
     BootVerificationEvidence, BundleAdapter, BundleSpec, BundleVerificationReport, Cancellation,
-    ComponentId, ComponentSpec, DiskInventory, DownloadStreamEvent, ErrorStage,
-    GitHubReleaseSource, HttpResponseMeta, HttpTransport, InstallFaultPoint, InstallMode,
-    InstallReconciliation, InstallRequest, InstalledBundleCheck, LeaseRow, LiveComponentInventory,
-    LocalFileSource, PlanOptions, ProtocolRange, ReleaseChannel, ReleaseId, ReleasePayload,
-    ReleaseSource, ReqwestTransport, RuntimeInventory, TokenProvider, TrustRoot, TrustedPublicKey,
+    ComponentId, ComponentSpec, DownloadStreamEvent, ErrorStage, GitHubReleaseSource,
+    HttpResponseMeta, HttpTransport, InstallFaultPoint, InstallReconciliation, InstallRequest,
+    InstalledBundleCheck, LeaseRow, LocalFileSource, ProtocolRange, ReleaseChannel, ReleaseId,
+    ReleasePayload, ReleaseSource, ReqwestTransport, TokenProvider, TrustRoot, TrustedPublicKey,
     UpdateEngine, UpdateError, UpdateErrorCode, UpdateJournal, UpdateProxy, UpdateResult,
-    ENVELOPE_FORMAT_V1, PRODUCT_NAME, SHELL_CODE_FP_MARKER_PREFIX, SHELL_CODE_FP_MARKER_SUFFIX,
-    STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
+    ENVELOPE_FORMAT_V2, PRODUCT_NAME, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V2,
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -207,9 +203,9 @@ impl BundleAdapter for FixtureBundleAdapter {
         _isolated_data_dir: &Path,
     ) -> UpdateResult<ComponentReleaseInfo> {
         Ok(build_component_release_info(
-            "shell",
-            &[("surface", (1, 1)), ("control", (1, 1))],
-            Some(1),
+            "app",
+            &[("control", (1, 1))],
+            None,
             None,
             None,
             None,
@@ -238,7 +234,7 @@ fn create_fixture_app_and_envelope(
     version: &str,
     build: u64,
     marker: &str,
-    shell_epoch: u32,
+    _unused_epoch: u32,
 ) -> BuiltFixtureRelease {
     let app_dir = root.join(format!("src-{name}.app"));
     let _ = fs::remove_dir_all(&app_dir);
@@ -277,23 +273,15 @@ fn create_fixture_app_and_envelope(
         let abs = app_dir.join(rel);
         let mut protocols = BTreeMap::new();
         match cid {
-            ComponentId::Shell => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
+            ComponentId::App => {
                 protocols.insert("control".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::UiWorker => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
                 protocols.insert("mux".into(), ProtocolRange(1, 1));
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
             }
             ComponentId::Muxd => {
                 protocols.insert("mux".into(), ProtocolRange(1, 1));
             }
-            ComponentId::Cored => {
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
-            }
             ComponentId::Hook => {
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
+                protocols.insert("hook".into(), ProtocolRange(1, 1));
             }
         }
         components.push(ComponentSpec {
@@ -304,24 +292,13 @@ fn create_fixture_app_and_envelope(
             code_id: cid.expected_code_id(bundle_id),
             build_id: format!("{}-{version}-b{build}", cid.as_str()),
             protocols,
-            activation_epoch: (cid == ComponentId::Shell).then_some(shell_epoch),
-            handoff_read: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(ProtocolRange(1, 1)),
-            handoff_write: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(1),
-            db_read: (cid == ComponentId::Cored).then_some(ProtocolRange(1, 1)),
-            db_write: (cid == ComponentId::Cored).then_some(1),
+            handoff_read: None,
+            handoff_write: None,
         });
     }
 
     let payload = ReleasePayload {
-        schema: UPDATE_ENGINE_SCHEMA_V1,
+        schema: UPDATE_ENGINE_SCHEMA_V2,
         product: PRODUCT_NAME.into(),
         bundle_id: bundle_id.into(),
         channel,
@@ -334,7 +311,7 @@ fn create_fixture_app_and_envelope(
         published_at: "2026-12-26T00:00:00Z".into(),
         key_id: key_id.into(),
         min_macos: "13.0".into(),
-        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V1,
+        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V2,
         apple_team_id: team_id.into(),
         archive: ArchiveSpec {
             format: "dmg".into(),
@@ -439,7 +416,7 @@ fn sec_01_envelope_signature_duplicate_key_channel_and_path_escape() {
 
     // Duplicate JSON key strictly rejected!
     let dup_json = format!(
-        r#"{{"format":"{ENVELOPE_FORMAT_V1}","format":"{ENVELOPE_FORMAT_V1}","payload_b64":"e30=","signature":{{"key_id":"prod-1","algorithm":"ed25519","value_b64":"AA=="}}}}"#
+        r#"{{"format":"{ENVELOPE_FORMAT_V2}","format":"{ENVELOPE_FORMAT_V2}","payload_b64":"e30=","signature":{{"key_id":"prod-1","algorithm":"ed25519","value_b64":"AA=="}}}}"#
     );
     let dup_err = parse_json_strict_no_duplicate_keys::<serde_json::Value>(dup_json.as_bytes(), 65536)
         .unwrap_err();
@@ -1080,180 +1057,6 @@ fn store_01_and_02_single_writer_lock_gc_closure_and_journal_corruption() {
 }
 
 #[test]
-fn plan_01_compatibility_matrix() {
-    let dir = tmp_dir("plan01");
-    let (priv_k, _) = generate_ed25519_keypair().unwrap();
-    let fx = create_fixture_app_and_envelope(
-        &dir,
-        "p1",
-        ReleaseChannel::Stable,
-        STABLE_BUNDLE_ID,
-        "TEAM123456",
-        "prod-1",
-        &priv_k,
-        "0.2.0",
-        10,
-        "p1",
-        1,
-    );
-
-    let mk_live = |id: ComponentId, hash: &str, epoch: Option<u32>, db_max: Option<u32>| {
-        let mut protocols = BTreeMap::new();
-        match id {
-            ComponentId::Shell => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
-                protocols.insert("control".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::UiWorker => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
-                protocols.insert("mux".into(), ProtocolRange(1, 1));
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::Muxd => {
-                protocols.insert("mux".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::Cored => {
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::Hook => {
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
-            }
-        }
-        LiveComponentInventory {
-            id,
-            release_id: None,
-            bootstrap_id: None,
-            version: "0.1.6".into(),
-            build: 6,
-            build_id: "old".into(),
-            component_hash: hash.into(),
-            shell_code_fingerprint: None,
-            pid: Some(100),
-            pid_start_identity: None,
-            exec_generation: 1,
-            writer_epoch: 1,
-            protocols,
-            activation_epoch: epoch,
-            handoff_read: Some(ProtocolRange(1, 1)),
-            handoff_write: Some(1),
-            db_read: db_max.map(|m| ProtocolRange(1, m)),
-            db_write: db_max,
-            reachable: true,
-            health_detail: None,
-        }
-    };
-
-    let base_inv = || RuntimeInventory {
-        host_os_version: "14.5".into(),
-        host_arch: "arm64".into(),
-        engine_schema: UPDATE_ENGINE_SCHEMA_V1,
-        shell: mk_live(ComponentId::Shell, "old-shell-hash", Some(1), None),
-        worker: Some(mk_live(ComponentId::UiWorker, "old-worker-hash", None, None)),
-        muxd: Some(mk_live(ComponentId::Muxd, "old-muxd-hash", None, None)),
-        cored: Some(mk_live(ComponentId::Cored, "old-cored-hash", None, Some(1))),
-        hook: Some(mk_live(ComponentId::Hook, "old-hook-hash", None, None)),
-        disk: DiskInventory {
-            target_bundle_path: Some("/Applications/SnailDock.app".into()),
-            installed_tree_sha256: Some("old-tree".into()),
-            installed_version: Some("0.1.6".into()),
-            installed_build: Some(6),
-            writable: true,
-            app_translocated: false,
-            read_only_volume: false,
-            free_bytes: Some(10 * 1024 * 1024 * 1024),
-        },
-        activity: ActivityInventory::default(),
-    };
-
-    // 1. Compatible 3-tier hot upgrade includes muxd, cored, worker cutover, disk sync!
-    match plan_activation(&fx.payload, fx.release_id, &base_inv(), PlanOptions::default()) {
-        ActivationPlan::Hot {
-            ordered_steps,
-            shell_restart_after_sync,
-            ..
-        } => {
-            assert!(ordered_steps.contains(&ActivationStep::HandoffMuxd));
-            assert!(ordered_steps.contains(&ActivationStep::HandoffCored));
-            assert!(ordered_steps.contains(&ActivationStep::CutoverWorker));
-            assert!(ordered_steps.contains(&ActivationStep::SyncDiskBundle));
-            assert!(shell_restart_after_sync, "shell hash changed so restart recommended after sync");
-        }
-        other => panic!("expected Hot plan, got {other:?}"),
-    }
-
-    // 2. Identical muxd & cored hashes skip daemon handoffs cleanly!
-    let mut inv_same_daemons = base_inv();
-    inv_same_daemons.muxd.as_mut().unwrap().component_hash =
-        fx.payload.component(ComponentId::Muxd).unwrap().sha256.clone();
-    inv_same_daemons.cored.as_mut().unwrap().component_hash =
-        fx.payload.component(ComponentId::Cored).unwrap().sha256.clone();
-    match plan_activation(&fx.payload, fx.release_id, &inv_same_daemons, PlanOptions::default()) {
-        ActivationPlan::Hot { ordered_steps, .. } => {
-            assert!(!ordered_steps.contains(&ActivationStep::HandoffMuxd));
-            assert!(!ordered_steps.contains(&ActivationStep::HandoffCored));
-            assert!(ordered_steps.contains(&ActivationStep::CutoverWorker));
-        }
-        other => panic!("expected Hot plan skipping unchanged daemons, got {other:?}"),
-    }
-
-    // 3. IME marked text -> Deferred!
-    let mut inv_ime = base_inv();
-    inv_ime.activity.ime_marked_text = true;
-    assert!(matches!(
-        plan_activation(&fx.payload, fx.release_id, &inv_ime, PlanOptions::default()),
-        ActivationPlan::Deferred { .. }
-    ));
-
-    // 4. Shell activation_epoch bump -> RestartShell (and Deferred when in native fullscreen)!
-    let fx_epoch2 = create_fixture_app_and_envelope(
-        &dir,
-        "p2",
-        ReleaseChannel::Stable,
-        STABLE_BUNDLE_ID,
-        "TEAM123456",
-        "prod-1",
-        &priv_k,
-        "0.3.0",
-        20,
-        "p2",
-        2,
-    );
-    assert!(matches!(
-        plan_activation(&fx_epoch2.payload, fx_epoch2.release_id, &base_inv(), PlanOptions::default()),
-        ActivationPlan::RestartShell { .. }
-    ));
-    let mut inv_fs = base_inv();
-    inv_fs.activity.native_fullscreen = true;
-    assert!(matches!(
-        plan_activation(&fx_epoch2.payload, fx_epoch2.release_id, &inv_fs, PlanOptions::default()),
-        ActivationPlan::Deferred { .. }
-    ));
-
-    // 5. Irreversible cored DB schema bump -> RestartShell!
-    let mut payload_db = fx.payload.clone();
-    for c in &mut payload_db.bundle.components {
-        if c.id == ComponentId::Cored {
-            c.db_write = Some(2);
-            c.db_read = Some(ProtocolRange(2, 2));
-        }
-    }
-    assert!(matches!(
-        plan_activation(&payload_db, fx.release_id, &base_inv(), PlanOptions::default()),
-        ActivationPlan::RestartShell { .. }
-    ));
-
-    // 6. Future min_update_engine_schema -> Reject!
-    let mut payload_future = fx.payload.clone();
-    payload_future.min_update_engine_schema = UPDATE_ENGINE_SCHEMA_V1 + 1;
-    assert!(matches!(
-        plan_activation(&payload_future, fx.release_id, &base_inv(), PlanOptions::default()),
-        ActivationPlan::Reject { .. }
-    ));
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn disk_01_and_02_apfs_swap_fallback_crash_recovery_and_boot_ready() {
     let dir = tmp_dir("disk0102");
     let data_dir = dir.join("data");
@@ -1321,11 +1124,7 @@ fn disk_01_and_02_apfs_swap_fallback_crash_recovery_and_boot_ready() {
         expected_new_tree_sha256: Some(verified2.payload().bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: None,
@@ -1353,11 +1152,7 @@ fn disk_01_and_02_apfs_swap_fallback_crash_recovery_and_boot_ready() {
         expected_new_tree_sha256: Some(verified2.payload().bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: None,
@@ -1394,11 +1189,7 @@ fn disk_01_and_02_apfs_swap_fallback_crash_recovery_and_boot_ready() {
         expected_new_tree_sha256: Some(verified2.payload().bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: None,
@@ -1457,11 +1248,7 @@ fn disk_01_and_02_apfs_swap_fallback_crash_recovery_and_boot_ready() {
         expected_new_tree_sha256: Some(verified2.payload().bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: None,
@@ -1493,16 +1280,14 @@ fn disk_01_and_02_apfs_swap_fallback_crash_recovery_and_boot_ready() {
             running_bundle_path: target_app.clone(),
             running_version: verified2.version().to_string(),
             running_build: verified2.build(),
-            running_shell_pid: std::process::id(),
-            running_shell_pid_start_identity: current_pid_start_identity(),
+            running_app_pid: std::process::id(),
+            running_app_pid_start_identity: current_pid_start_identity(),
             relaunch_tx_id: None,
             relaunch_nonce: None,
-            worker_first_frame_ok: true,
-            worker_main_thread_ok: true,
+            app_first_frame_ok: true,
+            app_main_thread_ok: true,
             window_and_drafts_restored: true,
             muxd_healthy: true,
-            cored_healthy: true,
-            cored_authority_ok: true,
         },
         None,
     )
@@ -1776,214 +1561,6 @@ fn local_03_direct_stable_local_upgrade_trust_preserves_remote_high_water_and_bl
         engine.journal().load_deployment().unwrap().high_water_build,
         8
     );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn shell_code_fingerprint_matching_explicit_restart_sync_and_relaxed_silent_safepoints() {
-    let dir = tmp_dir("shell-fp-relay-plan");
-    let (priv_k, _pub_k) = generate_ed25519_keypair().unwrap();
-
-    // 1. Streaming marker extractor finds marker across chunk boundaries and rejects malformed data.
-    let fp_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let fp_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-    let bin_path = dir.join("fake-shell-bin");
-    let mut payload_bytes = vec![0xABu8; 256 * 1024 - 12]; // straddles the 256 KiB chunk boundary
-    payload_bytes.extend_from_slice(SHELL_CODE_FP_MARKER_PREFIX);
-    payload_bytes.extend_from_slice(fp_a.as_bytes());
-    payload_bytes.extend_from_slice(SHELL_CODE_FP_MARKER_SUFFIX);
-    payload_bytes.extend_from_slice(&[0xCDu8; 4096]);
-    fs::write(&bin_path, &payload_bytes).unwrap();
-    assert_eq!(
-        extract_shell_code_fingerprint(&bin_path).as_deref(),
-        Some(fp_a)
-    );
-
-    let bad_path = dir.join("bad-shell-bin");
-    fs::write(&bad_path, b"@@SNAILDOCK_SHELL_CODE_FP_V1:not-hex@@").unwrap();
-    assert_eq!(extract_shell_code_fingerprint(&bad_path), None);
-
-    // 2. Same Shell code fingerprint with DIFFERENT signed Shell binary SHA-256 -> Hot plan with
-    //    `shell_restart_after_sync == false` (pure UI/daemon hot upgrade, zero Shell restart!).
-    let fx = create_fixture_app_and_envelope(
-        &dir,
-        "fp-target",
-        ReleaseChannel::Stable,
-        STABLE_BUNDLE_ID,
-        "TEAM123456",
-        "prod-1",
-        &priv_k,
-        "0.2.0",
-        20,
-        "fp-v2",
-        1,
-    );
-    let mk_live = |id: ComponentId, hash: &str, fp: Option<&str>| {
-        let mut protocols = BTreeMap::new();
-        match id {
-            ComponentId::Shell => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
-                protocols.insert("control".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::UiWorker => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
-                protocols.insert("mux".into(), ProtocolRange(1, 1));
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::Muxd => {
-                protocols.insert("mux".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::Cored | ComponentId::Hook => {
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
-            }
-        }
-        LiveComponentInventory {
-            id,
-            release_id: None,
-            bootstrap_id: None,
-            version: "0.1.9".into(),
-            build: 19,
-            build_id: "b19".into(),
-            component_hash: hash.into(),
-            shell_code_fingerprint: fp.map(str::to_string),
-            pid: Some(100),
-            pid_start_identity: None,
-            exec_generation: 1,
-            writer_epoch: 1,
-            protocols,
-            activation_epoch: (id == ComponentId::Shell).then_some(1),
-            handoff_read: Some(ProtocolRange(1, 1)),
-            handoff_write: Some(1),
-            db_read: (id == ComponentId::Cored).then_some(ProtocolRange(1, 1)),
-            db_write: (id == ComponentId::Cored).then_some(1),
-            reachable: true,
-            health_detail: Some("healthy".into()),
-        }
-    };
-    let inv_same_fp = RuntimeInventory {
-        host_os_version: "14.5".into(),
-        host_arch: "arm64".into(),
-        engine_schema: UPDATE_ENGINE_SCHEMA_V1,
-        shell: mk_live(ComponentId::Shell, "different-signed-shell-sha", Some(fp_a)),
-        worker: Some(mk_live(ComponentId::UiWorker, "old-worker-sha", None)),
-        muxd: Some(mk_live(
-            ComponentId::Muxd,
-            &fx.payload.component(ComponentId::Muxd).unwrap().sha256,
-            None,
-        )),
-        cored: Some(mk_live(
-            ComponentId::Cored,
-            &fx.payload.component(ComponentId::Cored).unwrap().sha256,
-            None,
-        )),
-        hook: Some(mk_live(ComponentId::Hook, "old-hook-sha", None)),
-        disk: DiskInventory {
-            target_bundle_path: Some("/Applications/SnailDock.app".into()),
-            installed_tree_sha256: Some("old-tree".into()),
-            installed_version: Some("0.1.9".into()),
-            installed_build: Some(19),
-            writable: true,
-            app_translocated: false,
-            read_only_volume: false,
-            free_bytes: Some(10 * 1024 * 1024 * 1024),
-        },
-        activity: ActivityInventory::default(),
-    };
-
-    match plan_activation_with_shell_fp(
-        &fx.payload,
-        fx.release_id,
-        &inv_same_fp,
-        PlanOptions::default(),
-        Some(fp_a),
-    ) {
-        ActivationPlan::Hot {
-            ordered_steps,
-            deferred_components,
-            shell_restart_after_sync,
-            ..
-        } => {
-            assert!(ordered_steps.contains(&ActivationStep::CutoverWorker));
-            assert!(ordered_steps.contains(&ActivationStep::SyncDiskBundle));
-            assert!(
-                !shell_restart_after_sync,
-                "identical Shell code fingerprint must NOT require Shell restart"
-            );
-            assert!(!deferred_components.contains(&ComponentId::Shell));
-        }
-        other => panic!("expected Hot plan with no Shell restart, got {other:?}"),
-    }
-
-    // 3. Different Shell code fingerprint -> Hot plan WITH `shell_restart_after_sync == true`.
-    match plan_activation_with_shell_fp(
-        &fx.payload,
-        fx.release_id,
-        &inv_same_fp,
-        PlanOptions::default(),
-        Some(fp_b),
-    ) {
-        ActivationPlan::Hot {
-            shell_restart_after_sync,
-            ..
-        } => {
-            assert!(
-                shell_restart_after_sync,
-                "changed Shell code fingerprint MUST request Shell restart"
-            );
-        }
-        other => panic!("expected Hot plan with Shell restart, got {other:?}"),
-    }
-
-    // 4. Explicit `--restart-shell` on compatible Shell plans `Hot` + `SyncDiskBundle` +
-    //    `shell_restart_after_sync == true` while SKIPPING redundant Worker shadow/cutover/probation!
-    match plan_activation_with_shell_fp(
-        &fx.payload,
-        fx.release_id,
-        &inv_same_fp,
-        PlanOptions {
-            explicit_shell_restart: true,
-            automatic: false,
-        },
-        Some(fp_a),
-    ) {
-        ActivationPlan::Hot {
-            ordered_steps,
-            shell_restart_after_sync,
-            ..
-        } => {
-            assert!(shell_restart_after_sync);
-            assert!(ordered_steps.contains(&ActivationStep::SyncDiskBundle));
-            assert!(!ordered_steps.contains(&ActivationStep::WarmShadowWorker));
-            assert!(!ordered_steps.contains(&ActivationStep::CutoverWorker));
-            assert!(!ordered_steps.contains(&ActivationStep::ObserveProbation));
-        }
-        other => panic!("expected Hot+SyncDiskBundle plan for --restart-shell, got {other:?}"),
-    }
-
-    // 5. Relaxed silent background safepoints: allow inactive fullscreen + dirty draft, block
-    //    active app / in-flight save / active modal.
-    let bg_fs_dirty = ActivityInventory {
-        app_active: false,
-        native_fullscreen: true,
-        dirty_unsaved_draft: true,
-        ..Default::default()
-    };
-    assert!(
-        check_shell_restart_safepoint(&bg_fs_dirty, true).is_none(),
-        "background native fullscreen + dirty draft must be allowed for silent restart"
-    );
-    let fg_active = ActivityInventory {
-        app_active: true,
-        ..Default::default()
-    };
-    assert!(check_shell_restart_safepoint(&fg_active, true).is_some());
-    let bg_saving = ActivityInventory {
-        app_active: false,
-        in_flight_document_save: true,
-        ..Default::default()
-    };
-    assert!(check_shell_restart_safepoint(&bg_saving, true).is_some());
 
     let _ = fs::remove_dir_all(&dir);
 }

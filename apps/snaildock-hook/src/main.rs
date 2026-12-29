@@ -57,7 +57,10 @@ fn main() {
         Some("--release-info") => {
             let info = snaildock_domain::build_component_release_info(
                 "hook",
-                &[("cored", (snaildock_domain::CORED_PROTOCOL_VERSION, snaildock_domain::CORED_PROTOCOL_VERSION))],
+                &[
+                    ("hook", (1, 1)),
+                    ("ctl", (CTL_PROTOCOL_VERSION, CTL_PROTOCOL_VERSION)),
+                ],
                 None,
                 None,
                 None,

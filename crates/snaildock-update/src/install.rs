@@ -21,27 +21,7 @@ fn default_channel() -> ReleaseChannel {
     ReleaseChannel::Stable
 }
 
-/// Handshake message sent by the restricted `_install-tx` helper over a private `0600` Unix
-/// socket AFTER validating its own identity and the authorized `InstallRequest`, BEFORE the old
-/// Shell exits and BEFORE the helper waits for `engine.lock` (R03, Doc 07 §10.3 step 3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallerReadyAck {
-    pub tx_id: String,
-    pub nonce: String,
-    pub helper_pid: u32,
-    pub helper_pid_start_identity: String,
-    pub helper_sha256: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InstallMode {
-    SyncWhileShellAlive,
-    InstallAfterShellExit,
-}
-
-/// Authorized install transaction persisted in SQLite journal before invoking installer (Doc 07 §10.2).
-/// Independent installer ONLY consumes this persisted request; arbitrary CLI paths are rejected.
+/// Authorized install transaction consumed by the single unified `.app` bundle installer (`B3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallRequest {
     pub tx_id: String,
@@ -53,17 +33,20 @@ pub struct InstallRequest {
     pub recorded_target_path: PathBuf,
     #[serde(default = "default_channel")]
     pub channel: ReleaseChannel,
-    pub mode: InstallMode,
-    pub expected_shell_pid: Option<u32>,
-    pub expected_shell_pid_start_identity: Option<String>,
-    #[serde(default)]
-    pub expected_helper_sha256: Option<String>,
-    #[serde(default)]
-    pub ready_ack_socket: Option<PathBuf>,
+    /// True when the newly swapped bundle requires post-relay / first-launch `BootReady`
+    /// confirmation before retiring the baseline backup (`Relay` or offline bootstrap).
+    /// False for `InstallOnly` (running App functional code already matches target), where the
+    /// installer commits completion and cleans up its controlled backup immediately (`B3`).
+    #[serde(default = "default_await_boot_receipt")]
+    pub await_boot_receipt: bool,
     pub silent_relaunch: bool,
     pub created_at_epoch: i64,
     #[serde(default)]
     pub expires_at_epoch: Option<i64>,
+}
+
+fn default_await_boot_receipt() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +67,8 @@ pub struct ReplacedUnconfirmedSnapshot {
     pub tree_sha256: String,
     #[serde(default)]
     pub expected_build: Option<u64>,
-    pub mode: InstallMode,
+    #[serde(default = "default_await_boot_receipt")]
+    pub await_boot_receipt: bool,
     pub silent_relaunch: bool,
 }
 
@@ -143,7 +127,8 @@ pub struct DurableInstallIntent {
     pub replaced_unconfirmed: Option<ReplacedUnconfirmedSnapshot>,
     #[serde(default)]
     pub linked_restart: Option<LinkedRestartAuthorization>,
-    pub mode: InstallMode,
+    #[serde(default = "default_await_boot_receipt")]
+    pub await_boot_receipt: bool,
     pub silent_relaunch: bool,
     pub used_apfs_swap: bool,
     pub state: InstallIntentState,
@@ -216,7 +201,7 @@ impl DurableInstallIntent {
             superseded_installs: prior_superseded,
             replaced_unconfirmed: None,
             linked_restart: None,
-            mode: rep.mode,
+            await_boot_receipt: rep.await_boot_receipt,
             silent_relaunch: rep.silent_relaunch,
             used_apfs_swap: self.used_apfs_swap,
             state: InstallIntentState::InstalledAwaitingBootReady,
@@ -261,23 +246,21 @@ pub enum InstallFaultPoint {
     DuringBackupCleanup,
 }
 
-/// Measured runtime and bundle identity presented by a newly started Shell before confirming
-/// `BootReady` and cleaning up the transaction's preserved backup (R03, Doc 07 §10.3 step 4).
+/// Measured runtime and bundle identity presented by a newly started App before confirming
+/// `BootReady` and cleaning up the transaction's preserved backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootVerificationEvidence {
     pub running_bundle_path: PathBuf,
     pub running_version: String,
     pub running_build: u64,
-    pub running_shell_pid: u32,
-    pub running_shell_pid_start_identity: String,
+    pub running_app_pid: u32,
+    pub running_app_pid_start_identity: String,
     pub relaunch_tx_id: Option<String>,
     pub relaunch_nonce: Option<String>,
-    pub worker_first_frame_ok: bool,
-    pub worker_main_thread_ok: bool,
+    pub app_first_frame_ok: bool,
+    pub app_main_thread_ok: bool,
     pub window_and_drafts_restored: bool,
     pub muxd_healthy: bool,
-    pub cored_healthy: bool,
-    pub cored_authority_ok: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -648,7 +631,7 @@ pub fn execute_install_request(
                 release_id: prev.release_id,
                 tree_sha256: prev.new_tree_sha256.clone(),
                 expected_build: prev.expected_build,
-                mode: prev.mode,
+                await_boot_receipt: prev.await_boot_receipt,
                 silent_relaunch: prev.silent_relaunch,
             };
             (list, Some(snap))
@@ -673,7 +656,7 @@ pub fn execute_install_request(
             superseded_installs,
             replaced_unconfirmed,
             linked_restart: None,
-            mode: req.mode,
+            await_boot_receipt: req.await_boot_receipt || prev_unconfirmed.is_some(),
             silent_relaunch: req.silent_relaunch,
             used_apfs_swap: false,
             state: InstallIntentState::Staged,
@@ -858,11 +841,6 @@ pub fn execute_install_request(
         // I5: Post-install FULL verification (tree + signature + Bundle ID + build — never just plist!).
         adapter.verify_staged_bundle(target, release.payload(), trust)?;
 
-        intent.used_apfs_swap = used_apfs_swap;
-        intent.state = InstallIntentState::InstalledAwaitingBootReady;
-        intent.updated_at_epoch = chrono::Utc::now().timestamp();
-        save_pending_install_intent(journal, &intent)?;
-
         let mut dep = journal.load_deployment()?;
         dep.installed_bundle_identity = Some(InstalledBundleIdentity {
             path: target.to_string_lossy().into_owned(),
@@ -892,6 +870,57 @@ pub fn execute_install_request(
                 Some(&backup_path),
             );
         }
+
+        intent.used_apfs_swap = used_apfs_swap;
+        intent.updated_at_epoch = chrono::Utc::now().timestamp();
+
+        // B3: Unified ownership of `InstallOnly` (`!intent.await_boot_receipt`):
+        // When the running App's functional code already matches the newly swapped bundle and no
+        // prior unconfirmed relay is pending, commit `Completed` and clean up this transaction's
+        // controlled backup right inside the installer so the host never duplicates cleanup!
+        if !intent.await_boot_receipt {
+            intent.state = InstallIntentState::Completed;
+            intent.cleanup_pending = true;
+            save_pending_install_intent(journal, &intent)?;
+
+            if fault == Some(InstallFaultPoint::AfterJournalCommitBeforeBackupCleanup) {
+                return Ok(InstallOutcome {
+                    tx_id: req.tx_id.clone(),
+                    target_path: target.clone(),
+                    backup_path: final_backup,
+                    installed_version: release.version().to_string(),
+                    installed_build: release.build(),
+                    installed_tree_sha256: release.payload().bundle.tree_sha256.clone(),
+                    used_apfs_swap,
+                });
+            }
+
+            let cleaned = try_cleanup_controlled_install_artifacts(journal, &intent, fault)?;
+            if cleaned {
+                clear_pending_install_intent(journal)?;
+                return Ok(InstallOutcome {
+                    tx_id: req.tx_id.clone(),
+                    target_path: target.clone(),
+                    backup_path: None,
+                    installed_version: release.version().to_string(),
+                    installed_build: release.build(),
+                    installed_tree_sha256: release.payload().bundle.tree_sha256.clone(),
+                    used_apfs_swap,
+                });
+            }
+            return Ok(InstallOutcome {
+                tx_id: req.tx_id.clone(),
+                target_path: target.clone(),
+                backup_path: final_backup,
+                installed_version: release.version().to_string(),
+                installed_build: release.build(),
+                installed_tree_sha256: release.payload().bundle.tree_sha256.clone(),
+                used_apfs_swap,
+            });
+        }
+
+        intent.state = InstallIntentState::InstalledAwaitingBootReady;
+        save_pending_install_intent(journal, &intent)?;
 
         Ok(InstallOutcome {
             tx_id: req.tx_id.clone(),
@@ -1130,13 +1159,13 @@ pub fn reconcile_interrupted_install(
                 let now = chrono::Utc::now().timestamp();
                 let mut dep_mut = journal.load_deployment()?;
                 dep_mut.pending_install_json = None;
-                if dep_mut.pending_shell_release_id == Some(intent.release_id)
+                if dep_mut.pending_app_release_id == Some(intent.release_id)
                     || intent
                         .replaced_unconfirmed
                         .as_ref()
-                        .is_some_and(|r| dep_mut.pending_shell_release_id == Some(r.release_id))
+                        .is_some_and(|r| dep_mut.pending_app_release_id == Some(r.release_id))
                 {
-                    dep_mut.pending_shell_release_id = None;
+                    dep_mut.pending_app_release_id = None;
                 }
                 dep_mut.installed_bundle_identity = Some(InstalledBundleIdentity {
                     path: intent.target_path.to_string_lossy().into_owned(),
@@ -1376,13 +1405,13 @@ pub fn rollback_installed_bundle_to_backup(
             e,
         )
     })?);
-    if dep.pending_shell_release_id == Some(intent.release_id)
+    if dep.pending_app_release_id == Some(intent.release_id)
         || intent
             .superseded_installs
             .iter()
-            .any(|s| dep.pending_shell_release_id == Some(s.release_id))
+            .any(|s| dep.pending_app_release_id == Some(s.release_id))
     {
-        dep.pending_shell_release_id = None;
+        dep.pending_app_release_id = None;
     }
     dep.installed_bundle_identity = Some(InstalledBundleIdentity {
         path: target.to_string_lossy().into_owned(),
@@ -1397,10 +1426,8 @@ pub fn rollback_installed_bundle_to_backup(
     let cand_hex = intent.release_id.to_hex();
     if let Some(ref lkg) = dep.last_known_good_set {
         let touches_cand = dep.current_runtime_set.as_ref().is_some_and(|cur| {
-            cur.shell_release.as_deref() == Some(cand_hex.as_str())
-                || cur.worker_release.as_deref() == Some(cand_hex.as_str())
+            cur.app_release.as_deref() == Some(cand_hex.as_str())
                 || cur.muxd_release.as_deref() == Some(cand_hex.as_str())
-                || cur.cored_release.as_deref() == Some(cand_hex.as_str())
         });
         if touches_cand {
             dep.current_runtime_set = Some(lkg.clone());
@@ -1758,25 +1785,21 @@ pub fn verify_and_confirm_boot_ready(
             ));
         }
 
-        // 2. Verify live runtime health (active Worker first frame + main queue, windows/drafts, daemons).
-        if !evidence.worker_first_frame_ok
-            || !evidence.worker_main_thread_ok
+        // 2. Verify live 2-process runtime health (App first frame + main queue, windows/drafts, muxd).
+        if !evidence.app_first_frame_ok
+            || !evidence.app_main_thread_ok
             || !evidence.window_and_drafts_restored
             || !evidence.muxd_healthy
-            || !evidence.cored_healthy
-            || !evidence.cored_authority_ok
         {
             return Err(UpdateError::new(
                 ErrorStage::Observe,
                 UpdateErrorCode::RecoveryRequired,
                 format!(
-                    "BootReady health checks incomplete (worker_frame={}, worker_main={}, drafts={}, muxd={}, cored={}, cored_auth={})",
-                    evidence.worker_first_frame_ok,
-                    evidence.worker_main_thread_ok,
+                    "BootReady health checks incomplete (app_frame={}, app_main={}, drafts={}, muxd={})",
+                    evidence.app_first_frame_ok,
+                    evidence.app_main_thread_ok,
                     evidence.window_and_drafts_restored,
                     evidence.muxd_healthy,
-                    evidence.cored_healthy,
-                    evidence.cored_authority_ok
                 ),
             ));
         }
@@ -1864,12 +1887,12 @@ pub fn verify_and_confirm_boot_ready(
             bundle_path: canon_running.to_string_lossy().into_owned(),
             build: evidence.running_build,
             tree_sha256: report.tree_seal.tree_sha256.clone(),
-            shell_pid: evidence.running_shell_pid,
-            shell_pid_start_identity: evidence.running_shell_pid_start_identity.clone(),
+            shell_pid: evidence.running_app_pid,
+            shell_pid_start_identity: evidence.running_app_pid_start_identity.clone(),
             verified_at: now,
             details_json: serde_json::to_string(&serde_json::json!({
                 "version": evidence.running_version,
-                "mode": intent.mode,
+                "await_boot_receipt": intent.await_boot_receipt,
                 "bundle_id": report.bundle_id,
                 "team_id": report.team_id,
                 "notarization_status": report.notarization_status,
@@ -1890,12 +1913,11 @@ pub fn verify_and_confirm_boot_ready(
                     bundle_path: canon_running.to_string_lossy().into_owned(),
                     build: evidence.running_build,
                     tree_sha256: report.tree_seal.tree_sha256.clone(),
-                    shell_pid: evidence.running_shell_pid,
-                    shell_pid_start_identity: evidence.running_shell_pid_start_identity.clone(),
+                    shell_pid: evidence.running_app_pid,
+                    shell_pid_start_identity: evidence.running_app_pid_start_identity.clone(),
                     verified_at: now,
                     details_json: serde_json::to_string(&serde_json::json!({
                         "version": evidence.running_version,
-                        "mode": intent.mode,
                         "linked_install_tx_id": intent.tx_id,
                         "silent": linked.silent,
                         "bundle_id": report.bundle_id,
@@ -1912,17 +1934,17 @@ pub fn verify_and_confirm_boot_ready(
         intent.cleanup_pending = true;
         intent.cleanup_error = None;
         intent.updated_at_epoch = now;
-        if let Some(shell_spec) = verified.payload().component( crate::contract::ComponentId::Shell ) {
+        if let Some(app_spec) = verified.payload().component(crate::contract::ComponentId::App) {
             let _ = journal.upsert_component_instance(&crate::journal::ComponentInstanceRow {
-                role: crate::contract::ComponentId::Shell,
+                role: crate::contract::ComponentId::App,
                 release_id: Some(verified.id()),
                 bootstrap_id: None,
-                component_hash: shell_spec.sha256.clone(),
-                build_id: shell_spec.build_id.clone(),
-                pid: evidence.running_shell_pid,
-                pid_start_identity: evidence.running_shell_pid_start_identity.clone(),
+                component_hash: app_spec.sha256.clone(),
+                build_id: app_spec.build_id.clone(),
+                pid: evidence.running_app_pid,
+                pid_start_identity: evidence.running_app_pid_start_identity.clone(),
                 exec_generation: 0,
-                protocol_json: serde_json::to_string(&shell_spec.protocols)
+                protocol_json: serde_json::to_string(&app_spec.protocols)
                     .unwrap_or_else(|_| "{}".into()),
                 writer_epoch: 0,
                 health: "healthy".into(),
@@ -1958,14 +1980,14 @@ pub fn verify_and_confirm_boot_ready(
                     e,
                 )
             })?);
-            if dep_mut.pending_shell_release_id == Some(intent.release_id) {
-                dep_mut.pending_shell_release_id = None;
+            if dep_mut.pending_app_release_id == Some(intent.release_id) {
+                dep_mut.pending_app_release_id = None;
             }
             dep_mut.status_meta.bundle_sync_pending = false;
             dep_mut.status_meta.bundle_sync_error = None;
             let ver_hex = verified.id().to_hex();
             if let Some(ref mut rt) = dep_mut.current_runtime_set {
-                rt.shell_release = Some(ver_hex.clone());
+                rt.app_release = Some(ver_hex.clone());
                 rt.hook_release = Some(ver_hex);
                 rt.verified_healthy_at = Some(now);
                 dep_mut.last_known_good_set = Some(rt.clone());
@@ -2019,62 +2041,40 @@ fn validate_boot_ready_tx_and_nonce(
     intent: &DurableInstallIntent,
     evidence: &BootVerificationEvidence,
 ) -> UpdateResult<()> {
-    match intent.mode {
-        InstallMode::InstallAfterShellExit => {
-            if evidence.relaunch_tx_id.as_deref() != Some(intent.tx_id.as_str())
-                || evidence.relaunch_nonce.as_deref() != Some(intent.nonce.as_str())
-            {
-                return Err(UpdateError::new(
-                    ErrorStage::Restart,
-                    UpdateErrorCode::InvalidSignature,
-                    format!(
-                        "BootReady tx/nonce mismatch for restart tx {} (got tx={:?}, nonce_present={})",
-                        intent.tx_id,
-                        evidence.relaunch_tx_id,
-                        evidence.relaunch_nonce.is_some()
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        InstallMode::SyncWhileShellAlive => {
-            if evidence.relaunch_tx_id.is_none() && evidence.relaunch_nonce.is_none() {
-                // Natural launch from Dock/Finder after hot disk sync.
-                return Ok(());
-            }
-            let (Some(ref rtx), Some(ref rnonce)) =
-                (&evidence.relaunch_tx_id, &evidence.relaunch_nonce)
-            else {
-                return Err(UpdateError::new(
-                    ErrorStage::Restart,
-                    UpdateErrorCode::InvalidSignature,
-                    format!(
-                        "BootReady partial relaunch credentials rejected for pending install tx '{}' (tx_present={}, nonce_present={})",
-                        intent.tx_id,
-                        evidence.relaunch_tx_id.is_some(),
-                        evidence.relaunch_nonce.is_some()
-                    ),
-                ));
-            };
-            if rtx == &intent.tx_id && rnonce == &intent.nonce {
-                return Ok(());
-            }
-            if let Some(ref linked) = intent.linked_restart {
-                if rtx == &linked.restart_tx_id && rnonce == &linked.restart_nonce {
-                    return Ok(());
-                }
-            }
-            Err(UpdateError::new(
-                ErrorStage::Restart,
-                UpdateErrorCode::InvalidSignature,
-                format!(
-                    "BootReady relaunch tx '{rtx}' or nonce does not match pending install tx '{}' or its linked restart tx {:?}",
-                    intent.tx_id,
-                    intent.linked_restart.as_ref().map(|l| &l.restart_tx_id)
-                ),
-            ))
+    if evidence.relaunch_tx_id.is_none() && evidence.relaunch_nonce.is_none() {
+        // Natural launch from Dock/Finder after disk install.
+        return Ok(());
+    }
+    let (Some(ref rtx), Some(ref rnonce)) = (&evidence.relaunch_tx_id, &evidence.relaunch_nonce)
+    else {
+        return Err(UpdateError::new(
+            ErrorStage::Restart,
+            UpdateErrorCode::InvalidSignature,
+            format!(
+                "BootReady partial relaunch credentials rejected for pending install tx '{}' (tx_present={}, nonce_present={})",
+                intent.tx_id,
+                evidence.relaunch_tx_id.is_some(),
+                evidence.relaunch_nonce.is_some()
+            ),
+        ));
+    };
+    if rtx == &intent.tx_id && rnonce == &intent.nonce {
+        return Ok(());
+    }
+    if let Some(ref linked) = intent.linked_restart {
+        if rtx == &linked.restart_tx_id && rnonce == &linked.restart_nonce {
+            return Ok(());
         }
     }
+    Err(UpdateError::new(
+        ErrorStage::Restart,
+        UpdateErrorCode::InvalidSignature,
+        format!(
+            "BootReady relaunch tx '{rtx}' or nonce does not match pending install tx '{}' or its linked restart tx {:?}",
+            intent.tx_id,
+            intent.linked_restart.as_ref().map(|l| &l.restart_tx_id)
+        ),
+    ))
 }
 
 /// Durably associate an explicit or silent Shell restart transaction `(restart_tx_id, restart_nonce)`
@@ -2133,18 +2133,8 @@ pub fn bind_restart_tx_to_synced_install_intent(
                 ErrorStage::Restart,
                 UpdateErrorCode::RecoveryRequired,
                 format!(
-                    "cannot bind Shell restart tx {restart_tx_id} to pending install tx {} in state {:?}",
+                    "cannot bind App relay tx {restart_tx_id} to pending install tx {} in state {:?}",
                     intent.tx_id, intent.state
-                ),
-            ));
-        }
-        if intent.mode != InstallMode::SyncWhileShellAlive {
-            return Err(UpdateError::new(
-                ErrorStage::Restart,
-                UpdateErrorCode::RecoveryRequired,
-                format!(
-                    "cannot skip external installer for pending install tx {} in mode {:?}",
-                    intent.tx_id, intent.mode
                 ),
             ));
         }

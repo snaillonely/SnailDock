@@ -11,15 +11,22 @@ pub const CAP_BINARY_CHECKPOINT: &str = "binary_checkpoint_v4";
 pub const CAP_SEQUENCED_OUTPUT: &str = "sequenced_output";
 pub const CAP_INPUT_OWNERSHIP: &str = "input_ownership";
 pub const CAP_CLAIM_INPUT: &str = "claim_input";
-pub const CAP_HOT_EXEC_UPGRADE: &str = "hot_exec_upgrade_v1";
 pub const CAP_IDEMPOTENT_WRITE_OP: &str = "idempotent_write_op_v1";
 pub const CAP_STRICT_READONLY_ATTACH: &str = "strict_readonly_attach_v1";
 pub const CAP_TRANSFER_OWNERS: &str = "transfer_owners_v1";
 
+pub const MUX_REQUIRED_CAPABILITIES: &[&str] = &[
+    CAP_SEQUENCED_OUTPUT,
+    CAP_INPUT_OWNERSHIP,
+    CAP_CLAIM_INPUT,
+    CAP_IDEMPOTENT_WRITE_OP,
+    CAP_STRICT_READONLY_ATTACH,
+    CAP_TRANSFER_OWNERS,
+];
+
 pub const FRAME_TAG_REQUEST_JSON: u8 = 0x01;
 pub const FRAME_TAG_EVENT_JSON: u8 = 0x02;
 pub const FRAME_TAG_WRITE_INPUT: u8 = 0x03;
-pub const FRAME_TAG_PTY_OUTPUT: u8 = 0x04;
 pub const FRAME_TAG_PTY_OUTPUT_SEQ: u8 = 0x05;
 pub const FRAME_TAG_ATTACHED_BIN: u8 = 0x06;
 
@@ -200,15 +207,6 @@ pub_enum! {
         Resize { session_id: String, rows: u16, cols: u16 },
         SetPalette { session_id: String, fg: (u8, u8, u8), bg: (u8, u8, u8), cursor: (u8, u8, u8) },
         Kill { session_id: String }, ClientDetach { reason: String, grace_secs: u64 }, ShutdownIfIdle,
-        HotExecUpgrade {
-            binary_path: String,
-            #[serde(default)]
-            expected_version: Option<String>,
-            #[serde(default)]
-            tx_id: Option<String>,
-            #[serde(default)]
-            expected_exec_generation: Option<u64>,
-        },
     }
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
@@ -228,17 +226,14 @@ pub_enum! {
             #[serde(default)] last_tx_id: Option<String>,
             #[serde(default, skip_serializing_if = "Option::is_none")] daemon_exe_sha256: Option<String>,
             #[serde(default, skip_serializing_if = "Option::is_none")] daemon_build: Option<u64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] daemon_code_fp: Option<String>,
         },
         SessionList { sessions: Vec<MuxSessionSummary> },
         Spawned { session_id: String, child_pid: i32, rows: u16, cols: u16 },
         Attached {
             session_id: String, child_pid: i32, rows: u16, cols: u16, cwd: String, title: String,
             exited: bool, exit_code: i32,
-            #[serde(default)] seed_history_b64: Option<String>,
-            #[serde(default)] seed_divider: Option<String>,
-            #[serde(default)] seed_scrollback_only: bool,
             #[serde(default)] replay_b64: String,
-            #[serde(default)] used_raw_only: bool,
             #[serde(default)] modes: Option<MuxTerminalModes>,
             #[serde(default = "default_generation")] generation: u64,
             #[serde(default)] seq: u64, #[serde(default)] owner_claimed: bool,
@@ -280,7 +275,6 @@ pub_enum! {
         },
         ResyncRequired { session_id: String, reason: String, current_seq: u64 },
         Exited { session_id: String, exit_code: i32 },
-        HotExecScheduled { pid: u32, target_binary: String, session_count: usize },
         Ack { request: String }, Error { request: String, message: String },
     }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use snaildock_domain::{build_component_release_info, ComponentReleaseInfo, SHELL_ACTIVATION_EPOCH};
+use snaildock_domain::{build_component_release_info, ComponentReleaseInfo};
 use snaildock_update::{
     attempt_bounded_rollback_to_backup, compute_bundle_tree_seal, current_pid_start_identity,
     execute_install_request, generate_ed25519_keypair, has_verified_boot_receipt,
@@ -19,10 +19,10 @@ use snaildock_update::{
     verify_and_confirm_boot_ready, wait_for_process_exit_by_identity, AppleSignaturePolicy,
     ArchiveSpec, BootReadyOutcome, BootVerificationEvidence, BundleAdapter, BundleSpec,
     BundleVerificationReport, Cancellation, ComponentId, ComponentSpec, DurableInstallIntent,
-    ErrorStage, InstallFaultPoint, InstallMode, InstallReconciliation, InstallRequest,
-    InstalledBundleCheck, LocalFileSource, ProtocolRange, ReleaseChannel, ReleasePayload,
-    TrustRoot, TrustedPublicKey, UpdateEngine, UpdateError, UpdateErrorCode, UpdateResult,
-    PRODUCT_NAME, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
+    ErrorStage, InstallFaultPoint, InstallReconciliation, InstallRequest, InstalledBundleCheck,
+    LocalFileSource, ProtocolRange, ReleaseChannel, ReleasePayload, TrustRoot, TrustedPublicKey,
+    UpdateEngine, UpdateError, UpdateErrorCode, UpdateResult, PRODUCT_NAME, STABLE_BUNDLE_ID,
+    UPDATE_ENGINE_SCHEMA_V2,
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -158,9 +158,9 @@ impl BundleAdapter for R03Adapter {
         _: &Path,
     ) -> UpdateResult<ComponentReleaseInfo> {
         Ok(build_component_release_info(
-            "shell",
-            &[("surface", (1, 1)), ("control", (1, 1))],
-            Some(SHELL_ACTIVATION_EPOCH),
+            "app",
+            &[("control", (1, 1))],
+            None,
             None,
             None,
             None,
@@ -221,20 +221,15 @@ fn build_fixture(
         let abs = app_dir.join(rel);
         let mut protocols = BTreeMap::new();
         match cid {
-            ComponentId::Shell => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
+            ComponentId::App => {
                 protocols.insert("control".into(), ProtocolRange(1, 1));
-            }
-            ComponentId::UiWorker => {
-                protocols.insert("surface".into(), ProtocolRange(1, 1));
                 protocols.insert("mux".into(), ProtocolRange(1, 1));
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
             }
             ComponentId::Muxd => {
                 protocols.insert("mux".into(), ProtocolRange(1, 1));
             }
-            ComponentId::Cored | ComponentId::Hook => {
-                protocols.insert("cored".into(), ProtocolRange(1, 1));
+            ComponentId::Hook => {
+                protocols.insert("hook".into(), ProtocolRange(1, 1));
             }
         }
         components.push(ComponentSpec {
@@ -245,24 +240,13 @@ fn build_fixture(
             code_id: cid.expected_code_id(STABLE_BUNDLE_ID),
             build_id: format!("{}-{version}-b{build}", cid.as_str()),
             protocols,
-            activation_epoch: (cid == ComponentId::Shell).then_some(SHELL_ACTIVATION_EPOCH),
-            handoff_read: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(ProtocolRange(1, 1)),
-            handoff_write: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(1),
-            db_read: (cid == ComponentId::Cored).then_some(ProtocolRange(1, 1)),
-            db_write: (cid == ComponentId::Cored).then_some(1),
+            handoff_read: None,
+            handoff_write: None,
         });
     }
 
     let payload = ReleasePayload {
-        schema: UPDATE_ENGINE_SCHEMA_V1,
+        schema: UPDATE_ENGINE_SCHEMA_V2,
         product: PRODUCT_NAME.into(),
         bundle_id: STABLE_BUNDLE_ID.into(),
         channel: ReleaseChannel::Stable,
@@ -275,7 +259,7 @@ fn build_fixture(
         published_at: "2026-12-26T00:00:00Z".into(),
         key_id: "r03-k1".into(),
         min_macos: "13.0".into(),
-        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V1,
+        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V2,
         apple_team_id: "TEAM123456".into(),
         archive: ArchiveSpec {
             format: "dmg".into(),
@@ -307,16 +291,14 @@ fn valid_evidence(target_app: &Path, build: u64, tx: Option<&str>, nonce: Option
         running_bundle_path: target_app.to_path_buf(),
         running_version: "0.2.0".into(),
         running_build: build,
-        running_shell_pid: std::process::id(),
-        running_shell_pid_start_identity: current_pid_start_identity(),
+        running_app_pid: std::process::id(),
+        running_app_pid_start_identity: current_pid_start_identity(),
         relaunch_tx_id: tx.map(str::to_string),
         relaunch_nonce: nonce.map(str::to_string),
-        worker_first_frame_ok: true,
-        worker_main_thread_ok: true,
+        app_first_frame_ok: true,
+        app_main_thread_ok: true,
         window_and_drafts_restored: true,
         muxd_healthy: true,
-        cored_healthy: true,
-        cored_authority_ok: true,
     }
 }
 
@@ -399,11 +381,7 @@ fn r03_boot_ready_rejects_corrupted_wrong_nonce_tx_build_path_unhealthy_and_supp
         expected_new_tree_sha256: Some(fx2.payload.bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::InstallAfterShellExit,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: Some(chrono::Utc::now().timestamp() + 300),
@@ -420,17 +398,21 @@ fn r03_boot_ready_rejects_corrupted_wrong_nonce_tx_build_path_unhealthy_and_supp
     let backup = outcome.backup_path.clone().expect("backup preserved before BootReady");
     assert!(backup.is_dir());
 
-    // Mark pending_shell_release_id = v2 to verify it is NOT cleared until BootReady passes!
+    // Mark pending_app_release_id = v2 to verify it is NOT cleared until BootReady passes!
     {
         let mut dep = engine.journal().load_deployment().unwrap();
-        dep.pending_shell_release_id = Some(verified2.id());
+        dep.pending_app_release_id = Some(verified2.id());
         engine.journal().save_deployment(&dep).unwrap();
     }
 
-    // 1. Missing tx/nonce for InstallAfterShellExit -> REJECTED, backup preserved!
+    // 1. Partial relaunch credentials (tx without nonce or nonce without tx) -> REJECTED, backup preserved!
     assert!(verify_and_confirm_boot_ready(
         engine.store(), engine.trust(), engine.adapter().as_ref(), engine.journal(),
-        &valid_evidence(&target_app, 20, None, None), None,
+        &valid_evidence(&target_app, 20, Some("tx-restart-20"), None), None,
+    ).is_err());
+    assert!(verify_and_confirm_boot_ready(
+        engine.store(), engine.trust(), engine.adapter().as_ref(), engine.journal(),
+        &valid_evidence(&target_app, 20, None, Some("nonce-secret-20")), None,
     ).is_err());
     assert!(backup.is_dir());
 
@@ -458,7 +440,7 @@ fn r03_boot_ready_rejects_corrupted_wrong_nonce_tx_build_path_unhealthy_and_supp
         &valid_evidence(&other_app, 20, Some("tx-restart-20"), Some("nonce-secret-20")), None,
     ).is_err());
 
-    // 6. Unreachable daemon / unhealthy worker -> REJECTED!
+    // 6. Unreachable muxd / unhealthy App -> REJECTED!
     let mut bad_health = valid_evidence(&target_app, 20, Some("tx-restart-20"), Some("nonce-secret-20"));
     bad_health.muxd_healthy = false;
     assert!(verify_and_confirm_boot_ready(
@@ -466,15 +448,15 @@ fn r03_boot_ready_rejects_corrupted_wrong_nonce_tx_build_path_unhealthy_and_supp
         &bad_health, None,
     ).is_err());
     bad_health.muxd_healthy = true;
-    bad_health.cored_authority_ok = false;
+    bad_health.app_main_thread_ok = false;
     assert!(verify_and_confirm_boot_ready(
         engine.store(), engine.trust(), engine.adapter().as_ref(), engine.journal(),
         &bad_health, None,
     ).is_err());
 
-    // Backup AND pending_shell_release_id MUST still be untouched, and NO receipt yet!
+    // Backup AND pending_app_release_id MUST still be untouched, and NO receipt yet!
     assert!(backup.is_dir());
-    assert_eq!(engine.journal().load_deployment().unwrap().pending_shell_release_id, Some(verified2.id()));
+    assert_eq!(engine.journal().load_deployment().unwrap().pending_app_release_id, Some(verified2.id()));
     assert!(!has_verified_boot_receipt(
         engine.journal(), "tx-restart-20", "nonce-secret-20", verified2.id(),
         &fx2.payload.bundle.tree_sha256, &target_app
@@ -492,7 +474,7 @@ fn r03_boot_ready_rejects_corrupted_wrong_nonce_tx_build_path_unhealthy_and_supp
         engine.journal(), "tx-restart-20", "nonce-secret-20", verified2.id(),
         &fx2.payload.bundle.tree_sha256, &target_app
     ).unwrap());
-    assert!(engine.journal().load_deployment().unwrap().pending_shell_release_id.is_none());
+    assert!(engine.journal().load_deployment().unwrap().pending_app_release_id.is_none());
 
     // 8. Retry via reconcile_interrupted_install cleans up backup cleanly & idempotently!
     let rec = reconcile_interrupted_install(
@@ -524,11 +506,7 @@ fn r03_boot_ready_rejects_corrupted_wrong_nonce_tx_build_path_unhealthy_and_supp
         expected_new_tree_sha256: Some(fx3.payload.bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: None,
@@ -572,7 +550,7 @@ fn r03_boot_ready_rejects_corrupted_wrong_nonce_tx_build_path_unhealthy_and_supp
         superseded_installs: Vec::new(),
         replaced_unconfirmed: None,
         linked_restart: None,
-        mode: InstallMode::SyncWhileShellAlive,
+        await_boot_receipt: true,
         silent_relaunch: false,
         used_apfs_swap: true,
         state: snaildock_update::InstallIntentState::InstalledAwaitingBootReady,
@@ -640,11 +618,7 @@ fn r03_bounded_rollback_budget_and_pid_reuse_detection() {
         expected_new_tree_sha256: Some(fx2.payload.bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::InstallAfterShellExit,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: None,
@@ -812,11 +786,7 @@ fn r03_install_crash_child_driver() {
         expected_new_tree_sha256: Some(fx2.payload.bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: chrono::Utc::now().timestamp(),
         expires_at_epoch: None,
@@ -957,11 +927,7 @@ fn p0_01_consecutive_unconfirmed_installs_preserve_healthy_baseline_bound_backup
         expected_new_tree_sha256: Some(fx_b.payload.bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: now,
         expires_at_epoch: Some(now + 300),
@@ -1004,11 +970,7 @@ fn p0_01_consecutive_unconfirmed_installs_preserve_healthy_baseline_bound_backup
         expected_new_tree_sha256: Some(fx_c.payload.bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::SyncWhileShellAlive,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: now,
         expires_at_epoch: Some(now + 300),
@@ -1136,11 +1098,7 @@ fn p0_01_fault_boundaries_double_recover_orphan_doctor_and_100_round_backup_conv
             expected_new_tree_sha256: Some(fx_b.payload.bundle.tree_sha256.clone()),
             recorded_target_path: target_app.clone(),
             channel: ReleaseChannel::Stable,
-            mode: InstallMode::SyncWhileShellAlive,
-            expected_shell_pid: None,
-            expected_shell_pid_start_identity: None,
-            expected_helper_sha256: None,
-            ready_ack_socket: None,
+            await_boot_receipt: true,
             silent_relaunch: false,
             created_at_epoch: now,
             expires_at_epoch: Some(now + 300),
@@ -1201,11 +1159,7 @@ fn p0_01_fault_boundaries_double_recover_orphan_doctor_and_100_round_backup_conv
             expected_new_tree_sha256: Some(fx_c.payload.bundle.tree_sha256.clone()),
             recorded_target_path: target_app.clone(),
             channel: ReleaseChannel::Stable,
-            mode: InstallMode::SyncWhileShellAlive,
-            expected_shell_pid: None,
-            expected_shell_pid_start_identity: None,
-            expected_helper_sha256: None,
-            ready_ack_socket: None,
+            await_boot_receipt: true,
             silent_relaunch: false,
             created_at_epoch: now,
             expires_at_epoch: Some(now + 300),
@@ -1260,11 +1214,7 @@ fn p0_01_fault_boundaries_double_recover_orphan_doctor_and_100_round_backup_conv
             expected_new_tree_sha256: Some(fx_c.payload.bundle.tree_sha256.clone()),
             recorded_target_path: target_app.clone(),
             channel: ReleaseChannel::Stable,
-            mode: InstallMode::SyncWhileShellAlive,
-            expected_shell_pid: None,
-            expected_shell_pid_start_identity: None,
-            expected_helper_sha256: None,
-            ready_ack_socket: None,
+            await_boot_receipt: true,
             silent_relaunch: false,
             created_at_epoch: now,
             expires_at_epoch: Some(now + 300),
@@ -1311,11 +1261,7 @@ fn p0_01_fault_boundaries_double_recover_orphan_doctor_and_100_round_backup_conv
                 expected_new_tree_sha256: Some(fx_c.payload.bundle.tree_sha256.clone()),
                 recorded_target_path: target_app.clone(),
                 channel: ReleaseChannel::Stable,
-                mode: InstallMode::SyncWhileShellAlive,
-                expected_shell_pid: None,
-                expected_shell_pid_start_identity: None,
-                expected_helper_sha256: None,
-                ready_ack_socket: None,
+                await_boot_receipt: true,
                 silent_relaunch: false,
                 created_at_epoch: now,
                 expires_at_epoch: Some(now + 300),
@@ -1336,11 +1282,7 @@ fn p0_01_fault_boundaries_double_recover_orphan_doctor_and_100_round_backup_conv
                 expected_new_tree_sha256: Some(fx_d.payload.bundle.tree_sha256.clone()),
                 recorded_target_path: target_app.clone(),
                 channel: ReleaseChannel::Stable,
-                mode: InstallMode::SyncWhileShellAlive,
-                expected_shell_pid: None,
-                expected_shell_pid_start_identity: None,
-                expected_helper_sha256: None,
-                ready_ack_socket: None,
+                await_boot_receipt: true,
                 silent_relaunch: false,
                 created_at_epoch: now,
                 expires_at_epoch: Some(now + 300),
@@ -1363,9 +1305,9 @@ fn p0_01_fault_boundaries_double_recover_orphan_doctor_and_100_round_backup_conv
         assert_eq!(doc["install_artifacts"]["tracked_count"].as_u64(), Some(1));
         assert_eq!(doc["install_artifacts"]["orphan_count"].as_u64(), Some(1));
 
-        // Restart crash before BootReady (worker_first_frame_ok=false) -> rejected, backup retained!
+        // Restart crash before BootReady (app_first_frame_ok=false) -> rejected, backup retained!
         let mut bad_ev = valid_evidence(&target_app, 4, None, None);
-        bad_ev.worker_first_frame_ok = false;
+        bad_ev.app_first_frame_ok = false;
         assert!(verify_and_confirm_boot_ready(
             engine.store(),
             engine.trust(),
@@ -1446,11 +1388,7 @@ fn p0_01_fault_boundaries_double_recover_orphan_doctor_and_100_round_backup_conv
                 expected_new_tree_sha256: Some(fx.payload.bundle.tree_sha256.clone()),
                 recorded_target_path: target_app.clone(),
                 channel: ReleaseChannel::Stable,
-                mode: InstallMode::SyncWhileShellAlive,
-                expected_shell_pid: None,
-                expected_shell_pid_start_identity: None,
-                expected_helper_sha256: None,
-                ready_ack_socket: None,
+                await_boot_receipt: true,
                 silent_relaunch: false,
                 created_at_epoch: now,
                 expires_at_epoch: Some(now + 300),

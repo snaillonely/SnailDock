@@ -275,7 +275,9 @@ pub fn save_session_atomic(
     alias_lock: &Arc<Mutex<()>>,
     force_overwrite: bool,
 ) -> Result<(DiskVersion, bool), FileSaveError> {
-    if snaildock_runtime::is_tier2_shadow_readonly() {
+    if snaildock_runtime::is_standby_relay_mode()
+        || snaildock_storage::is_storage_standby_readonly()
+    {
         return Err(FileSaveError::ShadowWorkerReadOnly);
     }
     if !session.can_edit() {
@@ -293,56 +295,13 @@ pub fn save_session_atomic(
         .map(|id| id.canonical_path.clone())
         .ok_or(FileSaveError::NoBackingPath)?;
 
-    let (op_id, saving_rev, snap) = session.begin_save(force_overwrite).map_err(|e| match e {
+    let (op_id, _saving_rev, snap) = session.begin_save(force_overwrite).map_err(|e| match e {
         snaildock_document::SessionError::ReadOnly(r)
         | snaildock_document::SessionError::CannotSaveSource(r) => FileSaveError::ReadOnly(r),
         snaildock_document::SessionError::SaveAlreadyInFlight { .. } => FileSaveError::InFlightSave,
         snaildock_document::SessionError::ExternalConflict => FileSaveError::ExternalConflict,
         other => FileSaveError::Io(other.to_string()),
     })?;
-
-    let active_input_op = crate::remote_hooks::current_active_input_op().map(|(id, _, _)| id);
-    let cored_save_op_key = active_input_op
-        .as_deref()
-        .map(|id| format!("doc-save:{id}:{}:{saving_rev:?}", path.display()));
-    if let (Some(ref key), Some(cored)) = (
-        cored_save_op_key.as_ref(),
-        snaildock_runtime::active_cored_client(),
-    ) {
-        match cored.claim_side_effect_op(key) {
-            Ok(false) => {
-                // Deduplicated: this exact save op was already claimed & committed in cored!
-                let cur_disk = read_disk_version(&path).unwrap_or(DiskVersion {
-                    mtime_ns: file_mtime_ns(&path),
-                    byte_len: 0,
-                    digest: ContentDigest::from_bytes(b""),
-                    physical_alias: FileIdentity::from_path(path.clone()).physical_alias,
-                });
-                let _ = session.confirm_save(op_id, cur_disk);
-                if let Some(ref raw_id) = active_input_op {
-                    crate::remote_hooks::record_active_input_op_outcome(
-                        raw_id.clone(),
-                        snaildock_domain::OpCommitStatus::Committed,
-                        Some(format!("doc_save_deduplicated rev={saving_rev:?}")),
-                    );
-                }
-                return Ok((cur_disk, false));
-            }
-            Ok(true) => {}
-            Err(err) => {
-                let msg = err.to_string();
-                session.fail_save(op_id, msg.clone());
-                if let Some(ref raw_id) = active_input_op {
-                    crate::remote_hooks::record_active_input_op_outcome(
-                        raw_id.clone(),
-                        snaildock_domain::OpCommitStatus::ConfirmedNotExecuted,
-                        Some(msg.clone()),
-                    );
-                }
-                return Err(FileSaveError::Io(msg));
-            }
-        }
-    }
 
     let disk_bytes = match snap.encode_for_disk() {
         Ok(b) => b,
@@ -424,13 +383,6 @@ pub fn save_session_atomic(
         physical_alias: identity.physical_alias,
     };
     let _ = session.confirm_save(op_id, new_disk);
-    if let Some(raw_id) = active_input_op {
-        crate::remote_hooks::record_active_input_op_outcome(
-            raw_id,
-            snaildock_domain::OpCommitStatus::Committed,
-            Some(format!("doc_save_committed rev={saving_rev:?}")),
-        );
-    }
     Ok((new_disk, hardlink_warning))
 }
 
@@ -440,7 +392,9 @@ pub fn save_snapshot_as(
     snapshot: &SourceSnapshot,
     target_path: &Path,
 ) -> Result<DiskVersion, FileSaveError> {
-    if snaildock_runtime::is_tier2_shadow_readonly() {
+    if snaildock_runtime::is_standby_relay_mode()
+        || snaildock_storage::is_storage_standby_readonly()
+    {
         return Err(FileSaveError::ShadowWorkerReadOnly);
     }
     let bytes = snapshot

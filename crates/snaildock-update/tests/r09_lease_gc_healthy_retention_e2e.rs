@@ -12,10 +12,10 @@ use snaildock_update::{
     sha256_file_hex, sign_release_payload, AppleSignaturePolicy, ArchiveSpec, AttemptRow,
     AttemptStatus, BundleAdapter, BundleSpec, BundleVerificationReport, Cancellation, ComponentId,
     ComponentSpec, DownloadProgress, DurableInstallIntent, ErrorStage, InstallIntentState,
-    InstallMode, InstalledBundleCheck, LeaseRow, LocalFileSource, ProtocolRange, ReleaseCandidate,
-    ReleaseChannel, ReleaseId, ReleasePayload, ReleaseSource, RuntimeCommitBatch, RuntimeSetRecord,
-    TrustRoot, TrustedPublicKey, UpdateEngine, UpdateError, UpdateErrorCode, UpdateResult,
-    ENVELOPE_FORMAT_V1, PRODUCT_NAME, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
+    InstalledBundleCheck, LeaseRow, LocalFileSource, ProtocolRange, ReleaseCandidate,
+    ReleaseChannel, ReleaseId, ReleasePayload, ReleaseSource, RuntimeSetRecord, TrustRoot,
+    TrustedPublicKey, UpdateEngine, UpdateError, UpdateErrorCode, UpdateResult,
+    ENVELOPE_FORMAT_V2, PRODUCT_NAME, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V2,
 };
 
 struct R09FixtureAdapter {
@@ -133,9 +133,9 @@ impl BundleAdapter for R09FixtureAdapter {
         _isolated_data_dir: &Path,
     ) -> UpdateResult<ComponentReleaseInfo> {
         Ok(build_component_release_info(
-            "shell",
-            &[("surface", (1, 1)), ("control", (1, 1))],
-            Some(1),
+            "app",
+            &[("control", (1, 1))],
+            None,
             None,
             None,
             None,
@@ -168,10 +168,18 @@ fn create_fixture(
         let sha = sha256_file_hex(&p).unwrap();
         let size = fs::metadata(&p).unwrap().len();
         let mut protocols = BTreeMap::new();
-        protocols.insert("surface".into(), ProtocolRange(1, 1));
-        protocols.insert("mux".into(), ProtocolRange(1, 1));
-        protocols.insert("cored".into(), ProtocolRange(1, 1));
-        protocols.insert("control".into(), ProtocolRange(1, 1));
+        match cid {
+            ComponentId::App => {
+                protocols.insert("control".into(), ProtocolRange(1, 1));
+                protocols.insert("mux".into(), ProtocolRange(1, 1));
+            }
+            ComponentId::Muxd => {
+                protocols.insert("mux".into(), ProtocolRange(1, 1));
+            }
+            ComponentId::Hook => {
+                protocols.insert("hook".into(), ProtocolRange(1, 1));
+            }
+        }
         components.push(ComponentSpec {
             id: cid,
             path: cid.bundle_rel_path().into(),
@@ -180,19 +188,8 @@ fn create_fixture(
             code_id: cid.expected_code_id(STABLE_BUNDLE_ID),
             build_id: format!("{}-0.2.0-b{build}", cid.as_str()),
             protocols,
-            activation_epoch: (cid == ComponentId::Shell).then_some(1),
-            handoff_read: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(ProtocolRange(1, 1)),
-            handoff_write: matches!(
-                cid,
-                ComponentId::UiWorker | ComponentId::Muxd | ComponentId::Cored
-            )
-            .then_some(1),
-            db_read: (cid == ComponentId::Cored).then_some(ProtocolRange(1, 1)),
-            db_write: (cid == ComponentId::Cored).then_some(1),
+            handoff_read: None,
+            handoff_write: None,
         });
     }
     fs::write(
@@ -214,7 +211,7 @@ fn create_fixture(
     adapter.register_dmg(&dmg_sha, app_dir);
 
     let payload = ReleasePayload {
-        schema: UPDATE_ENGINE_SCHEMA_V1,
+        schema: UPDATE_ENGINE_SCHEMA_V2,
         product: PRODUCT_NAME.into(),
         bundle_id: STABLE_BUNDLE_ID.into(),
         channel: ReleaseChannel::Stable,
@@ -227,7 +224,7 @@ fn create_fixture(
         published_at: "2026-12-26T00:00:00Z".into(),
         key_id: "r09-key".into(),
         min_macos: "14.0".into(),
-        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V1,
+        min_update_engine_schema: UPDATE_ENGINE_SCHEMA_V2,
         apple_team_id: "TEAM123456".into(),
         archive: ArchiveSpec {
             format: "dmg".into(),
@@ -244,7 +241,7 @@ fn create_fixture(
         },
     };
     let (env, raw_env) = sign_release_payload(priv_k, "r09-key", &payload).unwrap();
-    assert_eq!(env.format, ENVELOPE_FORMAT_V1);
+    assert_eq!(env.format, ENVELOPE_FORMAT_V2);
     let envelope_path = root.join(format!("{name}-b{build}.release.json"));
     fs::write(&envelope_path, raw_env).unwrap();
     FixtureRelease {
@@ -307,8 +304,8 @@ fn commit_healthy_release(engine: &UpdateEngine, tx_id: &str, rid: ReleaseId, ts
         target_release_id: Some(rid),
         source_runtime_set_id: None,
         operation: snaildock_domain::UpdateOperation::Apply,
-        phase: UpdatePhase::Observing,
-        status: AttemptStatus::Running,
+        phase: UpdatePhase::FullyApplied,
+        status: AttemptStatus::Completed,
         retry_after: None,
         created_at: ts,
         updated_at: ts,
@@ -317,31 +314,20 @@ fn commit_healthy_release(engine: &UpdateEngine, tx_id: &str, rid: ReleaseId, ts
         cleanup_pending: false,
     })
     .unwrap();
-    j.commit_runtime_transaction(&RuntimeCommitBatch {
-        tx_id: tx_id.into(),
-        step_no: None,
-        step_outcome: None,
-        step_observed_identity: None,
-        component_instances: Vec::new(),
-        new_runtime_set: RuntimeSetRecord {
-            set_id: format!("rt-{tx_id}"),
-            shell_release: Some(rid.to_hex()),
-            worker_release: Some(rid.to_hex()),
-            muxd_release: Some(rid.to_hex()),
-            cored_release: Some(rid.to_hex()),
-            hook_release: Some(rid.to_hex()),
-            verified_healthy_at: Some(ts),
-        },
-        new_phase: UpdatePhase::FullyApplied,
-        new_attempt_status: AttemptStatus::Completed,
-        pending_shell_release_id: None,
-        clear_inflight_tx: true,
-        cleanup_pending: false,
-        note: None,
-        committed_at: ts,
-        status_meta: None,
-    })
-    .unwrap();
+    j.mark_release_healthy(rid, ts).unwrap();
+    let mut dep = j.load_deployment().unwrap();
+    if let Some(prev) = dep.current_runtime_set.take() {
+        dep.last_known_good_set = Some(prev);
+    }
+    dep.current_runtime_set = Some(RuntimeSetRecord {
+        set_id: format!("rt-{tx_id}"),
+        app_release: Some(rid.to_hex()),
+        muxd_release: Some(rid.to_hex()),
+        hook_release: Some(rid.to_hex()),
+        verified_healthy_at: Some(ts),
+    });
+    dep.inflight_tx_id = None;
+    j.save_deployment(&dep).unwrap();
 }
 
 /// R09 pre-fix reproduction & core verification:
@@ -468,7 +454,7 @@ fn r09_healthy_retention_pending_install_pid_reuse_and_unknown_owner_preservatio
             superseded_installs: Vec::new(),
             replaced_unconfirmed: None,
             linked_restart: None,
-            mode: InstallMode::InstallAfterShellExit,
+            await_boot_receipt: true,
             silent_relaunch: false,
             used_apfs_swap: true,
             state: InstallIntentState::InstalledAwaitingBootReady,
@@ -756,7 +742,7 @@ fn r09_concurrent_gc_during_prepare_open_commit_rollback_and_recovery() {
         engine.open_verified(ver_b.id()).is_ok(),
         "atomic activation lease must protect candidate B from concurrent GC even without desired_release_id"
     );
-    // Commit mixed-generation runtime set (muxd=A, worker=B), then release tx leases!
+    // Commit mixed-generation runtime set (muxd=A, app=B), then release tx leases!
     engine
         .journal()
         .save_attempt(&AttemptRow {
@@ -764,8 +750,8 @@ fn r09_concurrent_gc_during_prepare_open_commit_rollback_and_recovery() {
             target_release_id: Some(ver_b.id()),
             source_runtime_set_id: Some("rt-tx-conc-a".into()),
             operation: snaildock_domain::UpdateOperation::Apply,
-            phase: UpdatePhase::Observing,
-            status: AttemptStatus::Running,
+            phase: UpdatePhase::PartialCompatible,
+            status: AttemptStatus::Committed,
             retry_after: None,
             created_at: now,
             updated_at: now,
@@ -774,33 +760,21 @@ fn r09_concurrent_gc_during_prepare_open_commit_rollback_and_recovery() {
             cleanup_pending: false,
         })
         .unwrap();
-    engine
-        .journal()
-        .commit_runtime_transaction(&RuntimeCommitBatch {
-            tx_id: "tx-apply-b".into(),
-            step_no: None,
-            step_outcome: None,
-            step_observed_identity: None,
-            component_instances: Vec::new(),
-            new_runtime_set: RuntimeSetRecord {
-                set_id: "rt-tx-apply-b".into(),
-                shell_release: Some(staged_a.id().to_hex()),
-                worker_release: Some(ver_b.id().to_hex()),
-                muxd_release: Some(staged_a.id().to_hex()),
-                cored_release: Some(ver_b.id().to_hex()),
-                hook_release: Some(staged_a.id().to_hex()),
-                verified_healthy_at: Some(now),
-            },
-            new_phase: UpdatePhase::PartialCompatible,
-            new_attempt_status: AttemptStatus::Committed,
-            pending_shell_release_id: Some(ver_b.id()),
-            clear_inflight_tx: true,
-            cleanup_pending: false,
-            note: None,
-            committed_at: now,
-            status_meta: None,
-        })
-        .unwrap();
+    engine.journal().mark_release_healthy(ver_b.id(), now).unwrap();
+    {
+        let mut dep = engine.journal().load_deployment().unwrap();
+        dep.last_known_good_set = dep.current_runtime_set.take();
+        dep.current_runtime_set = Some(RuntimeSetRecord {
+            set_id: "rt-tx-apply-b".into(),
+            app_release: Some(ver_b.id().to_hex()),
+            muxd_release: Some(staged_a.id().to_hex()),
+            hook_release: Some(staged_a.id().to_hex()),
+            verified_healthy_at: Some(now),
+        });
+        dep.pending_app_release_id = Some(ver_b.id());
+        dep.inflight_tx_id = None;
+        engine.journal().save_deployment(&dep).unwrap();
+    }
     lease_b.release().unwrap();
 
     // 3. Install B to isolated target (over A) and roll back to backup under concurrent GC!
@@ -814,11 +788,7 @@ fn r09_concurrent_gc_during_prepare_open_commit_rollback_and_recovery() {
         expected_new_tree_sha256: Some(fx_b.payload.bundle.tree_sha256.clone()),
         recorded_target_path: target_app.clone(),
         channel: ReleaseChannel::Stable,
-        mode: InstallMode::InstallAfterShellExit,
-        expected_shell_pid: None,
-        expected_shell_pid_start_identity: None,
-        expected_helper_sha256: None,
-        ready_ack_socket: None,
+        await_boot_receipt: true,
         silent_relaunch: false,
         created_at_epoch: now,
         expires_at_epoch: Some(now + 300),
