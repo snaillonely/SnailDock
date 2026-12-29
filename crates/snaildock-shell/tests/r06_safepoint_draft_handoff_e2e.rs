@@ -1249,18 +1249,29 @@ fn r06_silent_vs_explicit_shell_restart_safepoints_0600_checkpoint_and_external_
     let err = coord.restart_shell_sync(true).unwrap_err();
     assert_eq!(err.code, UpdateErrorCode::BusySafePoint);
 
-    // 1b. Inactive app + native fullscreen blocks silent restart.
+    // 1b. Inactive app + in-flight atomic save blocks silent restart.
     pres.set_app_active(false);
     pres.set_fullscreen(1, true);
+    write_activity(&activity_file, 2, false, true, true, false);
     let err = coord.restart_shell_sync(true).unwrap_err();
     assert_eq!(err.code, UpdateErrorCode::BusySafePoint);
+    assert!(err.message.to_lowercase().contains("save"));
 
-    // 1c. Inactive app + not fullscreen + dirty_unsaved_draft=true MUST STILL block silent restart!
-    pres.set_fullscreen(1, false);
-    write_activity(&activity_file, 2, false, true, false, false);
+    // 1c. Inactive app + interactive modal blocks silent restart.
+    write_activity(&activity_file, 2, true, true, false, false);
     let err = coord.restart_shell_sync(true).unwrap_err();
     assert_eq!(err.code, UpdateErrorCode::BusySafePoint);
-    assert!(err.message.to_lowercase().contains("draft"));
+    assert!(err.message.to_lowercase().contains("modal"));
+
+    // 1d. Inactive app + native fullscreen + dirty draft IS allowed by relaxed silent safepoint
+    //     (protected by verified 0600 checkpoint), and STILL aborts if Worker export is incoherent!
+    write_activity(&activity_file, 2, false, true, false, false);
+    fs::write(&incoherent_flag, "1").unwrap();
+    let err = coord.restart_shell_sync(true).unwrap_err();
+    assert_eq!(err.code, UpdateErrorCode::BusySafePoint);
+    assert!(orch.active_worker_pid().is_some(), "old worker must stay alive");
+    let _ = fs::remove_file(&incoherent_flag);
+    pres.set_fullscreen(1, false);
 
     // === 2. EXPLICIT RESTART SAFE-POINT CHECKS ===
     // 2a. Explicit restart MUST still defer while atomic save is in flight!

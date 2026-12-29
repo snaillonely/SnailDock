@@ -638,11 +638,18 @@ impl SnailDockCoordinator {
     }
 
     fn drain_incoming_hooks(&mut self, active_sid: Option<&str>) -> (bool, bool, bool) {
+        if crate::is_standby_relay_mode() {
+            return (false, false, false);
+        }
         let mut hooks = std::mem::take(&mut *self.incoming_hooks.lock());
         let cored_hooks = crate::cored_client::drain_cored_hooks_since_last();
         if !cored_hooks.is_empty() {
             hooks.extend(cored_hooks);
         }
+        if hooks.is_empty() {
+            return (false, false, false);
+        }
+        hooks.retain(|env| crate::accept_deduped_hook_event_id(&env.event_id, self.storage.data_dir()));
         let (mut ch, mut hub, mut pers, mut trans) = (false, false, false, Vec::new());
         for env in hooks {
             let Some(s) = self.sessions.iter_mut().find(|s| {

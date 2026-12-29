@@ -6202,14 +6202,23 @@ checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 name = "snaildock"
 version = "0.1.11"
 dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
  "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
+ "gpui",
+ "libc",
+ "parking_lot",
+ "serde",
  "serde_json",
  "snaildock-domain",
  "snaildock-platform",
+ "snaildock-runtime",
  "snaildock-shell",
+ "snaildock-storage",
  "snaildock-sys",
+ "snaildock-terminal",
  "snaildock-ui",
  "snaildock-update",
  "uuid",
@@ -6271,22 +6280,6 @@ dependencies = [
  "snaildock-document",
  "unicode-segmentation",
  "unicode-width",
-]
-
-[[package]]
-name = "snaildock-cored"
-version = "0.1.11"
-dependencies = [
- "anyhow",
- "libc",
- "parking_lot",
- "serde",
- "serde_json",
- "snaildock-domain",
- "snaildock-platform",
- "snaildock-runtime",
- "snaildock-storage",
- "snaildock-sys",
 ]
 
 [[package]]
@@ -6427,10 +6420,12 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "parking_lot",
+ "serde",
  "serde_json",
  "snaildock-domain",
  "snaildock-platform",
  "snaildock-runtime",
+ "snaildock-storage",
  "snaildock-sys",
  "snaildock-terminal",
  "snaildock-update",
@@ -6511,22 +6506,6 @@ dependencies = [
  "snaildock-storage",
  "snaildock-terminal",
  "zed-reqwest",
-]
-
-[[package]]
-name = "snaildock-ui-worker"
-version = "0.1.11"
-dependencies = [
- "anyhow",
- "gpui",
- "parking_lot",
- "serde_json",
- "snaildock-domain",
- "snaildock-platform",
- "snaildock-runtime",
- "snaildock-sys",
- "snaildock-ui",
- "uuid",
 ]
 
 [[package]]

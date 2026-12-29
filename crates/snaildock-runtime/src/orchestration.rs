@@ -64,6 +64,7 @@ fn find_step<'a>(run: &'a OrchestrationRun, sid: &str) -> Result<&'a Orchestrati
 struct WaitHubInner {
     run_revisions: HashMap<String, u64>,
     store: Arc<OrchestrationStoreFile>,
+    handoff_draining: bool,
 }
 
 /// Zero-polling Condvar wait hub with per-run revision isolation (`P2-02`).
@@ -84,6 +85,7 @@ impl OrchestrationWaitHub {
         let inner = WaitHubInner {
             run_revisions,
             store: Arc::new(initial),
+            handoff_draining: false,
         };
         Self {
             state: Mutex::new(inner),
@@ -119,6 +121,13 @@ impl OrchestrationWaitHub {
             .unwrap_or_default()
     }
 
+    pub fn set_handoff_draining(&self, draining: bool) {
+        if let Ok(mut g) = self.state.lock() {
+            g.handoff_draining = draining;
+            self.cv.notify_all();
+        }
+    }
+
     pub fn wait_for_run(&self, run_id: &str, mode: WaitMode, timeout: Duration) -> CtlResponse {
         let deadline = Instant::now() + timeout;
         let Ok(mut g) = self.state.lock() else {
@@ -126,6 +135,16 @@ impl OrchestrationWaitHub {
         };
         let init_rev = g.run_revisions.get(run_id).copied().unwrap_or(0);
         loop {
+            if g.handoff_draining {
+                return CtlResponse {
+                    ok: false,
+                    error: Some("handoff_retry".into()),
+                    data: json!({
+                        "handoff_retry": true,
+                        "run_id": run_id,
+                    }),
+                };
+            }
             let cur_rev = g.run_revisions.get(run_id).copied().unwrap_or(0);
             let Ok(run) = find_run(&g.store, run_id) else {
                 return CtlResponse::err(format!("未找到编排运行 {run_id}"));
@@ -300,7 +319,7 @@ impl CtlIdentityRegistry {
 
     pub fn load_or_new(path: PathBuf) -> Self {
         flush_ctl_identity_writes();
-        if !path.exists() {
+        if !path.exists() && !snaildock_storage::is_storage_standby_readonly() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -335,6 +354,9 @@ impl CtlIdentityRegistry {
     }
 
     fn enqueue_persist(&self, snap: Option<HashMap<String, TrustedCtlIdentity>>) {
+        if snaildock_storage::is_storage_standby_readonly() {
+            return;
+        }
         if let (Some(entries), Some(path)) = (snap, (*self.persist_path).as_ref()) {
             let file = CtlIdentitiesFile {
                 schema_version: 1,
@@ -344,6 +366,20 @@ impl CtlIdentityRegistry {
                 let _ = ctl_persist_tx().send(CtlPersistCmd::Write(path.clone(), bytes));
             }
         }
+    }
+
+    pub fn reload_from_disk(&self) {
+        let Some(path) = (*self.persist_path).as_ref() else {
+            return;
+        };
+        let loaded = fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<CtlIdentitiesFile>(&s).ok())
+            .map(|f| f.entries)
+            .unwrap_or_default();
+        let boot = loaded.keys().cloned().collect();
+        *self.token_hashes.write() = loaded;
+        *self.boot_loaded_hashes.write() = boot;
     }
 
     fn issue(&self, id: TrustedCtlIdentity) -> String {
@@ -584,24 +620,121 @@ pub struct IncomingCtlEnvelope {
     pub reply_tx: mpsc::Sender<CtlResponse>,
 }
 
+#[derive(Debug)]
+struct WakePipeFd(std::os::unix::io::RawFd);
+
+impl Drop for WakePipeFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+fn make_ipc_wake_pipe() -> (std::os::unix::io::RawFd, std::os::unix::io::RawFd) {
+    let mut fds = [-1i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+        for fd in fds {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let fl = libc::fcntl(fd, libc::F_GETFL, 0);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+        }
+        (fds[0], fds[1])
+    } else {
+        (-1, -1)
+    }
+}
+
+fn signal_ipc_wake(fd: std::os::unix::io::RawFd) {
+    if fd >= 0 {
+        let b = [1u8; 1];
+        let _ = unsafe { libc::write(fd, b.as_ptr().cast(), 1) };
+    }
+}
+
+fn drain_ipc_wake(fd: std::os::unix::io::RawFd) {
+    if fd >= 0 {
+        let mut buf = [0u8; 64];
+        while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IpcServerHandle {
     stop: Arc<AtomicBool>,
+    accept_paused: Arc<AtomicBool>,
+    active_clients: Arc<AtomicUsize>,
+    listener_fd: std::os::unix::io::RawFd,
+    wake_wr: Arc<WakePipeFd>,
     socket_path: PathBuf,
     bound_ino: u64,
 }
 
 impl IpcServerHandle {
-    pub fn new(stop: Arc<AtomicBool>, socket_path: PathBuf, bound_ino: u64) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        stop: Arc<AtomicBool>,
+        accept_paused: Arc<AtomicBool>,
+        active_clients: Arc<AtomicUsize>,
+        listener_fd: std::os::unix::io::RawFd,
+        wake_wr: std::os::unix::io::RawFd,
+        socket_path: PathBuf,
+        bound_ino: u64,
+    ) -> Self {
         Self {
             stop,
+            accept_paused,
+            active_clients,
+            listener_fd,
+            wake_wr: Arc::new(WakePipeFd(wake_wr)),
             socket_path,
             bound_ino,
         }
     }
 
+    pub fn listener_raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.listener_fd
+    }
+
+    pub fn pause_accept(&self) {
+        self.accept_paused.store(true, Ordering::SeqCst);
+        signal_ipc_wake(self.wake_wr.0);
+    }
+
+    pub fn resume_accept(&self) {
+        self.accept_paused.store(false, Ordering::SeqCst);
+        signal_ipc_wake(self.wake_wr.0);
+    }
+
+    pub fn active_in_flight(&self) -> usize {
+        self.active_clients.load(Ordering::Acquire)
+    }
+
+    pub fn wait_in_flight_drain(&self, timeout: Duration) -> bool {
+        let dl = Instant::now() + timeout;
+        while self.active_in_flight() > 0 {
+            if Instant::now() >= dl {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        true
+    }
+
+    /// Stop the accept loop in Old App A after `SCM_RIGHTS` FD handover WITHOUT unlinking the
+    /// bound filesystem socket path so New App B continues serving the exact same inode.
+    pub fn stop_without_unlinking(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        signal_ipc_wake(self.wake_wr.0);
+    }
+
     pub fn stop_and_release(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        signal_ipc_wake(self.wake_wr.0);
         if self.bound_ino != 0
             && fs::symlink_metadata(&self.socket_path).is_ok_and(|m| m.ino() == self.bound_ino)
         {
@@ -630,43 +763,110 @@ where
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
     }
+    spawn_unix_ipc_server_with_listener(name, listener, socket_path, max_clients, false, handler)
+}
+
+pub(crate) fn spawn_unix_ipc_server_with_listener<F>(
+    name: &str,
+    listener: UnixListener,
+    socket_path: PathBuf,
+    max_clients: usize,
+    start_paused: bool,
+    handler: F,
+) -> std::io::Result<IpcServerHandle>
+where
+    F: Fn(UnixStream) + Send + Sync + 'static,
+{
+    use std::os::unix::io::AsRawFd;
+
+    listener.set_nonblocking(true)?;
+    let lfd = listener.as_raw_fd();
+    unsafe { libc::fcntl(lfd, libc::F_SETFD, libc::FD_CLOEXEC) };
     let bound_ino = fs::symlink_metadata(&socket_path)
         .map(|m| m.ino())
         .unwrap_or(0);
+    let (wake_rd, wake_wr) = make_ipc_wake_pipe();
     let stop = Arc::new(AtomicBool::new(false));
+    let accept_paused = Arc::new(AtomicBool::new(start_paused));
     let active = Arc::new(AtomicUsize::new(0));
-    let (stop_bg, handler) = (Arc::clone(&stop), Arc::new(handler));
+    let (stop_bg, paused_bg, active_bg, handler) = (
+        Arc::clone(&stop),
+        Arc::clone(&accept_paused),
+        Arc::clone(&active),
+        Arc::new(handler),
+    );
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if stop_bg.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if active.fetch_add(1, Ordering::AcqRel) >= max_clients {
-                            active.fetch_sub(1, Ordering::AcqRel);
-                            continue;
-                        }
-                        let _ = stream.set_nonblocking(false);
-                        let (h, act) = (Arc::clone(&handler), Arc::clone(&active));
-                        if std::thread::Builder::new()
-                            .spawn(move || {
-                                h(stream);
-                                act.fetch_sub(1, Ordering::AcqRel);
-                            })
-                            .is_err()
-                        {
-                            active.fetch_sub(1, Ordering::AcqRel);
+                let paused = paused_bg.load(Ordering::Acquire);
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: if paused { -1 } else { lfd },
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_rd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds: libc::nfds_t = if wake_rd >= 0 { 2 } else { 1 };
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 100) };
+                if rc <= 0 {
+                    continue;
+                }
+                if nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
+                    drain_ipc_wake(wake_rd);
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                if !paused_bg.load(Ordering::Acquire) && (pfds[0].revents & libc::POLLIN) != 0 {
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                if stop_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if active_bg.fetch_add(1, Ordering::AcqRel) >= max_clients {
+                                    active_bg.fetch_sub(1, Ordering::AcqRel);
+                                    continue;
+                                }
+                                let _ = stream.set_nonblocking(false);
+                                let (h, act) = (Arc::clone(&handler), Arc::clone(&active_bg));
+                                if std::thread::Builder::new()
+                                    .spawn(move || {
+                                        h(stream);
+                                        act.fetch_sub(1, Ordering::AcqRel);
+                                    })
+                                    .is_err()
+                                {
+                                    active_bg.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) if stop_bg.load(Ordering::Acquire) => break,
+                            Err(_) => break,
                         }
                     }
-                    Err(_) if stop_bg.load(Ordering::Acquire) => break,
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
             }
+            if wake_rd >= 0 {
+                unsafe { libc::close(wake_rd) };
+            }
         })?;
-    Ok(IpcServerHandle::new(stop, socket_path, bound_ino))
+    Ok(IpcServerHandle::new(
+        stop,
+        accept_paused,
+        active,
+        lfd,
+        wake_wr,
+        socket_path,
+        bound_ino,
+    ))
 }
 
 pub fn start_ctl_ipc_server(
@@ -685,6 +885,33 @@ pub fn start_ctl_ipc_server(
             ui_wake_tx.clone(),
         );
     })
+}
+
+pub fn start_ctl_ipc_server_with_listener(
+    listener: UnixListener,
+    socket_path: PathBuf,
+    start_paused: bool,
+    incoming_queue: Arc<parking_lot::Mutex<Vec<IncomingCtlEnvelope>>>,
+    wait_hub: Arc<OrchestrationWaitHub>,
+    identity_registry: CtlIdentityRegistry,
+    ui_wake_tx: async_channel::Sender<()>,
+) -> std::io::Result<IpcServerHandle> {
+    spawn_unix_ipc_server_with_listener(
+        "snaildock-ctl-ipc",
+        listener,
+        socket_path,
+        48,
+        start_paused,
+        move |s| {
+            handle_ctl_client(
+                s,
+                Arc::clone(&incoming_queue),
+                Arc::clone(&wait_hub),
+                identity_registry.clone(),
+                ui_wake_tx.clone(),
+            );
+        },
+    )
 }
 
 pub(crate) fn handle_ctl_client(

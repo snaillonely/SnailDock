@@ -429,7 +429,7 @@ fn mux_ev(w: &mut UnixStream, rid: u64, event: MuxEvent) {
 }
 fn mux_wel(ver: &str, pid: u32, dgen: &str, bid: &str, caps: &[&str]) -> MuxEvent {
     mk!(MuxEvent::Welcome => protocol_version: MUX_PROTOCOL_VERSION, daemon_version: ver.into(),
-        daemon_pid: pid, exec_generation: 0, sessions: d(), daemon_generation: dgen.into(),
+        daemon_pid: pid, exec_generation: 0, client_id: 1, sessions: d(), daemon_generation: dgen.into(),
         daemon_build_id: bid.into(), capabilities: scr(caps), last_tx_id: None)
 }
 fn mux_att(sid: String, pid: i32, cwd: &str, title: &str, own: bool, seed: &[u8]) -> MuxEvent {
@@ -731,7 +731,7 @@ impl SnailDockCoordinator {
     fn thooks(&mut self, sid: &str, nid: &str, m: (Option<&str>, &str, Option<&str>), sp: &str) {
         for item in sp.split(';') {
             let (ev, body) = item.split_once('|').unwrap_or((item, "{}"));
-            let h = mk!(HookEnvelope => agent_kind: "claude".into(), event_name: ev.into(),
+            let h = mk!(HookEnvelope => event_id: String::new(), agent_kind: "claude".into(), event_name: ev.into(),
                 native_session_id: Some(nid.into()), managed_session_id: Some(sid.into()),
                 surface_id: m.0.map(Into::into), account_id: None, tty_name: None,
                 cwd: Some(m.1.into()), model: Some("claude-opus-4-6".into()),
@@ -1634,7 +1634,7 @@ fn multi_window_hub_domain_sync_init_and_hot_handoff_lifecycle() {
         let hsrv = start_hook_socket_server(&hsock, Arc::clone(&hq)).unwrap();
         {
             let mut cl = UnixStream::connect(&hsock).unwrap();
-            let h = mk!(HookEnvelope => agent_kind: "codex".into(), event_name: "Stop".into(),
+            let h = mk!(HookEnvelope => event_id: String::new(), agent_kind: "codex".into(), event_name: "Stop".into(),
                 native_session_id: Some("n1".into()), managed_session_id: None, surface_id: None,
                 account_id: None, tty_name: None, cwd: None, model: None,
                 model_display_name: None, payload: json!({}), sent_at_ms: 1);

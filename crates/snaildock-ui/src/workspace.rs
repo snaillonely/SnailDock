@@ -231,9 +231,29 @@ struct StandaloneWindowRegistry {
     settings_win: Option<(u64, WindowHandle<SettingsWindowView>)>,
     about_win: Option<(u64, WindowHandle<AboutWindowView>)>,
 }
+static NEXT_WINDOW_UID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WINDOW_UID_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn next_window_uid() -> u64 {
-    static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-    NEXT_UID.fetch_add(1, Relaxed)
+    let ov = NEXT_WINDOW_UID_OVERRIDE.swap(0, AcqRel);
+    if ov > 0 {
+        let mut cur = NEXT_WINDOW_UID.load(Acquire);
+        while cur <= ov {
+            match NEXT_WINDOW_UID.compare_exchange_weak(cur, ov + 1, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        return ov;
+    }
+    NEXT_WINDOW_UID.fetch_add(1, Relaxed)
+}
+
+#[inline]
+fn is_relay_write_fenced() -> bool {
+    rt::is_standby_relay_mode()
+        || rt::is_runtime_handed_off_skip_quit_save()
+        || snaildock_storage::is_storage_standby_readonly()
 }
 pub(crate) fn resolve_window_uid(window: &Window) -> u64 {
     window.remote_window_id().unwrap_or_else(next_window_uid)
@@ -530,12 +550,16 @@ impl DiffRenderHost for Ws {
 
 impl Drop for Ws {
     fn drop(&mut self) {
-        self.flush_persisted_state_without_window();
+        if !is_relay_write_fenced() {
+            self.flush_persisted_state_without_window();
+        }
         let uid = self.window_uid;
         LocalMediaServer::release_window(uid);
         plat::destroy_preview_webview_for_window(uid);
         plat::release_macos_window_uid_tracking(uid);
-        rt::flush_all_sessions_to_disk();
+        if !is_relay_write_fenced() {
+            rt::flush_all_sessions_to_disk();
+        }
         let slot = self.coordinator.window_slot_id;
         reg_lock()
             .workspace_wins
@@ -567,7 +591,7 @@ impl Ws {
         fn toast_n(&mut self, msg: impl Into<String>, cx: &mut Ctx) { self.toast(msg); cx.notify(); }
         fn toast_res(&mut self, r: Result<String, String>) { let (Ok(m) | Err(m)) = r; self.toast(m); }
         fn stop_n(cx: &mut Ctx) { cx.stop_propagation(); cx.notify(); }
-        fn save(&mut self) { self.coordinator.save_settings(); }
+        fn save(&mut self) { if !is_relay_write_fenced() { self.coordinator.save_settings(); } }
         fn active_pty(&self) -> Option<&Arc<snaildock_terminal::PtyTerminal>> { self.coordinator.active_session().and_then(|s| s.live_pty()) }
         fn return_to_workspace(&mut self) { (self.route, self.active_input_surface, self.split_focused_pane) = (MR::Workspace, Some(IS::Terminal), SplitPaneFocus::Agent); }
         fn notify_terminal_or_all(&self, cx: &mut Ctx) { when!(self.effective_input_surface() == IS::Terminal && matches!(self.route, MR::Workspace | MR::SplitWorkspace | MR::MissionControl) => self.notify_terminal_only(cx); else => cx.notify()); }
@@ -620,7 +644,7 @@ impl Ws {
             .into_iter()
             .find(|&k| c.agent_statuses.iter().any(|s| s.kind == k && s.installed))
             .unwrap_or(AK::Agy);
-        when!(prim && c.reattached_mux_count > 0 => {
+        when!(prim && c.reattached_mux_count > 0 && !rt::is_standby_relay_mode() => {
             let (cnt, en) = (c.reattached_mux_count, c.settings.language == Language::En);
             c.show_toast(sel!(en => format!("✓ Reattached {cnt} live terminal session(s) from snaildock-muxd"); format!("✓ 已从 snaildock-muxd 无缝接管 {cnt} 个活跃终端会话")));
         });
@@ -857,6 +881,9 @@ impl Ws {
         if prim && this.cfg().restore_workspace && !show_ob {
             let ui_st = this.cfg().workspace_ui.clone();
             this.apply_restored_workspace_ui_state(&ui_st, cx);
+        }
+        if crate::remote_hooks::is_remote_worker_mode() {
+            let _ = this.sync_remote_handoff_mirror_and_apply(cx);
         }
         when!(prim => {
             let wk = cx.entity().downgrade();
@@ -3254,10 +3281,12 @@ impl Ws {
         });
     }
     pub fn flush_persisted_state_with_window(&mut self, window: &Window, cx: &App) {
+        ret!(is_relay_write_fenced());
         seq!(self.capture_window_geometry_from_window(window, cx, false); self.sync_workspace_ui_state(false, cx));
         when!(self.bg_ops.pending_settings_save_at.take().is_some() || self.is_primary_geometry_owner() => self.save());
     }
     pub fn flush_persisted_state_without_window(&mut self) {
+        ret!(is_relay_write_fenced());
         when!(self.bg_ops.pending_settings_save_at.take().is_some() => self.save());
         let await_fs = matches!(
             self.win_track.pending_restore_window_mode,
@@ -3576,9 +3605,11 @@ fns! {
     fn other_workspace_handles(skip_slot: u64, skip_uid: u64) -> Vec<(u64, u64, WinH)> { reg_lock().workspace_wins.iter().filter(|(s, u, _)| *s != skip_slot && *u != skip_uid).copied().collect() }
 }
 pub fn flush_all_window_states_on_quit(cx: &mut App) {
+    ret!(is_relay_write_fenced());
     flush_other_window_states(0, cx);
 }
 pub fn flush_other_window_states(skip_window_uid: u64, cx: &mut App) {
+    ret!(is_relay_write_fenced());
     let fws: Vec<WindowHandle<FilesWindowView>> = reg_lock()
         .files_wins
         .iter()
@@ -3649,6 +3680,212 @@ pub fn open_workspace_window(cx: &mut App) {
     let opts = ws_opts(wb, disp, (true, !imm_fs));
     let h = some_or!(open_ws_win(cx, opts, true, Ws::new));
     when!(imm_fs || imm_mx => sched_win_restore(h, imm_fs, imm_mx, true, cx));
+}
+
+/// Open Standby `App B`'s workspace windows matching `Old App A`'s live `WindowRelaunchRecord`s
+/// with exact 1-to-1 `window_uid` mapping, zero focus theft (`focus: false, show: false`), and
+/// pre-applied `HandoffEnvelope` state ready for synchronous Metal pre-painting.
+pub fn open_standby_workspace_windows_from_records(
+    cx: &mut App,
+    records: &[dom::WindowRelaunchRecord],
+    fullscreen_warmup: bool,
+) {
+    if records.is_empty() {
+        let saved = load_saved_settings()
+            .map(|s| s.window_geometry)
+            .unwrap_or_default();
+        let (wb, disp, _, _) = restored_opts(&saved, cx, (1100.0, 600.0), (1440.0, 920.0), true);
+        let opts = ws_opts(wb, disp, (false, false));
+        let _ = open_ws_win(cx, opts, true, Ws::new);
+        return;
+    }
+
+    let disps = cx.displays();
+    let prim_disp_id = cx.primary_display().map(|d| d.id());
+    let find_disp = |uuid_opt: Option<&str>| -> Option<DisplayId> {
+        uuid_opt
+            .and_then(|want| {
+                disps
+                    .iter()
+                    .find(|d| {
+                        d.uuid()
+                            .ok()
+                            .is_some_and(|u| u.to_string().eq_ignore_ascii_case(want))
+                    })
+                    .map(|d| d.id())
+            })
+            .or(prim_disp_id)
+            .or_else(|| disps.first().map(|d| d.id()))
+    };
+
+    for (idx, rec) in records.iter().enumerate() {
+        let disp = find_disp(rec.display_uuid.as_deref());
+        let w = (rec.frame[2] as f32).max(1100.0);
+        let h = (rec.frame[3] as f32).max(600.0);
+        let wb = WindowBounds::Windowed(bnds(
+            rec.frame[0] as f32,
+            rec.frame[1] as f32,
+            if fullscreen_warmup && rec.was_fullscreen {
+                w.max(1440.0)
+            } else {
+                w
+            },
+            if fullscreen_warmup && rec.was_fullscreen {
+                h.max(900.0)
+            } else {
+                h
+            },
+        ));
+        let title = if rec.title.trim().is_empty() {
+            "SnailDock".to_string()
+        } else {
+            rec.title.clone()
+        };
+        if rec.window_id > 0 {
+            NEXT_WINDOW_UID_OVERRIDE.store(rec.window_id, std::sync::atomic::Ordering::Release);
+        }
+        let opts = win_opts(title, wb, disp, (1100.0, 600.0), (false, false));
+        if let Some(handle) = open_ws_win(cx, opts, idx == 0, Ws::new) {
+            let was_fs = rec.was_fullscreen;
+            let _ = handle.update(cx, |v, _, cx| {
+                v.win_track.pending_restore_window_mode = None;
+                v.win_track.fullscreen_restore_done = true;
+                v.win_track.deferred_fullscreen_until_active = false;
+                v.is_window_fullscreen = fullscreen_warmup && was_fs;
+                let _ = v.sync_remote_handoff_mirror_and_apply(cx);
+                cx.notify();
+            });
+        }
+    }
+}
+
+/// Return true once every open workspace window has executed its GPUI canvas paint sentinel
+/// (`first_frame_painted == true`).
+pub fn are_all_workspace_windows_first_frame_painted(cx: &App) -> bool {
+    let handles: Vec<WinH> = reg_lock().workspace_wins.iter().map(|x| x.2).collect();
+    if handles.is_empty() {
+        return false;
+    }
+    handles.into_iter().all(|h| {
+        h.read_with(cx, |v, _| v.hot_update.first_frame_painted.load(Acquire))
+            .unwrap_or(false)
+    })
+}
+
+/// Apply any newly queued `HandoffEnvelope` revision across all open workspace windows.
+pub fn apply_queued_handoff_to_all_workspace_windows(cx: &mut App) {
+    let handles: Vec<WinH> = reg_lock().workspace_wins.iter().map(|x| x.2).collect();
+    for h in handles {
+        let _ = h.update(cx, |v, _, cx| {
+            if v.apply_pending_remote_handoff(cx) {
+                cx.notify();
+            }
+        });
+    }
+}
+
+/// Refresh all open workspace windows immediately after Standby `App B` promotes to Active
+/// (reloading promoted `SnailDockStorage` / `muxd` active writer handles and arming deferred
+/// fullscreen restore if `deferred_fullscreen` is true).
+pub fn promote_all_workspace_windows_after_relay(
+    cx: &mut App,
+    records: &[dom::WindowRelaunchRecord],
+    silent_background: bool,
+) {
+    let handles: Vec<(u64, WinH)> = reg_lock()
+        .workspace_wins
+        .iter()
+        .map(|(_, uid, h)| (*uid, *h))
+        .collect();
+    for (uid, h) in handles {
+        let was_fs = records
+            .iter()
+            .find(|r| r.window_id == uid)
+            .is_some_and(|r| r.was_fullscreen);
+        let was_active = records
+            .iter()
+            .find(|r| r.window_id == uid)
+            .is_some_and(|r| r.is_active);
+        let _ = h.update(cx, |v, w, cx| {
+            let _ = v.coordinator.storage.promote_to_active_writer();
+            let _ = v.coordinator.pull_from_hub_if_newer();
+            let _ = v.apply_pending_remote_handoff(cx);
+            v.win_track.last_pty_resize_key = None;
+            if silent_background && was_fs {
+                v.win_track.deferred_fullscreen_until_active = true;
+                v.win_track.pending_restore_window_mode = None;
+                v.win_track.fullscreen_restore_done = true;
+            }
+            if !silent_background && was_active {
+                w.focus(&v.focus_handle);
+            }
+            cx.notify();
+        });
+    }
+}
+
+/// Snapshot `(focused_window_uid, active_session_id)` for verifying cutover editable-text input replay.
+pub fn active_cutover_input_context(cx: &App) -> (Option<u64>, Option<String>) {
+    let handles: Vec<(u64, WinH)> = reg_lock()
+        .workspace_wins
+        .iter()
+        .map(|(_, uid, h)| (*uid, *h))
+        .collect();
+    for (uid, h) in &handles {
+        if let Ok((true, sid)) =
+            h.read_with(cx, |v, _| (v.win_track.window_active, v.coordinator.active_session_id.clone()))
+        {
+            return (Some(*uid), sid);
+        }
+    }
+    if let Some((uid, h)) = handles.first() {
+        let sid = h
+            .read_with(cx, |v, _| v.coordinator.active_session_id.clone())
+            .ok()
+            .flatten();
+        return (Some(*uid), sid);
+    }
+    (None, None)
+}
+
+/// Deliver verified plain editable text inputs captured during Phase 2 micro-freeze to the target
+/// workspace window ONLY if its `(window_uid, active_session_id)` still matches `Old App A`.
+pub fn deliver_verified_cutover_text_inputs(
+    cx: &mut App,
+    expected_window_uid: Option<u64>,
+    expected_session_id: Option<&str>,
+    texts: &[String],
+) -> usize {
+    if texts.is_empty() {
+        return 0;
+    }
+    let handles: Vec<(u64, WinH)> = reg_lock()
+        .workspace_wins
+        .iter()
+        .map(|(_, uid, h)| (*uid, *h))
+        .collect();
+    let target = expected_window_uid
+        .and_then(|want| handles.iter().find(|(u, _)| *u == want).copied())
+        .or_else(|| handles.first().copied());
+    let Some((_, h)) = target else {
+        return 0;
+    };
+    h.update(cx, |v, _, cx| {
+        if let Some(exp_sid) = expected_session_id {
+            if v.coordinator.active_session_id.as_deref() != Some(exp_sid) {
+                return 0;
+            }
+        }
+        let mut delivered = 0usize;
+        for t in texts {
+            if !t.is_empty() && !t.contains('\n') && !t.contains('\r') {
+                v.commit_text_input(t, cx);
+                delivered += 1;
+            }
+        }
+        delivered
+    })
+    .unwrap_or(0)
 }
 pub fn open_detached_session_window(
     cx: &mut App,
@@ -4928,7 +5165,7 @@ mod tests {
         let sp = step_preview_font_scale;
         chk_eq!(sp(1.0, 0.1) => 1.1; sp(1.4, 0.1) => 1.5; sp(1.5, 0.1) => 1.5; sp(1.5, -0.1) => 1.4; sp(0.8, -0.1) => 0.8);
         let policy = build_update_policy_dto(&Settings::default());
-        chk!(!policy.allow_background_shell_restart);
+        chk!(policy.allow_background_shell_restart);
     }
 
     #[test]

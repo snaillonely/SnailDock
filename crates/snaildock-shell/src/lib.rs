@@ -1,9 +1,10 @@
 pub mod coordinator;
 pub mod host_macos;
 pub mod orchestrator;
+pub mod relay;
 pub mod surface_pool;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
@@ -28,10 +29,11 @@ use snaildock_update::{
     attempt_bounded_rollback_to_backup, current_pid_start_identity, execute_install_request,
     has_verified_boot_receipt, load_dev_trust_root, read_pid_start_identity, sha256_file_hex,
     verify_and_confirm_boot_ready, wait_for_process_exit_by_identity, BootVerificationEvidence,
-    BundleAdapter, ComponentId, ErrorStage, InstallReconciliation, InstallRequest,
-    LiveComponentInventory, MacOsBundleAdapter, ObservedStepProbe, ProtocolRange, ReleaseChannel,
-    ReleaseId, RuntimeSetRecord, TrustRoot, UpdateEngine, UpdateError, UpdateErrorCode,
-    UpdatePolicy, UpdateProxy,
+    BundleAdapter, ComponentId, ComponentInstanceRow, DurableInstallIntent, ErrorStage,
+    InstallIntentState, InstallReconciliation, InstallRequest, LiveComponentInventory,
+    MacOsBundleAdapter, ObservedStepProbe, ProtocolRange, ReleaseChannel, ReleaseId,
+    RuntimeSetRecord, TrustRoot, UpdateEngine, UpdateError, UpdateErrorCode, UpdatePolicy,
+    UpdateProxy, VerifiedRelease,
 };
 
 pub use coordinator::{
@@ -481,18 +483,23 @@ fn resolve_single_role_from_ref(
     role_ref: Option<&str>,
     bundled: &StartupBundledBinaries,
     anchor: Option<&snaildock_update::BootstrapAnchor>,
+    verified_cache: &mut HashMap<ReleaseId, VerifiedRelease>,
 ) -> std::result::Result<ResolvedRoleBinary, String> {
     let Some(r) = role_ref.filter(|s| !s.trim().is_empty()) else {
         return resolve_bundled_role(role, bundled, anchor);
     };
     if let Ok(rid) = ReleaseId::from_hex(r) {
-        let verified = engine.open_verified(rid).map_err(|e| {
-            format!(
-                "role {} release {} failed verification: {e}",
-                role.as_str(),
-                rid.to_hex()
-            )
-        })?;
+        if !verified_cache.contains_key(&rid) {
+            let v = engine.open_verified(rid).map_err(|e| {
+                format!(
+                    "role {} release {} failed verification: {e}",
+                    role.as_str(),
+                    rid.to_hex()
+                )
+            })?;
+            verified_cache.insert(rid, v);
+        }
+        let verified = verified_cache.get(&rid).expect("inserted verified release");
         let path = verified.component_path(role);
         if !path.is_file() {
             return Err(format!(
@@ -627,12 +634,14 @@ fn try_resolve_runtime_set(
     anchor: Option<&snaildock_update::BootstrapAnchor>,
     live: &StartupLiveDaemons,
 ) -> std::result::Result<StartupRuntimeResolution, String> {
+    let mut verified_cache: HashMap<ReleaseId, VerifiedRelease> = HashMap::new();
     let worker = resolve_single_role_from_ref(
         engine,
         ComponentId::UiWorker,
         set.worker_release.as_deref(),
         bundled,
         anchor,
+        &mut verified_cache,
     )?;
     let mut muxd = resolve_single_role_from_ref(
         engine,
@@ -640,6 +649,7 @@ fn try_resolve_runtime_set(
         set.muxd_release.as_deref(),
         bundled,
         anchor,
+        &mut verified_cache,
     )?;
     let mut cored = resolve_single_role_from_ref(
         engine,
@@ -647,6 +657,7 @@ fn try_resolve_runtime_set(
         set.cored_release.as_deref(),
         bundled,
         anchor,
+        &mut verified_cache,
     )?;
     let shell_protos = if bundled.shell_protocols.is_empty() {
         default_protocols_for_role(ComponentId::Shell)
@@ -703,6 +714,40 @@ pub fn resolve_startup_runtime_binaries(
             } else if let Some(ref a) = dep.bootstrap_anchor {
                 if a.bootstrap_id == r {
                     max_recorded_build = max_recorded_build.max(a.build);
+                }
+            }
+        }
+    }
+
+    // 0. Managed pending Shell upgrade: if `pending_shell_release_id` matches the running Shell
+    //    build, resolve directly from that verified release slot without mistaking it for an
+    //    untracked manual install or clearing `pending_shell_release_id` before BootReady runs!
+    if let Some(pending_rid) = dep.pending_shell_release_id {
+        if let Ok(env) = engine.store().load_verified_envelope(pending_rid, engine.trust()) {
+            if env.payload.build == bundled.shell_build {
+                let pending_hex = pending_rid.to_hex();
+                let pending_set = RuntimeSetRecord {
+                    set_id: format!("pending-shell-{}", pending_rid.to_hex()),
+                    shell_release: Some(pending_hex.clone()),
+                    worker_release: Some(pending_hex.clone()),
+                    muxd_release: Some(pending_hex.clone()),
+                    cored_release: Some(pending_hex.clone()),
+                    hook_release: Some(pending_hex),
+                    verified_healthy_at: None,
+                };
+                if let Ok(mut res) = try_resolve_runtime_set(
+                    engine,
+                    &pending_set,
+                    bundled,
+                    dep.bootstrap_anchor.as_ref(),
+                    live,
+                ) {
+                    res.notes.push(format!(
+                        "resolved managed pending Shell release {} (build {}) awaiting BootReady",
+                        pending_rid.to_hex(),
+                        bundled.shell_build
+                    ));
+                    return Ok(res);
                 }
             }
         }
@@ -869,6 +914,7 @@ pub fn probe_startup_live_daemons(
                 build: prov.as_ref().map(|mp| mp.build).unwrap_or(0),
                 build_id: p.daemon_build_id,
                 component_hash: hash,
+                shell_code_fingerprint: None,
                 pid: Some(p.daemon_pid),
                 pid_start_identity: read_pid_start_identity(p.daemon_pid),
                 exec_generation: p.exec_generation,
@@ -911,6 +957,7 @@ pub fn probe_startup_live_daemons(
                     .map(|cp| cp.build_id.clone())
                     .unwrap_or_else(|| format!("cored-pid-{}", p.daemon_pid)),
                 component_hash: hash,
+                shell_code_fingerprint: None,
                 pid: Some(p.daemon_pid),
                 pid_start_identity: read_pid_start_identity(p.daemon_pid),
                 exec_generation: 0,
@@ -1711,6 +1758,203 @@ fn load_saved_settings(data_dir: &Path) -> snaildock_domain::Settings {
         .unwrap_or_default()
 }
 
+/// Fast cryptographically-verified runtime resolver for clean controlled Shell relaunches:
+/// verifies the Ed25519 release envelope (<1ms) + direct SHA-256 of the single `snaildock-ui-worker`
+/// binary (~25ms via hardware SHA-256) and confirms live `muxd`/`cored` protocol compatibility,
+/// avoiding redundant full-bundle tree seals and `codesign --verify --deep --strict` before first
+/// frame. Full bundle + codesign verification still executes immediately on the background
+/// BootReady confirmation thread; returns `None` on any mismatch to fall back to full resolution.
+#[cfg(target_os = "macos")]
+fn fast_resolve_relaunch_runtime_binaries(
+    engine: &UpdateEngine,
+    bundled: &StartupBundledBinaries,
+    live: &StartupLiveDaemons,
+) -> Option<StartupRuntimeResolution> {
+    let dep = engine.journal().load_deployment().ok()?;
+    let target_rid = dep
+        .pending_shell_release_id
+        .or_else(|| {
+            dep.current_runtime_set
+                .as_ref()
+                .and_then(|s| s.worker_release.as_deref())
+                .and_then(|hex| ReleaseId::from_hex(hex).ok())
+        })?;
+    let verified_env = engine
+        .store()
+        .load_verified_envelope(target_rid, engine.trust())
+        .ok()?;
+    let payload = &verified_env.payload;
+    if payload.build != bundled.shell_build {
+        return None;
+    }
+    let worker_spec = payload.component(ComponentId::UiWorker)?;
+    let muxd_spec = payload.component(ComponentId::Muxd)?;
+    let cored_spec = payload.component(ComponentId::Cored)?;
+
+    let store_app = engine
+        .store()
+        .release_dir(target_rid)
+        .join(&payload.bundle.name);
+    let worker_path = {
+        let bundled_cand = bundled.worker_bin.as_deref();
+        let store_cand = store_app.join(ComponentId::UiWorker.bundle_rel_path());
+        if let Some(bp) = bundled_cand.filter(|p| p.is_file()) {
+            if sha256_file_hex(bp).ok().as_deref() == Some(worker_spec.sha256.as_str()) {
+                bp.to_path_buf()
+            } else if store_cand.is_file()
+                && sha256_file_hex(&store_cand).ok().as_deref() == Some(worker_spec.sha256.as_str())
+            {
+                store_cand
+            } else {
+                return None;
+            }
+        } else if store_cand.is_file()
+            && sha256_file_hex(&store_cand).ok().as_deref() == Some(worker_spec.sha256.as_str())
+        {
+            store_cand
+        } else {
+            return None;
+        }
+    };
+
+    // Fast path requires both live daemons to be reachable so we don't have to spawn unverified
+    // helper daemons before full bundle verification finishes.
+    if !live.muxd.as_ref().is_some_and(|m| m.reachable)
+        || !live.cored.as_ref().is_some_and(|c| c.reachable)
+    {
+        return None;
+    }
+
+    let worker = ResolvedRoleBinary {
+        role: ComponentId::UiWorker,
+        path: worker_path,
+        version: payload.version.clone(),
+        build: payload.build,
+        release_id: Some(target_rid),
+        bootstrap_id: None,
+        component_hash: worker_spec.sha256.clone(),
+        protocols: if worker_spec.protocols.is_empty() {
+            default_protocols_for_role(ComponentId::UiWorker)
+        } else {
+            worker_spec.protocols.clone()
+        },
+        from_live_daemon: false,
+    };
+    let mut muxd = ResolvedRoleBinary {
+        role: ComponentId::Muxd,
+        path: store_app.join(ComponentId::Muxd.bundle_rel_path()),
+        version: payload.version.clone(),
+        build: payload.build,
+        release_id: Some(target_rid),
+        bootstrap_id: None,
+        component_hash: muxd_spec.sha256.clone(),
+        protocols: if muxd_spec.protocols.is_empty() {
+            default_protocols_for_role(ComponentId::Muxd)
+        } else {
+            muxd_spec.protocols.clone()
+        },
+        from_live_daemon: false,
+    };
+    let mut cored = ResolvedRoleBinary {
+        role: ComponentId::Cored,
+        path: store_app.join(ComponentId::Cored.bundle_rel_path()),
+        version: payload.version.clone(),
+        build: payload.build,
+        release_id: Some(target_rid),
+        bootstrap_id: None,
+        component_hash: cored_spec.sha256.clone(),
+        protocols: if cored_spec.protocols.is_empty() {
+            default_protocols_for_role(ComponentId::Cored)
+        } else {
+            cored_spec.protocols.clone()
+        },
+        from_live_daemon: false,
+    };
+    let shell_protos = if bundled.shell_protocols.is_empty() {
+        default_protocols_for_role(ComponentId::Shell)
+    } else {
+        bundled.shell_protocols.clone()
+    };
+    let mut notes = vec![format!(
+        "fast-path verified worker {} for controlled relaunch (build {})",
+        target_rid.to_hex(),
+        payload.build
+    )];
+    verify_and_attach_live_daemons(
+        &shell_protos,
+        &worker,
+        &mut muxd,
+        &mut cored,
+        live,
+        &mut notes,
+    )
+    .ok()?;
+    Some(StartupRuntimeResolution {
+        worker,
+        muxd,
+        cored,
+        used_fallback_lkg: false,
+        manual_higher_build_detected: false,
+        notes,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn can_defer_heavy_startup_recovery(
+    engine: &UpdateEngine,
+    running_bundle: Option<&Path>,
+    shell_build: u64,
+    relaunch_state: Option<&snaildock_domain::ShellRelaunchState>,
+) -> bool {
+    let Some(st) = relaunch_state else {
+        return false;
+    };
+    if st.tx_id.is_none() || st.boot_nonce.is_none() {
+        return false;
+    }
+    if st.target_build.is_some_and(|b| b != shell_build) {
+        return false;
+    }
+    let Ok(dep) = engine.journal().load_deployment() else {
+        return false;
+    };
+    if dep.status_meta.recovery_required_reason.is_some() {
+        return false;
+    }
+    let Ok(open_attempts) = engine.journal().list_open_attempts() else {
+        return false;
+    };
+    if open_attempts.iter().any(|a| {
+        a.phase == snaildock_domain::UpdatePhase::RecoveryRequired
+            || matches!(
+                a.operation,
+                snaildock_domain::UpdateOperation::Apply
+                    | snaildock_domain::UpdateOperation::ReloadUi
+            )
+    }) {
+        return false;
+    }
+    if let Some(ref raw) = dep.pending_install_json {
+        let Ok(intent) = serde_json::from_str::<DurableInstallIntent>(raw) else {
+            return false;
+        };
+        if intent.state != InstallIntentState::InstalledAwaitingBootReady
+            || !intent.validate_controlled_artifact_paths()
+        {
+            return false;
+        }
+        if let Some(cur_bundle) = running_bundle {
+            let canon_cur = fs::canonicalize(cur_bundle).unwrap_or_else(|_| cur_bundle.to_path_buf());
+            let canon_tgt =
+                fs::canonicalize(&intent.target_path).unwrap_or_else(|_| intent.target_path.clone());
+            if canon_cur != canon_tgt {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Launch the Tier 1 Immortal Window Shell on macOS with unified `UpdateEngine` + `UpgradeCoordinator`.
 #[cfg(target_os = "macos")]
 pub fn run_immortal_shell() -> Result<()> {
@@ -1727,41 +1971,87 @@ pub fn run_immortal_shell() -> Result<()> {
         None,
     );
 
-    // 1. Open unified UpdateEngine, acquire single-writer engine lock, and EXPLICITLY match startup recovery!
+    // 1. Open unified UpdateEngine, acquire single-writer engine lock, and inspect relaunch state
+    //    FIRST so a clean controlled Shell restart can paint its first frame in <400ms and run
+    //    heavy full-bundle codesign + tree-seal verification immediately on a serialized background
+    //    thread after visual cutover.
     let trust = resolve_trust_root_for_data_dir(&data_dir)?;
     let adapter = Arc::new(MacOsBundleAdapter::new());
     let engine = Arc::new(UpdateEngine::open(&data_dir, trust, adapter)?);
-    let _engine_owner_lock = engine.try_acquire_owner_lock()?;
+    let relay_cfg = relay::HandoffRelayClientConfig::from_env();
+    let owner_lock = if relay_cfg.is_some() {
+        let dl = Instant::now() + Duration::from_millis(500);
+        loop {
+            match engine.try_acquire_owner_lock() {
+                Ok(l) => break l,
+                Err(_) if Instant::now() < dl => thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    } else {
+        engine.try_acquire_owner_lock()?
+    };
+    let engine_owner_lock = Arc::new(parking_lot::Mutex::new(Some(owner_lock)));
     let mux_sock_default = mux_socket_path();
     let cored_sock_default = cored_socket_path();
-    let startup_rec = execute_production_startup_recovery(
+    let running_bundle = snaildock_platform::current_app_bundle_path();
+    let shell_build = snaildock_domain::compiled_build_number();
+
+    let relaunch_state =
+        match coordinator::inspect_relaunch_state_and_checkpoint(engine.store().root_dir(), 300) {
+            coordinator::RelaunchStateInspection::Ready { state, .. } => Some(state),
+            coordinator::RelaunchStateInspection::NotDeclared => None,
+            coordinator::RelaunchStateInspection::DeclaredButFailed {
+                state,
+                code,
+                reason,
+            } => {
+                eprintln!(
+                    "[snaildock-shell] WARNING startup relaunch checkpoint inspection failed ({code:?}): {reason}; preserving recovery artifacts"
+                );
+                state
+            }
+        };
+
+    let defer_heavy_startup_verify = can_defer_heavy_startup_recovery(
         &engine,
-        Some(&mux_sock_default),
-        Some(&cored_sock_default),
-        env!("CARGO_PKG_VERSION"),
+        running_bundle.as_deref(),
+        shell_build,
+        relaunch_state.as_ref(),
     );
-    let (mut recovery_blocked, mut recovery_block_reason) = match &startup_rec {
-        StartupReconciliation::RecoveryBlocked { reason } => {
-            eprintln!("[snaildock-shell] CRITICAL startup update recovery blocked: {reason}");
-            (true, Some(reason.clone()))
+
+    let (mut recovery_blocked, mut recovery_block_reason) = if defer_heavy_startup_verify {
+        (false, None)
+    } else {
+        let startup_rec = execute_production_startup_recovery(
+            &engine,
+            Some(&mux_sock_default),
+            Some(&cored_sock_default),
+            env!("CARGO_PKG_VERSION"),
+        );
+        match &startup_rec {
+            StartupReconciliation::RecoveryBlocked { reason } => {
+                eprintln!("[snaildock-shell] CRITICAL startup update recovery blocked: {reason}");
+                (true, Some(reason.clone()))
+            }
+            StartupReconciliation::PendingBootConfirmation { tx_id, release_id } => {
+                eprintln!(
+                    "[snaildock-shell] startup reconciled install tx {tx_id} (release {}); awaiting measured BootReady proof",
+                    release_id.to_hex()
+                );
+                (false, None)
+            }
+            StartupReconciliation::RestoredToLkg { tx_id, reason } => {
+                eprintln!("[snaildock-shell] startup restored LKG for tx {tx_id}: {reason}");
+                (false, None)
+            }
+            StartupReconciliation::Clean => (false, None),
         }
-        StartupReconciliation::PendingBootConfirmation { tx_id, release_id } => {
-            eprintln!(
-                "[snaildock-shell] startup reconciled install tx {tx_id} (release {}); awaiting measured BootReady proof",
-                release_id.to_hex()
-            );
-            (false, None)
-        }
-        StartupReconciliation::RestoredToLkg { tx_id, reason } => {
-            eprintln!("[snaildock-shell] startup restored LKG for tx {tx_id}: {reason}");
-            (false, None)
-        }
-        StartupReconciliation::Clean => (false, None),
     };
 
-    // 2. Import BootstrapAnchor from the running verified `.app` bundle ONLY when recovery is not blocked.
-    let running_bundle = snaildock_platform::current_app_bundle_path();
-    if !recovery_blocked {
+    // 2. Import BootstrapAnchor from the running verified `.app` bundle ONLY when recovery is not
+    //    blocked (deferred to background thread on fast clean relaunch).
+    if !recovery_blocked && !defer_heavy_startup_verify {
         if let Some(ref cur_bundle) = running_bundle {
             let _ = engine.import_bootstrap_anchor(cur_bundle);
         }
@@ -1770,7 +2060,6 @@ pub fn run_immortal_shell() -> Result<()> {
     // 3. Probe live daemons first, then resolve each role independently from verified sources
     //    (supports legal mixed generations, manual higher-build installs, LKG fallback, and
     //    fail-closed RecoveryRequired per R07).
-    let shell_build = snaildock_domain::compiled_build_number();
     let live_daemons = probe_startup_live_daemons(
         &engine,
         &mux_sock_default,
@@ -1786,7 +2075,22 @@ pub fn run_immortal_shell() -> Result<()> {
         muxd_bin: resolve_bundled_helper_binary("snaildock-muxd", Some("SnailDockMuxd.app")),
         cored_bin: resolve_bundled_helper_binary("snaildock-cored", Some("SnailDockCored.app")),
     };
-    let (active_worker_bin, muxd_bin, cored_bin, active_ver) =
+    let fast_res = if defer_heavy_startup_verify {
+        fast_resolve_relaunch_runtime_binaries(&engine, &bundled, &live_daemons)
+    } else {
+        None
+    };
+    let (active_worker_bin, muxd_bin, cored_bin, active_ver) = if let Some(res) = fast_res {
+        for note in &res.notes {
+            eprintln!("[snaildock-shell] startup runtime resolution: {note}");
+        }
+        (
+            res.worker.path,
+            res.muxd.path,
+            res.cored.path,
+            res.worker.version,
+        )
+    } else {
         match resolve_startup_runtime_binaries(&engine, &bundled, &live_daemons) {
             Ok(res) => {
                 for note in &res.notes {
@@ -1828,7 +2132,8 @@ pub fn run_immortal_shell() -> Result<()> {
                     env!("CARGO_PKG_VERSION").to_string(),
                 )
             }
-        };
+        }
+    };
     // P1-05: When `recovery_blocked`, NEVER spawn unverified fallback daemons — keep existing socket
     // paths for read-only inspection only!
     let (mux_sock, cored_sock) = if recovery_blocked {
@@ -1837,26 +2142,10 @@ pub fn run_immortal_shell() -> Result<()> {
         ensure_tier3_daemons_running(&data_dir, &muxd_bin, &cored_bin)
     };
 
-    // 4. Inspect one-shot ShellRelaunchState WITHOUT deleting it yet — retained on disk until
-    //    multi-window geometry, draft checkpoint, and BootReady are all confirmed (R06, P0-03)!
-    let relaunch_state =
-        match coordinator::inspect_relaunch_state_and_checkpoint(engine.store().root_dir(), 300) {
-            coordinator::RelaunchStateInspection::Ready { state, .. } => Some(state),
-            coordinator::RelaunchStateInspection::NotDeclared => None,
-            coordinator::RelaunchStateInspection::DeclaredButFailed {
-                state,
-                code,
-                reason,
-            } => {
-                eprintln!(
-                    "[snaildock-shell] WARNING startup relaunch checkpoint inspection failed ({code:?}): {reason}; preserving recovery artifacts"
-                );
-                state
-            }
-        };
     let settings = load_saved_settings(&data_dir);
     let saved_geom = &settings.window_geometry;
-    let silent_relaunch = relaunch_state.as_ref().is_some_and(|s| s.silent)
+    let silent_relaunch = relay_cfg.as_ref().is_some_and(|c| c.mode.is_silent())
+        || relaunch_state.as_ref().is_some_and(|s| s.silent)
         || snaildock_platform::is_silent_relaunch_env();
     let saved_frame = relaunch_state.as_ref().and_then(|s| s.frame);
     let target_display_uuid = relaunch_state
@@ -1878,18 +2167,31 @@ pub fn run_immortal_shell() -> Result<()> {
         })
         .unwrap_or((1360.0, 860.0));
 
-    let _desc = MacOsShellPresenter::bootstrap_primary_window(
-        mtm,
-        "SnailDock",
-        init_w,
-        init_h,
-        !silent_relaunch && was_fullscreen && !was_borderless,
-        was_borderless,
-        saved_frame,
-        target_display_uuid.as_deref(),
-        silent_relaunch,
-        silent_relaunch && was_fullscreen && !was_borderless,
-    )?;
+    let _desc = if let Some(ref rcfg) = relay_cfg {
+        MacOsShellPresenter::bootstrap_for_relay(
+            mtm,
+            "SnailDock",
+            init_w,
+            init_h,
+            saved_frame,
+            target_display_uuid.as_deref(),
+            was_borderless,
+            rcfg.mode,
+        )?
+    } else {
+        MacOsShellPresenter::bootstrap_primary_window(
+            mtm,
+            "SnailDock",
+            init_w,
+            init_h,
+            !silent_relaunch && was_fullscreen && !was_borderless,
+            was_borderless,
+            saved_frame,
+            target_display_uuid.as_deref(),
+            silent_relaunch,
+            silent_relaunch && was_fullscreen && !was_borderless,
+        )?
+    };
 
     let bundled_worker = resolve_bundled_helper_binary("snaildock-ui-worker", None)
         .ok_or_else(|| anyhow::anyhow!("missing bundled snaildock-ui-worker helper binary"))?;
@@ -1919,6 +2221,7 @@ pub fn run_immortal_shell() -> Result<()> {
     // app startup succeeds undisturbed while network update checks/downloads fail closed with `ProxyInvalid`!
     let proxy = UpdateProxy::from_config_unchecked(&settings.proxy);
     let coord = UpgradeCoordinator::new(Arc::clone(&engine), orch.clone(), policy, proxy);
+    coord.attach_engine_owner_lock(Arc::clone(&engine_owner_lock));
     if recovery_blocked {
         coord.set_recovery_blocked(
             recovery_block_reason
@@ -1928,28 +2231,122 @@ pub fn run_immortal_shell() -> Result<()> {
     orch.attach_coordinator(coord.clone());
     MacOsShellPresenter::attach_orchestrator(orch.clone());
 
-    if let Err(e) = orch.start_control_server() {
-        eprintln!("[snaildock-shell] warning: failed to bind shell control socket: {e}");
+    if relay_cfg.is_none() {
+        if let Err(e) = orch.start_control_server() {
+            eprintln!("[snaildock-shell] warning: failed to bind shell control socket: {e}");
+        }
     }
     if let Err(e) = orch.start_initial_worker(&active_worker_bin, &active_ver) {
         orch.shutdown_all();
         return Err(e);
     }
 
-    // 4b & 5. Execute the single unified startup draft/layout restore & BootReady confirmation path!
-    let _startup_boot = execute_startup_relaunch_restore_and_boot_ready(
+    // 4b. Restore relaunch draft/layout checkpoint synchronously before visual cutover / event loop
+    //     (fast ~100-300ms; fails closed immediately if checkpoint delivery fails).
+    let (restored_state, restore_status) = execute_startup_relaunch_restore_only(
         &engine,
         &orch,
         &coord,
-        running_bundle.as_deref(),
-        env!("CARGO_PKG_VERSION"),
-        shell_build,
         recovery_blocked,
         300,
         Duration::from_secs(3),
     );
+    let restore_failed = matches!(
+        restore_status,
+        StartupRelaunchRestoreStatus::DeclaredButFailed { .. }
+    );
 
-    if !recovery_blocked {
+    // Commit the Worker's freshly rendered post-handoff IOSurface directly to CALayer BEFORE
+    // revealing windows or taking over from Old Shell!
+    MacOsShellPresenter::flush_presented_surfaces_on_main(mtm);
+
+    // 4c. Complete Dual-Window Overlap Relay visual cutover with Old Shell.
+    if let Some(ref rcfg) = relay_cfg {
+        let focused_wid = restored_state
+            .as_ref()
+            .and_then(|s| s.focused_window_id);
+        match rcfg.mode {
+            relay::HandoffRelayMode::Windowed => {
+                MacOsShellPresenter::reveal_relay_windowed_on_main(mtm, false);
+                let _ = relay::notify_handoff_cutover_complete(rcfg);
+                let _ = relay::wait_for_old_shell_exit(rcfg.old_pid, Duration::from_millis(500));
+                MacOsShellPresenter::promote_relay_app_to_regular(mtm, true, focused_wid);
+            }
+            relay::HandoffRelayMode::SilentBackground => {
+                MacOsShellPresenter::reveal_relay_windowed_on_main(mtm, true);
+                let _ = relay::notify_handoff_cutover_complete(rcfg);
+                let _ = relay::wait_for_old_shell_exit(rcfg.old_pid, Duration::from_millis(500));
+                MacOsShellPresenter::promote_relay_app_to_regular(mtm, false, None);
+            }
+            relay::HandoffRelayMode::SilentBackgroundFullscreen => {
+                // Keep window ordered out off-screen with `pending_deferred_fullscreen = true`;
+                // Old Shell exits its off-screen fullscreen Space with zero animation on screen!
+                let _ = relay::notify_handoff_cutover_complete(rcfg);
+                let _ = relay::wait_for_old_shell_exit(rcfg.old_pid, Duration::from_millis(500));
+                MacOsShellPresenter::promote_relay_app_to_regular(mtm, false, None);
+            }
+            relay::HandoffRelayMode::Fullscreen => {
+                MacOsShellPresenter::show_fullscreen_relay_cover_on_main(mtm);
+                let _ = relay::notify_handoff_cutover_complete(rcfg);
+                let _ = relay::wait_for_old_shell_exit(rcfg.old_pid, Duration::from_millis(500));
+                MacOsShellPresenter::enter_fullscreen_after_relay_on_main(mtm);
+            }
+        }
+        if let Err(e) = orch.start_control_server() {
+            eprintln!("[snaildock-shell] warning: failed to bind shell control socket after relay: {e}");
+        }
+    }
+
+    // 5. Run heavy full-bundle cryptographic verification, codesign check, BootReceipt persistence,
+    //    and backup/checkpoint cleanup asynchronously on a serialized background thread so AppKit
+    //    starts presenting IOSurface frames immediately instead of starving the main run loop!
+    if !recovery_blocked && !restore_failed {
+        let bg_engine = Arc::clone(&engine);
+        let bg_orch = orch.clone();
+        let bg_coord = coord.clone();
+        let bg_bundle = running_bundle.clone();
+        let bg_mux_sock = mux_socket_path();
+        let bg_cored_sock = cored_socket_path();
+        let _ = thread::Builder::new()
+            .name("shell-boot-verify".into())
+            .spawn(move || {
+                let boot_blocked = bg_coord.run_serialized_maintenance(|| {
+                    if defer_heavy_startup_verify {
+                        let rec = execute_production_startup_recovery(
+                            &bg_engine,
+                            Some(&bg_mux_sock),
+                            Some(&bg_cored_sock),
+                            env!("CARGO_PKG_VERSION"),
+                        );
+                        if let StartupReconciliation::RecoveryBlocked { reason } = rec {
+                            eprintln!(
+                                "[snaildock-shell] CRITICAL deferred startup recovery blocked: {reason}"
+                            );
+                            bg_coord.set_recovery_blocked(Some(reason));
+                            return true;
+                        }
+                        if let Some(ref cur_bundle) = bg_bundle {
+                            let _ = bg_engine.import_bootstrap_anchor(cur_bundle);
+                        }
+                    }
+                    let _ = confirm_startup_boot_ready_only(
+                        &bg_engine,
+                        &bg_orch,
+                        &bg_coord,
+                        bg_bundle.as_deref(),
+                        env!("CARGO_PKG_VERSION"),
+                        shell_build,
+                        false,
+                        restored_state.as_ref(),
+                        restore_status,
+                    );
+                    false
+                });
+                if !boot_blocked {
+                    bg_coord.start_background_scheduler();
+                }
+            });
+    } else if !recovery_blocked {
         coord.start_background_scheduler();
     }
     MacOsShellPresenter::run_event_loop(mtm, silent_relaunch);
@@ -2036,18 +2433,20 @@ fn clear_relaunch_checkpoint_recovery_required_if_owned(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn execute_startup_relaunch_restore_and_boot_ready(
+/// Phase 1 of startup relaunch confirmation: inspect `shell_relaunch_state.json`, verify and
+/// deliver the `0600` draft/layout checkpoint to the active Worker across all host windows.
+/// Fast and synchronous; records `relaunch_checkpoint_recovery_required` immediately on failure.
+pub fn execute_startup_relaunch_restore_only(
     engine: &Arc<UpdateEngine>,
     orch: &ShellOrchestrator,
     coord: &UpgradeCoordinator,
-    running_bundle: Option<&Path>,
-    running_version: &str,
-    shell_build: u64,
     recovery_blocked: bool,
     relaunch_max_age_secs: i64,
     handoff_timeout: Duration,
-) -> StartupBootConfirmationReport {
+) -> (
+    Option<snaildock_domain::ShellRelaunchState>,
+    StartupRelaunchRestoreStatus,
+) {
     let inspection = coordinator::inspect_relaunch_state_and_checkpoint(
         engine.store().root_dir(),
         relaunch_max_age_secs,
@@ -2062,20 +2461,17 @@ pub fn execute_startup_relaunch_restore_and_boot_ready(
             code,
             reason,
         } => {
-            let diag = record_relaunch_checkpoint_recovery_required(
+            let _ = record_relaunch_checkpoint_recovery_required(
                 engine,
                 coord,
                 state.as_ref().and_then(|s| s.tx_id.as_deref()),
                 code,
                 &reason,
             );
-            return StartupBootConfirmationReport {
-                relaunch_restore: StartupRelaunchRestoreStatus::DeclaredButFailed { code, reason },
-                window_and_drafts_restored: false,
-                boot_ready_confirmed: false,
-                boot_outcome: None,
-                boot_ready_error: Some(diag),
-            };
+            return (
+                state,
+                StartupRelaunchRestoreStatus::DeclaredButFailed { code, reason },
+            );
         }
         coordinator::RelaunchStateInspection::Ready { state, checkpoint } => {
             if let Some(env) = checkpoint {
@@ -2087,23 +2483,17 @@ pub fn execute_startup_relaunch_restore_and_boot_ready(
                         "worker failed per-window restart checkpoint confirmation: {err}"
                     );
                     let code = UpdateErrorCode::RecoveryRequired;
-                    let diag = record_relaunch_checkpoint_recovery_required(
+                    let _ = record_relaunch_checkpoint_recovery_required(
                         engine,
                         coord,
                         state.tx_id.as_deref(),
                         code,
                         &reason,
                     );
-                    return StartupBootConfirmationReport {
-                        relaunch_restore: StartupRelaunchRestoreStatus::DeclaredButFailed {
-                            code,
-                            reason,
-                        },
-                        window_and_drafts_restored: false,
-                        boot_ready_confirmed: false,
-                        boot_outcome: None,
-                        boot_ready_error: Some(diag),
-                    };
+                    return (
+                        Some(state),
+                        StartupRelaunchRestoreStatus::DeclaredButFailed { code, reason },
+                    );
                 }
             }
             (Some(state), StartupRelaunchRestoreStatus::RestoredAndConfirmed)
@@ -2111,6 +2501,39 @@ pub fn execute_startup_relaunch_restore_and_boot_ready(
     };
 
     clear_relaunch_checkpoint_recovery_required_if_owned(engine, recovery_blocked);
+    (relaunch_state, relaunch_restore)
+}
+
+/// Phase 2 of startup relaunch confirmation: verify active Worker & daemons, run full bundle +
+/// Apple codesign verification via `verify_and_confirm_boot_ready`, sync live Worker provenance
+/// into the journal, and clean up confirmed backup & relaunch checkpoint files.
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_startup_boot_ready_only(
+    engine: &Arc<UpdateEngine>,
+    orch: &ShellOrchestrator,
+    coord: &UpgradeCoordinator,
+    running_bundle: Option<&Path>,
+    running_version: &str,
+    shell_build: u64,
+    recovery_blocked: bool,
+    relaunch_state: Option<&snaildock_domain::ShellRelaunchState>,
+    relaunch_restore: StartupRelaunchRestoreStatus,
+) -> StartupBootConfirmationReport {
+    if let StartupRelaunchRestoreStatus::DeclaredButFailed { ref code, ref reason } =
+        relaunch_restore
+    {
+        let diag = format!(
+            "{RELAUNCH_CHECKPOINT_RECOVERY_PREFIX} ({}): {reason}",
+            code.as_str()
+        );
+        return StartupBootConfirmationReport {
+            relaunch_restore,
+            window_and_drafts_restored: false,
+            boot_ready_confirmed: false,
+            boot_outcome: None,
+            boot_ready_error: Some(diag),
+        };
+    }
 
     let mut boot_ready_confirmed = false;
     let mut boot_outcome = None;
@@ -2119,21 +2542,16 @@ pub fn execute_startup_relaunch_restore_and_boot_ready(
         if let Some(cur_bundle) = running_bundle {
             let (worker_first_frame_ok, worker_main_thread_ok) =
                 orch.probe_active_worker_health(Duration::from_secs(3));
-            let inv = coord.collect_runtime_inventory();
-            let muxd_healthy = inv.muxd.as_ref().is_some_and(|m| m.reachable);
-            let cored_healthy = inv.cored.as_ref().is_some_and(|c| c.reachable);
-            let cored_authority_ok = inv
-                .cored
-                .as_ref()
-                .is_some_and(|c| c.reachable && c.writer_epoch > 0);
+            let (muxd_healthy, cored_healthy, cored_authority_ok) =
+                coord.probe_daemon_boot_health();
             let evidence = BootVerificationEvidence {
                 running_bundle_path: cur_bundle.to_path_buf(),
                 running_version: running_version.to_string(),
                 running_build: shell_build,
                 running_shell_pid: std::process::id(),
                 running_shell_pid_start_identity: current_pid_start_identity(),
-                relaunch_tx_id: relaunch_state.as_ref().and_then(|s| s.tx_id.clone()),
-                relaunch_nonce: relaunch_state.as_ref().and_then(|s| s.boot_nonce.clone()),
+                relaunch_tx_id: relaunch_state.and_then(|s| s.tx_id.clone()),
+                relaunch_nonce: relaunch_state.and_then(|s| s.boot_nonce.clone()),
                 worker_first_frame_ok,
                 worker_main_thread_ok,
                 window_and_drafts_restored: true,
@@ -2150,12 +2568,92 @@ pub fn execute_startup_relaunch_restore_and_boot_ready(
                 None,
             ) {
                 Ok(outcome) => {
-                    boot_ready_confirmed = matches!(
-                        outcome,
-                        snaildock_update::BootReadyOutcome::Confirmed { .. }
-                    );
+                    if let snaildock_update::BootReadyOutcome::Confirmed { ref receipt, .. } =
+                        outcome
+                    {
+                        boot_ready_confirmed = true;
+                        // Sync live active UiWorker provenance into journal (essential when
+                        // `--restart-shell` skipped in-place Worker cutover in the exiting Shell).
+                        if let Some(rid) = receipt.release_id {
+                            if let Ok(env) =
+                                engine.store().load_verified_envelope(rid, engine.trust())
+                            {
+                                if let Some(w_spec) = env.payload.component(ComponentId::UiWorker) {
+                                    if let Some(w_hash) = orch.active_worker_hash() {
+                                        if w_spec.sha256 == w_hash {
+                                            let now = chrono::Utc::now().timestamp();
+                                            let w_pid = orch.active_worker_pid().unwrap_or(0);
+                                            let _ = engine.journal().upsert_component_instance(
+                                                &ComponentInstanceRow {
+                                                    role: ComponentId::UiWorker,
+                                                    release_id: Some(rid),
+                                                    bootstrap_id: None,
+                                                    component_hash: w_hash,
+                                                    build_id: w_spec.build_id.clone(),
+                                                    pid: w_pid,
+                                                    pid_start_identity: (w_pid != 0)
+                                                        .then(|| read_pid_start_identity(w_pid))
+                                                        .flatten()
+                                                        .unwrap_or_default(),
+                                                    exec_generation: 0,
+                                                    protocol_json: serde_json::to_string(
+                                                        &w_spec.protocols,
+                                                    )
+                                                    .unwrap_or_else(|_| "{}".into()),
+                                                    writer_epoch: orch.active_worker_generation(),
+                                                    health: "healthy".into(),
+                                                    tx_id: Some(receipt.tx_id.clone()),
+                                                    updated_at: now,
+                                                },
+                                            );
+                                            if let Ok(mut dep) = engine.journal().load_deployment() {
+                                                if let Some(ref mut rt) = dep.current_runtime_set {
+                                                    rt.worker_release = Some(rid.to_hex());
+                                                    rt.verified_healthy_at = Some(now);
+                                                    dep.last_known_good_set = Some(rt.clone());
+                                                }
+                                                let _ = engine.journal().save_deployment(&dep);
+                                            }
+                                        }
+                                    }
+                                } else if let Ok(mut dep) = engine.journal().load_deployment() {
+                                    // 3-component 2-process bundle: no separate `ui_worker` / `cored` role;
+                                    // advance `shell_release`, `muxd_release`, and `hook_release` to `rid`.
+                                    let now = chrono::Utc::now().timestamp();
+                                    let hex = rid.to_hex();
+                                    let set = RuntimeSetRecord {
+                                        set_id: format!("set-{hex}"),
+                                        shell_release: Some(hex.clone()),
+                                        worker_release: None,
+                                        muxd_release: Some(hex.clone()),
+                                        cored_release: None,
+                                        hook_release: Some(hex),
+                                        verified_healthy_at: Some(now),
+                                    };
+                                    dep.current_runtime_set = Some(set.clone());
+                                    dep.last_known_good_set = Some(set);
+                                    dep.pending_shell_release_id = None;
+                                    let _ = engine.journal().save_deployment(&dep);
+                                }
+                            }
+                        }
+                    }
+                    if let snaildock_update::BootReadyOutcome::NoPendingInstall = outcome {
+                        // Clean restart on an already-confirmed `.app` (e.g. explicit `--restart-shell`
+                        // when disk bundle already matched): mark the restart attempt terminal so
+                        // `snaildock update ... --restart-shell --wait` completes with exit code 0!
+                        if let Some(rtx) = relaunch_state.and_then(|s| s.tx_id.as_deref()) {
+                            if let Ok(Some(mut att)) = engine.journal().load_attempt(rtx) {
+                                att.phase = snaildock_domain::UpdatePhase::FullyApplied;
+                                att.status = snaildock_update::AttemptStatus::Completed;
+                                att.cleanup_pending = false;
+                                att.updated_at = chrono::Utc::now().timestamp();
+                                let _ = engine.journal().save_attempt(&att);
+                            }
+                        }
+                    }
                     boot_outcome = Some(outcome);
-                    if let Some(ref st) = relaunch_state {
+                    if let Some(st) = relaunch_state {
                         coordinator::confirm_relaunch_checkpoint_restored(
                             engine.store().root_dir(),
                             st,
@@ -2173,7 +2671,7 @@ pub fn execute_startup_relaunch_restore_and_boot_ready(
                     let _ = coord.refresh_snapshot_from_journal();
                 }
             }
-        } else if let Some(ref st) = relaunch_state {
+        } else if let Some(st) = relaunch_state {
             let has_pending_install = engine
                 .journal()
                 .load_deployment()
@@ -2193,6 +2691,39 @@ pub fn execute_startup_relaunch_restore_and_boot_ready(
         boot_outcome,
         boot_ready_error,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_startup_relaunch_restore_and_boot_ready(
+    engine: &Arc<UpdateEngine>,
+    orch: &ShellOrchestrator,
+    coord: &UpgradeCoordinator,
+    running_bundle: Option<&Path>,
+    running_version: &str,
+    shell_build: u64,
+    recovery_blocked: bool,
+    relaunch_max_age_secs: i64,
+    handoff_timeout: Duration,
+) -> StartupBootConfirmationReport {
+    let (relaunch_state, relaunch_restore) = execute_startup_relaunch_restore_only(
+        engine,
+        orch,
+        coord,
+        recovery_blocked,
+        relaunch_max_age_secs,
+        handoff_timeout,
+    );
+    confirm_startup_boot_ready_only(
+        engine,
+        orch,
+        coord,
+        running_bundle,
+        running_version,
+        shell_build,
+        recovery_blocked,
+        relaunch_state.as_ref(),
+        relaunch_restore,
+    )
 }
 
 pub use snaildock_runtime::isolated_rehearsal::{
@@ -2757,10 +3288,17 @@ pub fn run_isolated_shell_host(mut opts: IsolatedShellHostOptions) -> Result<()>
         );
     }
 
+    let is_two_process_bundle =
+        !opts.app_bundle.join(ComponentId::UiWorker.bundle_rel_path()).is_file();
+
     let startup_rec = execute_production_startup_recovery(
         &engine,
         Some(&opts.mux_socket),
-        Some(&opts.cored_socket),
+        if is_two_process_bundle {
+            None
+        } else {
+            Some(&opts.cored_socket)
+        },
         &shell_version,
     );
     let (mut recovery_blocked, mut recovery_reason) = match &startup_rec {
@@ -2772,22 +3310,29 @@ pub fn run_isolated_shell_host(mut opts: IsolatedShellHostOptions) -> Result<()>
         let _ = engine.import_bootstrap_anchor(&opts.app_bundle);
     }
 
-    let live_daemons = probe_startup_live_daemons(
-        &engine,
-        &opts.mux_socket,
-        &opts.cored_socket,
-        &shell_version,
-    );
-    let bundled = StartupBundledBinaries {
-        app_bundle_path: Some(opts.app_bundle.clone()),
-        shell_version: shell_version.clone(),
-        shell_build,
-        shell_protocols: default_protocols_for_role(ComponentId::Shell),
-        worker_bin: Some(opts.app_bundle.join(ComponentId::UiWorker.bundle_rel_path())),
-        muxd_bin: Some(opts.app_bundle.join(ComponentId::Muxd.bundle_rel_path())),
-        cored_bin: Some(opts.app_bundle.join(ComponentId::Cored.bundle_rel_path())),
-    };
-    let (active_worker_bin, muxd_bin, cored_bin, active_ver) =
+    let (active_worker_bin, muxd_bin, cored_bin, active_ver) = if is_two_process_bundle {
+        (
+            opts.app_bundle.join(ComponentId::Shell.bundle_rel_path()),
+            opts.app_bundle.join(ComponentId::Muxd.bundle_rel_path()),
+            opts.app_bundle.join(ComponentId::Cored.bundle_rel_path()),
+            shell_version.clone(),
+        )
+    } else {
+        let live_daemons = probe_startup_live_daemons(
+            &engine,
+            &opts.mux_socket,
+            &opts.cored_socket,
+            &shell_version,
+        );
+        let bundled = StartupBundledBinaries {
+            app_bundle_path: Some(opts.app_bundle.clone()),
+            shell_version: shell_version.clone(),
+            shell_build,
+            shell_protocols: default_protocols_for_role(ComponentId::Shell),
+            worker_bin: Some(opts.app_bundle.join(ComponentId::UiWorker.bundle_rel_path())),
+            muxd_bin: Some(opts.app_bundle.join(ComponentId::Muxd.bundle_rel_path())),
+            cored_bin: Some(opts.app_bundle.join(ComponentId::Cored.bundle_rel_path())),
+        };
         match resolve_startup_runtime_binaries(&engine, &bundled, &live_daemons) {
             Ok(res) => (
                 res.worker.path,
@@ -2811,17 +3356,17 @@ pub fn run_isolated_shell_host(mut opts: IsolatedShellHostOptions) -> Result<()>
                     shell_version.clone(),
                 )
             }
-        };
+        }
+    };
 
-    verify_isolated_rehearsal_containment(
-        &canon_root,
-        &[
-            ("resolved_worker_bin", &active_worker_bin),
-            ("resolved_muxd_bin", &muxd_bin),
-            ("resolved_cored_bin", &cored_bin),
-        ],
-        None,
-    )?;
+    let mut bin_checks: Vec<(&str, &Path)> = vec![
+        ("resolved_worker_bin", &active_worker_bin),
+        ("resolved_muxd_bin", &muxd_bin),
+    ];
+    if !is_two_process_bundle {
+        bin_checks.push(("resolved_cored_bin", &cored_bin));
+    }
+    verify_isolated_rehearsal_containment(&canon_root, &bin_checks, None)?;
 
     if !recovery_blocked {
         if UnixStream::connect(&opts.mux_socket).is_err() && muxd_bin.is_file() {
@@ -2879,7 +3424,11 @@ pub fn run_isolated_shell_host(mut opts: IsolatedShellHostOptions) -> Result<()>
         data_dir: opts.data_dir.clone(),
         shell_version: shell_version.clone(),
         shell_build,
-        cored_socket: Some(opts.cored_socket.clone()),
+        cored_socket: if is_two_process_bundle {
+            None
+        } else {
+            Some(opts.cored_socket.clone())
+        },
         muxd_socket: Some(opts.mux_socket.clone()),
         prefer_iosurface: cfg!(target_os = "macos"),
         shadow_warmup_timeout: Duration::from_secs(8),

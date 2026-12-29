@@ -175,6 +175,7 @@ def_struct! {
     }
     plain #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct HookEnvelope {
+        #[serde(default)] String: event_id;
         String: agent_kind, event_name;
         Option<String>: native_session_id, managed_session_id, surface_id, account_id, tty_name, cwd, model;
         #[serde(default)] Option<String>: model_display_name;

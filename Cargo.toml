@@ -18,8 +18,6 @@ members = [
     "crates/snaildock-ui",
     "apps/snaildock-hook",
     "apps/snaildock-muxd",
-    "apps/snaildock-cored",
-    "apps/snaildock-ui-worker",
     "apps/snaildock",
 ]
 

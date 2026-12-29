@@ -125,6 +125,14 @@ pub trait ShellPresenter: Send + Sync + 'static {
         on_done(None);
     }
     fn request_quit(&self);
+    /// Immediately hide all hosted native windows (`orderOut` + `CATransaction flush`) during a
+    /// dual-window overlap relay once the replacement Shell has painted its replacement frame.
+    fn hide_all_windows_immediately(&self) {}
+    /// Fast exit invoked after a successful dual-window overlap relay (windows already hidden and
+    /// workers already stopped).
+    fn request_fast_relay_exit(&self) {
+        self.request_quit();
+    }
     fn any_window_native_fullscreen(&self) -> bool {
         self.windows()
             .iter()
@@ -244,6 +252,7 @@ impl Default for OrchestratorConfig {
 pub struct StartupShellIdentity {
     pub exe_path: Option<PathBuf>,
     pub component_hash: String,
+    pub shell_code_fingerprint: Option<String>,
     pub pid: u32,
     pub pid_start_identity: String,
     pub version: String,
@@ -535,9 +544,21 @@ impl ShellOrchestrator {
                     .and_then(|p| snaildock_sys::sha256_file_hex(p).ok())
             })
             .unwrap_or_default();
+        let shell_code_fingerprint = if cfg
+            .startup_shell_hash_override
+            .as_deref()
+            .is_some_and(|h| !h.is_empty())
+        {
+            None
+        } else {
+            exe_path
+                .as_deref()
+                .and_then(snaildock_update::extract_shell_code_fingerprint)
+        };
         let startup_shell_identity = StartupShellIdentity {
             exe_path,
             component_hash,
+            shell_code_fingerprint,
             pid: std::process::id(),
             pid_start_identity: snaildock_update::current_pid_start_identity(),
             version: cfg.shell_version.clone(),
@@ -1048,11 +1069,22 @@ impl ShellOrchestrator {
         if let Some(parent) = sock_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).with_context(|| {
-            self.inner.control_socket_bound.store(false, Ordering::Release);
-            format!("bind shell control socket {}", sock_path.display())
-        })?;
+        let bind_deadline = Instant::now() + Duration::from_millis(600);
+        let listener = loop {
+            let _ = fs::remove_file(&sock_path);
+            match UnixListener::bind(&sock_path) {
+                Ok(l) => break l,
+                Err(e) if Instant::now() < bind_deadline => {
+                    let _ = e;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    self.inner.control_socket_bound.store(false, Ordering::Release);
+                    return Err(e)
+                        .with_context(|| format!("bind shell control socket {}", sock_path.display()));
+                }
+            }
+        };
         let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
         listener.set_nonblocking(true)?;
 
@@ -1060,7 +1092,9 @@ impl ShellOrchestrator {
         thread::Builder::new()
             .name("shell-ctl-server".into())
             .spawn(move || {
-                while !orch.inner.shutdown.load(Ordering::Acquire) {
+                while !orch.inner.shutdown.load(Ordering::Acquire)
+                    && orch.inner.control_socket_bound.load(Ordering::Acquire)
+                {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(false);
@@ -1080,9 +1114,24 @@ impl ShellOrchestrator {
                         }
                     }
                 }
-                let _ = fs::remove_file(&sock_path);
+                // Only unlink the socket path if we still own it (if `unbind_control_socket_path`
+                // already handed ownership to a replacement Shell, do NOT unlink the new Shell's
+                // freshly bound socket!).
+                if orch.inner.control_socket_bound.swap(false, Ordering::AcqRel) {
+                    let _ = fs::remove_file(&sock_path);
+                }
             })?;
         Ok(())
+    }
+
+    /// Release the `shell-ctl.sock` filesystem path cleanly before handing off to a replacement
+    /// Shell (already-accepted client streams remain open so their final response flushes cleanly).
+    pub fn unbind_control_socket_path(&self) {
+        if self.inner.control_socket_bound.swap(false, Ordering::AcqRel) {
+            if let Some(ref sock) = self.inner.cfg.shell_control_socket {
+                let _ = fs::remove_file(sock);
+            }
+        }
     }
 
     fn handle_control_connection(&self, stream: UnixStream) {
@@ -1109,17 +1158,28 @@ impl ShellOrchestrator {
                 return;
             }
         };
-        let resp = if let Some(coord) = self.coordinator() {
-            coord.handle_control_request(req)
-        } else {
-            ShellControlResponse::Error {
-                code: "no_coordinator".into(),
-                stage: "control".into(),
-                retryable: false,
-                message: "UpgradeCoordinator is not attached to ShellOrchestrator".into(),
+        let (resp, deferred_exit) = with_deferred_ctl_exit(|| {
+            if let Some(coord) = self.coordinator() {
+                coord.handle_control_request(req)
+            } else {
+                ShellControlResponse::Error {
+                    code: "no_coordinator".into(),
+                    stage: "control".into(),
+                    retryable: false,
+                    message: "UpgradeCoordinator is not attached to ShellOrchestrator".into(),
+                }
             }
-        };
+        });
         write_ctl_response(&mut writer, &resp);
+        let _ = writer.shutdown(std::net::Shutdown::Write);
+        drop(writer);
+        if let Some(fast_relay) = deferred_exit {
+            if fast_relay {
+                self.inner.presenter.request_fast_relay_exit();
+            } else {
+                self.inner.presenter.request_quit();
+            }
+        }
     }
 
     /// Boot the initial Active Tier 2 UI Worker and allocate surface swapchains for all open windows.
@@ -1387,6 +1447,22 @@ impl ShellOrchestrator {
     pub fn on_exited_native_fullscreen(&self) {
         if let Some(coord) = self.coordinator() {
             coord.on_safe_point_changed();
+        }
+    }
+
+    /// Called by AppKit (`NSApplicationDidResignActiveNotification`) when the app moves to the
+    /// background — arms immediate background silent Shell restart countdown when pending.
+    pub fn on_app_resigned_active(&self) {
+        if let Some(coord) = self.coordinator() {
+            coord.on_app_resigned_active();
+        }
+    }
+
+    /// Called by AppKit (`NSApplicationDidBecomeActiveNotification`) when the user returns to the
+    /// app — cancels any pending background restart countdown immediately.
+    pub fn on_app_became_active(&self) {
+        if let Some(coord) = self.coordinator() {
+            coord.on_app_became_active();
         }
     }
 
@@ -2318,8 +2394,10 @@ impl ShellOrchestrator {
         )
     }
 
-    pub(crate) fn stop_all_workers_for_restart(&self) {
-        self.inner.shutdown.store(true, Ordering::SeqCst);
+    /// Stop all UI Worker processes while keeping Tier 1's `NSWindow`s and their retained
+    /// `IOSurface` frames frozen on screen (used before spawning a Dual-Window Overlap Relay
+    /// candidate Shell so there is zero `cored` writer-epoch fight and zero blank screen).
+    pub(crate) fn stop_workers_keeping_windows_frozen(&self) {
         let workers: Vec<_> = self
             .inner
             .workers_by_id
@@ -2331,7 +2409,7 @@ impl ShellOrchestrator {
         *self.inner.standby_worker.lock() = None;
         for w in workers {
             let _ = w.send(&ShellToWorker::Shutdown);
-            let dl = Instant::now() + Duration::from_millis(300);
+            let dl = Instant::now() + Duration::from_millis(250);
             while w.is_alive() && Instant::now() < dl {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -2340,7 +2418,25 @@ impl ShellOrchestrator {
             }
             self.inner.pool.lock().drop_worker(w.worker_id);
         }
-        self.inner.presenter.request_quit();
+    }
+
+    /// Complete a controlled Shell restart exit after Dual-Window Overlap Relay cutover.
+    /// If running inside `handle_control_connection`, defers the actual process termination until
+    /// right after the JSON response flushes to the CLI client.
+    pub(crate) fn complete_relay_restart_exit(&self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.stop_workers_keeping_windows_frozen();
+        if !record_deferred_ctl_exit_if_active(true) {
+            self.inner.presenter.request_fast_relay_exit();
+        }
+    }
+
+    pub(crate) fn stop_all_workers_for_restart(&self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.stop_workers_keeping_windows_frozen();
+        if !record_deferred_ctl_exit_if_active(false) {
+            self.inner.presenter.request_quit();
+        }
     }
 
     pub fn shutdown_all(&self) {
@@ -3786,6 +3882,29 @@ impl ShellOrchestrator {
             self.inner.crash_recovery.lock().in_progress = false;
         }
     }
+}
+
+thread_local! {
+    static DEFERRED_CTL_EXIT: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_deferred_ctl_exit<R>(f: impl FnOnce() -> R) -> (R, Option<bool>) {
+    DEFERRED_CTL_EXIT.with(|cell| {
+        let prev = cell.replace(Some(None));
+        let out = f();
+        let armed = cell.replace(prev).flatten();
+        (out, armed)
+    })
+}
+
+fn record_deferred_ctl_exit_if_active(fast_relay: bool) -> bool {
+    DEFERRED_CTL_EXIT.with(|cell| match cell.get() {
+        Some(_) => {
+            cell.set(Some(Some(fast_relay)));
+            true
+        }
+        None => false,
+    })
 }
 
 fn write_ctl_response(writer: &mut UnixStream, resp: &ShellControlResponse) {

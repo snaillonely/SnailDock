@@ -769,6 +769,9 @@ pub(crate) fn load_persisted_quota_cache(data_dir: &Path) -> QuotaCacheMap {
 }
 
 pub(crate) fn save_persisted_quota_cache(data_dir: &Path, map: &QuotaCacheMap) {
+    if snaildock_storage::is_storage_standby_readonly() {
+        return;
+    }
     let es: Vec<_> = map
         .iter()
         .filter(|(_, (b, _))| !b.is_empty())

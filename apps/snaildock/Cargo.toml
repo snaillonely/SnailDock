@@ -8,14 +8,23 @@ name = "snaildock"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
 base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+gpui.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 snaildock-domain.workspace = true
 snaildock-platform.workspace = true
+snaildock-runtime.workspace = true
 snaildock-shell.workspace = true
+snaildock-storage.workspace = true
 snaildock-sys.workspace = true
+snaildock-terminal.workspace = true
 snaildock-ui.workspace = true
 snaildock-update.workspace = true
 uuid.workspace = true

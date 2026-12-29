@@ -13,6 +13,8 @@ pub const CAP_INPUT_OWNERSHIP: &str = "input_ownership";
 pub const CAP_CLAIM_INPUT: &str = "claim_input";
 pub const CAP_HOT_EXEC_UPGRADE: &str = "hot_exec_upgrade_v1";
 pub const CAP_IDEMPOTENT_WRITE_OP: &str = "idempotent_write_op_v1";
+pub const CAP_STRICT_READONLY_ATTACH: &str = "strict_readonly_attach_v1";
+pub const CAP_TRANSFER_OWNERS: &str = "transfer_owners_v1";
 
 pub const FRAME_TAG_REQUEST_JSON: u8 = 0x01;
 pub const FRAME_TAG_EVENT_JSON: u8 = 0x02;
@@ -109,6 +111,20 @@ pub_struct! {
         session_id: String, child_pid: i32, exited: bool, exit_code: i32, generation: u64,
         seq: u64, owner_claimed: bool, checkpoint: GridCheckpoint,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct MuxOwnerTransferItem {
+        session_id: String, expected_generation: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct MuxTransferredSession {
+        session_id: String, generation: u64, seq: u64, #[serde(default)] exited: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct MuxSessionOwnerStatus {
+        session_id: String, #[serde(default)] owner_client_id: Option<u64>,
+        #[serde(default = "default_generation")] generation: u64, #[serde(default)] seq: u64,
+        #[serde(default)] exited: bool,
+    }
 }
 
 default_struct! {
@@ -140,15 +156,36 @@ pub_enum! {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum MuxRequest {
-        Hello { protocol_version: u32, client_version: String, client_pid: u32, #[serde(default)] capabilities: Vec<String> },
+        Hello {
+            protocol_version: u32, client_version: String, client_pid: u32,
+            #[serde(default)] capabilities: Vec<String>,
+            #[serde(default)] standby_readonly: bool,
+        },
         Ping, ListSessions,
         Spawn {
             session_id: String, program: String, args: Vec<String>, cwd: String, envs: Vec<(String, String)>,
             rows: u16, cols: u16, #[serde(default)] initial_history_b64: Option<String>,
             #[serde(default)] divider_label: Option<String>, #[serde(default)] seed_to_scrollback_only: bool,
         },
-        Attach { session_id: String, #[serde(default = "default_true")] claim_input: bool, #[serde(default)] prefer_checkpoint: bool },
-        ClaimInput { session_id: String }, DetachSession { session_id: String },
+        Attach {
+            session_id: String, #[serde(default = "default_true")] claim_input: bool,
+            #[serde(default)] prefer_checkpoint: bool,
+            #[serde(default)] strict_readonly: bool,
+        },
+        ClaimInput { session_id: String },
+        TransferOwners {
+            tx_id: String,
+            target_client_id: u64,
+            sessions: Vec<MuxOwnerTransferItem>,
+            #[serde(default)]
+            allow_recovery_reclaim: bool,
+        },
+        QueryTransfer {
+            tx_id: String,
+            #[serde(default)]
+            session_ids: Vec<String>,
+        },
+        DetachSession { session_id: String },
         WriteInputOp {
             session_id: String,
             op_id: String,
@@ -182,6 +219,7 @@ pub_enum! {
             #[serde(default)] capabilities: Vec<String>,
             #[serde(default)] exec_generation: u64,
             #[serde(default)] last_tx_id: Option<String>,
+            #[serde(default)] client_id: u64,
         },
         Pong {
             protocol_version: u32, daemon_version: String, daemon_pid: u32, live_sessions: usize,
@@ -207,6 +245,18 @@ pub_enum! {
         InputClaimed {
             session_id: String, owner_claimed: bool, #[serde(default = "default_generation")] generation: u64,
             seq: u64, #[serde(default = "default_true")] was_subscribed: bool, rows: u16, cols: u16,
+        },
+        OwnersTransferred {
+            tx_id: String,
+            target_client_id: u64,
+            sessions: Vec<MuxTransferredSession>,
+        },
+        TransferStatus {
+            tx_id: String,
+            committed: bool,
+            #[serde(default)]
+            target_client_id: Option<u64>,
+            sessions: Vec<MuxSessionOwnerStatus>,
         },
         WriteInputAck {
             session_id: String,

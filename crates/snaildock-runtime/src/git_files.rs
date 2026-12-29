@@ -26,7 +26,10 @@ use uuid::Uuid;
 
 use crate::ctl_runtime::{PrApproveBgJob, PrApproveBgOutcome, PrApproveCleanupTask};
 use crate::handoff::HandoffBgContext;
-use crate::orchestration::{collect_local_pr_git_evidence, spawn_unix_ipc_server, IpcServerHandle};
+use crate::orchestration::{
+    collect_local_pr_git_evidence, spawn_unix_ipc_server, spawn_unix_ipc_server_with_listener,
+    IpcServerHandle,
+};
 use crate::session::{last_session_user_submit_epoch, BgProbeInput, BgProbeOutput};
 use crate::worktree::{
     create_managed_worktree, execute_local_worktree_merge_with_options, git_current_branch,
@@ -152,6 +155,25 @@ pub(crate) fn prepare_shell_integration_dir(data_dir: &Path) -> Result<(PathBuf,
     Ok((zdir, bashrc_path))
 }
 
+fn handle_hook_ipc_stream(stream: std::os::unix::net::UnixStream, queue: &Mutex<Vec<HookEnvelope>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut pushed = false;
+    let reader = BufReader::new(stream.take(1024 * 1024 + 1));
+    for line in reader.lines().take(8).map_while(Result::ok) {
+        if line.len() > 1024 * 1024 {
+            break;
+        }
+        if let Ok(env) = serde_json::from_str::<HookEnvelope>(&line) {
+            queue.lock().push(env);
+            pushed = true;
+        }
+    }
+    if pushed {
+        let wakers = runtime_hub().lock().window_wakers.clone();
+        broadcast_hub_wake(&wakers, None);
+    }
+}
+
 pub(crate) fn start_hook_socket_server(
     sock: &Path,
     queue: Arc<Mutex<Vec<HookEnvelope>>>,
@@ -160,24 +182,23 @@ pub(crate) fn start_hook_socket_server(
         "snaildock-hook-ipc-server",
         sock.to_path_buf(),
         48,
-        move |stream| {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut pushed = false;
-            let reader = BufReader::new(stream.take(1024 * 1024 + 1));
-            for line in reader.lines().take(8).map_while(Result::ok) {
-                if line.len() > 1024 * 1024 {
-                    break;
-                }
-                if let Ok(env) = serde_json::from_str::<HookEnvelope>(&line) {
-                    queue.lock().push(env);
-                    pushed = true;
-                }
-            }
-            if pushed {
-                let wakers = runtime_hub().lock().window_wakers.clone();
-                broadcast_hub_wake(&wakers, None);
-            }
-        },
+        move |stream| handle_hook_ipc_stream(stream, &queue),
+    )
+}
+
+pub(crate) fn start_hook_socket_server_with_listener(
+    listener: std::os::unix::net::UnixListener,
+    sock: &Path,
+    start_paused: bool,
+    queue: Arc<Mutex<Vec<HookEnvelope>>>,
+) -> std::io::Result<IpcServerHandle> {
+    spawn_unix_ipc_server_with_listener(
+        "snaildock-hook-ipc-server",
+        listener,
+        sock.to_path_buf(),
+        48,
+        start_paused,
+        move |stream| handle_hook_ipc_stream(stream, &queue),
     )
 }
 

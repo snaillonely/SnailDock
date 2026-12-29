@@ -265,7 +265,13 @@ pub fn try_locate_workspace_binary_with(
         norm_profile_dir
     };
 
-    let cand = candidate_dir.join(name);
+    let mut cand = candidate_dir.join(name);
+    if !is_executable_regular_file(&cand) && name == "snaildock-cored" {
+        let ex_cand = candidate_dir.join("examples").join(name);
+        if is_executable_regular_file(&ex_cand) {
+            cand = ex_cand;
+        }
+    }
     ensure! {
         is_executable_regular_file(&cand) =>
         "compiled workspace binary '{name}' not found at {} (current_exe={}); pre-build `-p {name}` in the active CARGO_TARGET_DIR/profile first",
@@ -412,6 +418,205 @@ pub fn write_json_durable<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic_durable(path, &serde_json::to_vec_pretty(value)?)
 }
 
+const OFFLINE_HOOK_QUEUE_MAX_EVENTS: usize = 2048;
+const OFFLINE_HOOK_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn generate_hook_event_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    static HOOK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let seq = HOOK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u128(now_ns);
+    hasher.write_u32(pid);
+    hasher.write_u64(seq);
+    format!(
+        "hk_{}_{pid}_{:016x}_{seq}",
+        (now_ns / 1_000_000) as u64,
+        hasher.finish()
+    )
+}
+
+pub fn offline_hook_queue_dir(sock_path: &Path) -> PathBuf {
+    let base = sock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(app_data_dir);
+    base.join("hooks")
+}
+
+pub fn offline_hook_queue_path(sock_path: &Path) -> PathBuf {
+    offline_hook_queue_dir(sock_path).join("pending_hooks.ndjson")
+}
+
+fn ensure_private_hook_dir(dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        ensure! { !meta.file_type().is_symlink() => "refusing symlinked hook queue dir {}", dir.display(); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let my_uid = unsafe { libc::geteuid() };
+            ensure! { meta.uid() == my_uid => "refusing hook queue dir owned by uid {} != {}", meta.uid(), my_uid; }
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir)
+        .with_context(|| format!("create private hook queue dir {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn verify_private_regular_file_if_exists(path: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    ensure! {
+        !meta.file_type().is_symlink() && meta.is_file() =>
+        "refusing non-regular hook queue file {}",
+        path.display();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let my_uid = unsafe { libc::geteuid() };
+        ensure! { meta.uid() == my_uid => "refusing hook queue file owned by uid {} != {}", meta.uid(), my_uid; }
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn with_offline_hook_queue_lock<T>(
+    sock_path: &Path,
+    f: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let dir = offline_hook_queue_dir(sock_path);
+    ensure_private_hook_dir(&dir)?;
+    let lock_path = dir.join("pending_hooks.lock");
+    verify_private_regular_file_if_exists(&lock_path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let lf = opts
+        .open(&lock_path)
+        .with_context(|| format!("open hook queue lock {}", lock_path.display()))?;
+    let dl = Instant::now() + Duration::from_secs(2);
+    while !try_flock_exclusive(&lf)? {
+        ensure! { Instant::now() < dl => "hook queue lock timed out at {}", lock_path.display(); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let queue_path = dir.join("pending_hooks.ndjson");
+    let res = (|| {
+        verify_private_regular_file_if_exists(&queue_path)?;
+        f(&queue_path)
+    })();
+    unsafe {
+        let _ = libc::flock(lf.as_raw_fd(), libc::LOCK_UN);
+    }
+    res
+}
+
+pub fn enqueue_offline_hook_envelope(envelope: &HookEnvelope, sock_path: &Path) -> Result<()> {
+    let mut env = envelope.clone();
+    if env.event_id.trim().is_empty() {
+        env.event_id = generate_hook_event_id();
+    }
+    let line = serde_json::to_string(&env)?;
+    ensure! {
+        line.len() <= 512 * 1024 =>
+        "hook envelope exceeds offline queue single-event limit ({} bytes)",
+        line.len();
+    }
+    with_offline_hook_queue_lock(sock_path, |queue_path| {
+        let existing = if queue_path.exists() {
+            fs::read_to_string(queue_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut lines: Vec<&str> = existing
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        // Fast path: if well under bounds, append directly with 0600 + O_NOFOLLOW + fsync.
+        if lines.len() + 1 <= OFFLINE_HOOK_QUEUE_MAX_EVENTS
+            && existing.len() + line.len() + 1 <= OFFLINE_HOOK_QUEUE_MAX_BYTES
+        {
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            let mut f = opts
+                .open(queue_path)
+                .with_context(|| format!("open offline hook queue {}", queue_path.display()))?;
+            f.write_all(line.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            return Ok(());
+        }
+        // Bounded ring rotation: drop oldest events to stay within event & byte caps.
+        let mut total_bytes = lines.iter().map(|l| l.len() + 1).sum::<usize>() + line.len() + 1;
+        while !lines.is_empty()
+            && (lines.len() + 1 > OFFLINE_HOOK_QUEUE_MAX_EVENTS
+                || total_bytes > OFFLINE_HOOK_QUEUE_MAX_BYTES)
+        {
+            let removed = lines.remove(0);
+            total_bytes = total_bytes.saturating_sub(removed.len() + 1);
+        }
+        let mut out = String::with_capacity(total_bytes);
+        for l in lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push_str(&line);
+        out.push('\n');
+        write_atomic_durable(queue_path, out.as_bytes())
+    })
+}
+
+pub fn drain_offline_hook_envelopes(sock_path: &Path) -> Result<Vec<HookEnvelope>> {
+    let dir = offline_hook_queue_dir(sock_path);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    with_offline_hook_queue_lock(sock_path, |queue_path| {
+        if !queue_path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(queue_path)
+            .with_context(|| format!("read offline hook queue {}", queue_path.display()))?;
+        let mut out = Vec::new();
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(mut env) = serde_json::from_str::<HookEnvelope>(line) {
+                if env.event_id.trim().is_empty() {
+                    env.event_id = generate_hook_event_id();
+                }
+                out.push(env);
+            }
+        }
+        let _ = fs::remove_file(queue_path);
+        Ok(out)
+    })
+}
+
 fn send_ndjson_ipc<T: Serialize>(
     payload: &T,
     sock: &Path,
@@ -434,21 +639,86 @@ fn send_ndjson_ipc<T: Serialize>(
 }
 
 pub fn send_hook_envelope(envelope: &HookEnvelope, sock_path: &Path) -> Result<()> {
-    send_ndjson_ipc(envelope, sock_path, 1200, 800, None, "connect hook socket").map(|_| ())
+    let mut env = envelope.clone();
+    if env.event_id.trim().is_empty() {
+        env.event_id = generate_hook_event_id();
+    }
+    match send_ndjson_ipc(&env, sock_path, 400, 800, None, "connect hook socket") {
+        Ok(_) => Ok(()),
+        Err(_) => enqueue_offline_hook_envelope(&env, sock_path),
+    }
 }
 
 pub fn send_ctl_request(req: &CtlRequest, sock: &Path, timeout_secs: u64) -> Result<CtlResponse> {
-    let s = send_ndjson_ipc(
-        req,
-        sock,
-        2000,
-        10_000,
-        Some(timeout_secs.max(10)),
-        "无法连接控制通道",
-    )?;
-    let mut line = String::new();
-    ensure! { BufReader::new(s).read_line(&mut line)? != 0 => "控制通道未返回响应（对端已断开）"; }
-    serde_json::from_str(line.trim()).with_context(|| "解析控制通道 JSON 响应失败")
+    let total_timeout = Duration::from_secs(timeout_secs.max(10));
+    let deadline = Instant::now() + total_timeout;
+    let mut handoff_retries = 0u32;
+    loop {
+        let rem_secs = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .max(1);
+        let mut s = match connect_unix_with_retry(sock, Duration::from_millis(1200)) {
+            Ok(s) => s,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(CtlResponse {
+                    ok: false,
+                    error: Some(format!(
+                        "app_offline: SnailDock App 未运行，控制通道当前离线（{}）",
+                        sock.display()
+                    )),
+                    data: serde_json::json!({
+                        "offline": true,
+                        "code": "app_offline",
+                    }),
+                });
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("无法连接控制通道 {}", sock.display()));
+            }
+        };
+        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(rem_secs)));
+        let mut b = serde_json::to_vec(req)?;
+        b.push(b'\n');
+        if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
+            if handoff_retries < 6 && Instant::now() < deadline {
+                handoff_retries += 1;
+                std::thread::sleep(Duration::from_millis(35));
+                continue;
+            }
+            return Err(e).with_context(|| "向控制通道写入请求失败");
+        }
+        let mut line = String::new();
+        let n = BufReader::new(s).read_line(&mut line).unwrap_or(0);
+        if n == 0 {
+            if handoff_retries < 6 && Instant::now() < deadline {
+                handoff_retries += 1;
+                std::thread::sleep(Duration::from_millis(35));
+                continue;
+            }
+            bail!("控制通道未返回响应（对端已断开）");
+        }
+        let resp: CtlResponse =
+            serde_json::from_str(line.trim()).with_context(|| "解析控制通道 JSON 响应失败")?;
+        let is_handoff_retry = resp
+            .data
+            .get("handoff_retry")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            || resp.data.get("code").and_then(|v| v.as_str()) == Some("handoff_retry");
+        if is_handoff_retry && handoff_retries < 8 && Instant::now() < deadline {
+            handoff_retries += 1;
+            std::thread::sleep(Duration::from_millis(35));
+            continue;
+        }
+        return Ok(resp);
+    }
 }
 
 pub fn read_plist_string(app_bundle: &Path, key_name: &str) -> Option<String> {
@@ -758,6 +1028,74 @@ mod tests {
         assert!(stream.is_ok(), "retry connect failed: {stream:?}");
         drop(stream);
         listener_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_hook_queue_fifo_permissions_and_ctl_offline_handoff_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        use snaildock_domain::CtlCommand;
+
+        let dir = std::env::temp_dir().join(format!(
+            "snaildock-sys-hookq-{}-{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hook_sock = dir.join("snaildock-hook.sock");
+        let ctl_sock = dir.join("snaildock-ctl.sock");
+
+        // 1. Offline hooks append to 0700/0600 private queue and drain in FIFO order.
+        for idx in 0..3 {
+            let env = HookEnvelope {
+                event_id: if idx == 0 {
+                    String::new()
+                } else {
+                    format!("ev-fixed-{idx}")
+                },
+                agent_kind: "claude".into(),
+                event_name: format!("Event{idx}"),
+                native_session_id: Some(format!("nid-{idx}")),
+                managed_session_id: Some("sess-1".into()),
+                surface_id: None,
+                account_id: None,
+                tty_name: None,
+                cwd: None,
+                model: None,
+                model_display_name: None,
+                payload: serde_json::json!({"seq": idx}),
+                sent_at_ms: 1000 + idx,
+            };
+            send_hook_envelope(&env, &hook_sock).unwrap();
+        }
+        let qdir = offline_hook_queue_dir(&hook_sock);
+        let qpath = offline_hook_queue_path(&hook_sock);
+        assert_eq!(fs::metadata(&qdir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&qpath).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let drained = drain_offline_hook_envelopes(&hook_sock).unwrap();
+        assert_eq!(drained.len(), 3);
+        assert!(drained[0].event_id.starts_with("hk_"));
+        assert_eq!(drained[1].event_id, "ev-fixed-1");
+        assert_eq!(drained[2].event_id, "ev-fixed-2");
+        assert_eq!(drained[0].event_name, "Event0");
+        assert_eq!(drained[1].event_name, "Event1");
+        assert_eq!(drained[2].event_name, "Event2");
+        assert!(drain_offline_hook_envelopes(&hook_sock).unwrap().is_empty());
+
+        // 2. Offline CTL returns structured `app_offline` response instead of hanging.
+        let ping_req = CtlRequest {
+            caller_token: None,
+            command: CtlCommand::Ping,
+        };
+        let offline_resp = send_ctl_request(&ping_req, &ctl_sock, 5).unwrap();
+        assert!(!offline_resp.ok);
+        assert_eq!(
+            offline_resp.data.get("code").and_then(|v| v.as_str()),
+            Some("app_offline")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

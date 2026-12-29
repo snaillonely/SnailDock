@@ -854,7 +854,14 @@ impl MacWindow {
                 }
             }
 
-            if focus && show {
+            if super::is_macos_standby_activation_policy() {
+                let _: () = msg_send![native_window, setAnimationBehavior: 2isize];
+                let _: () = msg_send![native_window, setAlphaValue: 0.0f64];
+                let _: () = msg_send![native_window, setIgnoresMouseEvents: YES];
+                if show {
+                    let _: () = msg_send![native_window, orderBack: nil];
+                }
+            } else if focus && show {
                 native_window.makeKeyAndOrderFront_(nil);
             } else if show {
                 native_window.orderFront_(nil);
@@ -1665,6 +1672,143 @@ extern "C" fn handle_key_up(this: &Object, _: Sel, native_event: id) {
 //   - in vim mode `option-4`  should go to end of line (same as $)
 //  Japanese (Romaji) layout:
 //   - type `a i left down up enter enter` should create an unmarked text "愛"
+/// Minimal classification of an input captured while GPUI's macOS cutover input gate is frozen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacosQueuedInputItem {
+    /// Monotonic event identifier assigned at capture time.
+    pub event_id: String,
+    /// Plain editable character(s) if this event was a non-command printable text keydown.
+    pub text: Option<String>,
+    /// True when the event may trigger a command, shortcut, mouse click, or focus mutation.
+    pub is_side_effect: bool,
+}
+
+static MACOS_INPUT_GATE_FROZEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MACOS_FROZEN_INPUT_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+static MACOS_FROZEN_INPUT_QUEUE: std::sync::OnceLock<Mutex<Vec<MacosQueuedInputItem>>> =
+    std::sync::OnceLock::new();
+static MACOS_PRESSED_KEYS: std::sync::OnceLock<Mutex<collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn macos_frozen_queue() -> &'static Mutex<Vec<MacosQueuedInputItem>> {
+    MACOS_FROZEN_INPUT_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn macos_pressed_keys() -> &'static Mutex<collections::HashSet<String>> {
+    MACOS_PRESSED_KEYS.get_or_init(|| Mutex::new(collections::HashSet::default()))
+}
+
+/// Freeze or unfreeze GPUI's macOS window input acceptance during sub-100ms handoff cutover.
+pub fn set_macos_input_gate_frozen(frozen: bool) {
+    if frozen {
+        macos_frozen_queue().lock().clear();
+    }
+    MACOS_INPUT_GATE_FROZEN.store(frozen, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Return true if GPUI's macOS window input gate is currently frozen for cutover.
+pub fn is_macos_input_gate_frozen() -> bool {
+    MACOS_INPUT_GATE_FROZEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Drain all input items captured while GPUI's macOS input gate was frozen.
+pub fn drain_macos_frozen_inputs() -> Vec<MacosQueuedInputItem> {
+    std::mem::take(&mut *macos_frozen_queue().lock())
+}
+
+/// Return true if any keyboard key or mouse button is currently pressed on macOS.
+pub fn has_macos_pressed_keys_or_mouse_buttons() -> bool {
+    if !macos_pressed_keys().lock().is_empty() {
+        return true;
+    }
+    unsafe {
+        let mask: NSUInteger = msg_send![class!(NSEvent), pressedMouseButtons];
+        mask != 0
+    }
+}
+
+/// Synchronously render and present a Metal frame for every open GPUI window on macOS,
+/// even while Standby windows have `alphaValue == 0.0` before cutover reveal.
+pub fn force_render_all_macos_windows_synchronously() -> usize {
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        if app == nil {
+            return 0;
+        }
+        let windows: id = msg_send![app, windows];
+        if windows == nil {
+            return 0;
+        }
+        let count: NSUInteger = msg_send![windows, count];
+        let mut rendered = 0usize;
+        let cat = Class::get("CATransaction");
+        if let Some(cat) = cat {
+            let _: () = msg_send![cat, begin];
+            let _: () = msg_send![cat, setDisableActions: YES];
+        }
+        for i in 0..count {
+            let win: id = msg_send![windows, objectAtIndex: i];
+            if win == nil {
+                continue;
+            }
+            let is_gpui: BOOL = msg_send![win, isKindOfClass: WINDOW_CLASS];
+            if is_gpui != YES {
+                continue;
+            }
+            let window_state = get_window_state(&*win);
+            let mut lock = window_state.lock();
+            if let Some(mut callback) = lock.request_frame_callback.take() {
+                #[cfg(not(feature = "macos-blade"))]
+                lock.renderer.set_presents_with_transaction(true);
+                lock.stop_display_link();
+                drop(lock);
+                callback(RequestFrameOptions {
+                    require_presentation: true,
+                    force_render: true,
+                });
+                let mut lock = window_state.lock();
+                lock.request_frame_callback = Some(callback);
+                #[cfg(not(feature = "macos-blade"))]
+                lock.renderer.set_presents_with_transaction(false);
+                lock.start_display_link();
+                rendered += 1;
+            }
+        }
+        if let Some(cat) = cat {
+            let _: () = msg_send![cat, commit];
+            let _: () = msg_send![cat, flush];
+        }
+        rendered
+    }
+}
+
+/// Start `CVDisplayLink` frame callbacks for all visible GPUI windows after Standby reveal.
+pub fn start_all_macos_window_display_links() {
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        if app == nil {
+            return;
+        }
+        let windows: id = msg_send![app, windows];
+        if windows == nil {
+            return;
+        }
+        let count: NSUInteger = msg_send![windows, count];
+        for i in 0..count {
+            let win: id = msg_send![windows, objectAtIndex: i];
+            if win != nil {
+                let is_gpui: BOOL = msg_send![win, isKindOfClass: WINDOW_CLASS];
+                if is_gpui == YES {
+                    let window_state = get_window_state(&*win);
+                    window_state.lock().start_display_link();
+                }
+            }
+        }
+    }
+}
+
 extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: bool) -> BOOL {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
@@ -1675,6 +1819,48 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
     let Some(event) = event else {
         return NO;
     };
+
+    match &event {
+        PlatformInput::KeyDown(kd) => {
+            macos_pressed_keys().lock().insert(kd.keystroke.key.clone());
+        }
+        PlatformInput::KeyUp(ku) => {
+            macos_pressed_keys().lock().remove(&ku.keystroke.key);
+        }
+        _ => {}
+    }
+
+    if is_macos_input_gate_frozen() {
+        if let PlatformInput::KeyDown(kd) = &event {
+            if key_equivalent {
+                lock.last_key_equivalent = Some(kd.clone());
+            } else if lock.last_key_equivalent.take().as_ref() == Some(kd) {
+                return YES;
+            }
+            let mods = &kd.keystroke.modifiers;
+            let plain_text = (!mods.control && !mods.platform && !mods.alt && !mods.function)
+                .then(|| kd.keystroke.key_char.clone())
+                .flatten()
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.contains('\n')
+                        && !s.contains('\r')
+                        && !kd.keystroke.key.eq_ignore_ascii_case("enter")
+                        && !kd.keystroke.key.eq_ignore_ascii_case("escape")
+                        && !kd.keystroke.key.eq_ignore_ascii_case("tab")
+                });
+            let seq = MACOS_FROZEN_INPUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut q = macos_frozen_queue().lock();
+            if q.len() < 256 {
+                q.push(MacosQueuedInputItem {
+                    event_id: format!("cutover_in_{}_{seq}", std::process::id()),
+                    is_side_effect: plain_text.is_none(),
+                    text: plain_text,
+                });
+            }
+        }
+        return YES;
+    }
 
     let run_callback = |event: PlatformInput| -> BOOL {
         let mut callback = window_state.as_ref().lock().event_callback.take();
@@ -1790,6 +1976,24 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     let event = unsafe { PlatformInput::from_native(native_event, Some(window_height)) };
 
     if let Some(mut event) = event {
+        if is_macos_input_gate_frozen() {
+            if matches!(
+                event,
+                PlatformInput::MouseDown(_) | PlatformInput::MouseUp(_)
+            ) {
+                let seq =
+                    MACOS_FROZEN_INPUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut q = macos_frozen_queue().lock();
+                if q.len() < 256 {
+                    q.push(MacosQueuedInputItem {
+                        event_id: format!("cutover_mouse_{}_{seq}", std::process::id()),
+                        text: None,
+                        is_side_effect: true,
+                    });
+                }
+            }
+            return;
+        }
         match &mut event {
             PlatformInput::MouseDown(
                 event @ MouseDownEvent {
@@ -2011,6 +2215,9 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
     // This is only done on subsequent activations (not the first) to ensure the initial focus
     // path is properly established. Without this guard, the focus state would remain unset until
     // the first mouse click, causing keybindings to be non-functional.
+    if !is_active {
+        macos_pressed_keys().lock().clear();
+    }
     if selector == sel!(windowDidBecomeKey:) && is_active {
         let window_state = unsafe { get_window_state(this) };
         let mut lock = window_state.lock();

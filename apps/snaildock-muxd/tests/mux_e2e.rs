@@ -718,3 +718,362 @@ fn r08_muxd_exec_syscall_failure_tx_conflict_idempotent_replay_and_attach_genera
     drop((p_end, c2));
     assert!(wait(4, || matches!(d.0.try_wait(), Ok(Some(_)))));
 }
+
+#[test]
+fn muxd_strict_readonly_standby_atomic_transfer_owners_query_and_crash_reclaim() {
+    use snaildock_terminal::mux_protocol::{
+        encode_session_bytes, read_frame_into, write_frame_no_flush, MuxEvent, MuxEventEnvelope,
+        MuxOwnerTransferItem, MuxRequest, MuxRequestEnvelope, CAP_STRICT_READONLY_ATTACH,
+        CAP_TRANSFER_OWNERS, FRAME_TAG_EVENT_JSON, FRAME_TAG_REQUEST_JSON, FRAME_TAG_WRITE_INPUT,
+        MUX_PROTOCOL_VERSION,
+    };
+    use std::io::Write as _;
+
+    let d = Daemon::start("stage1-xfer", std::process::id());
+    let ca = d.conn();
+    assert!(ca.supports_capability(CAP_STRICT_READONLY_ATTACH));
+    assert!(ca.supports_capability(CAP_TRANSFER_OWNERS));
+    assert!(ca.client_id() > 0);
+
+    // Spawn 3 sessions owned by App A (ca), including continuous background output on s1.
+    let pa1 = d.spawn(&ca, "s1");
+    let pa2 = d.spawn(&ca, "s2");
+    let pa3 = d.spawn(&ca, "s3-exited");
+    let pid1 = pa1.child_pid();
+    let pid3 = pa3.child_pid();
+
+    pa1.write_input(
+        b"i=1; while [ $i -le 120 ]; do printf 'STREAM_S1_%03d\\n' $i; sleep 0.01; i=$((i+1)); done\n",
+    );
+    pa2.write_input(b"echo S2_INIT_FROM_A\n");
+    pa3.write_input(b"echo S3_EXITING_NOW; exit 0\n");
+    scr(&pa2, "S2_INIT_FROM_A", 4);
+    assert!(wait(4, || pa3.is_exited()));
+
+    // Verify strict read-only attach NEVER auto-claims even when a session has NO owner!
+    // Temporarily spawn s_orphan on a short-lived client that disconnects immediately.
+    {
+        let c_temp = d.conn();
+        let p_orphan = d.spawn(&c_temp, "s-orphan");
+        p_orphan.write_input(b"echo ORPHAN_ALIVE\n");
+        scr(&p_orphan, "ORPHAN_ALIVE", 4);
+    }
+    assert!(wait(3, || {
+        ca.list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.session_id == "s-orphan")
+            .is_some_and(|s| s.owner_client_id.is_none())
+    }));
+
+    // Connect Standby App B in strict read-only mode.
+    let cb = MuxClient::connect_standby_readonly(&d.2, "0.2.0").unwrap();
+    assert!(cb.is_standby_readonly());
+    assert!(cb.client_id() > 0 && cb.client_id() != ca.client_id());
+
+    let pb_orphan = PtyTerminal::attach_via_mux_strict_readonly(cb.clone(), "s-orphan", true, None)
+        .expect("strict readonly attach to unowned session");
+    scr(&pb_orphan, "ORPHAN_ALIVE", 3);
+    let orphan_meta = ca
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.session_id == "s-orphan")
+        .unwrap();
+    assert_eq!(
+        orphan_meta.owner_client_id, None,
+        "strict_readonly attach MUST NOT auto-claim unowned session"
+    );
+
+    let pb1 = PtyTerminal::attach_via_mux_strict_readonly(cb.clone(), "s1", true, None).unwrap();
+    let pb2 = PtyTerminal::attach_via_mux_strict_readonly(cb.clone(), "s2", true, None).unwrap();
+    let pb3 =
+        PtyTerminal::attach_via_mux_strict_readonly(cb.clone(), "s3-exited", true, None).unwrap();
+    scr(&pb2, "S2_INIT_FROM_A", 3);
+
+    // Standby client mutations are blocked both client-side and server-side (even over raw socket!).
+    pb2.write_input(b"echo STANDBY_FORBIDDEN_CLIENT\n");
+    pb2.resize(12, 40);
+    assert!(cb
+        .write_input_op("s2", "op-standby", b"echo BAD\n", Some(1), Duration::from_secs(2))
+        .is_err());
+    assert!(cb.claim_input("s2", Duration::from_secs(2)).is_err());
+
+    // Forge raw mutating wire frames directly on a standby_readonly connection to verify daemon-side role checks!
+    {
+        let mut raw_ro = UnixStream::connect(&d.2).unwrap();
+        let hello = MuxRequestEnvelope {
+            req_id: 1,
+            req: MuxRequest::Hello {
+                protocol_version: MUX_PROTOCOL_VERSION,
+                client_version: "raw-ro".into(),
+                client_pid: std::process::id(),
+                capabilities: vec![],
+                standby_readonly: true,
+            },
+        };
+        write_frame_no_flush(
+            &mut raw_ro,
+            FRAME_TAG_REQUEST_JSON,
+            &serde_json::to_vec(&hello).unwrap(),
+        )
+        .unwrap();
+        raw_ro.flush().unwrap();
+        let mut pay = Vec::new();
+        assert_eq!(
+            read_frame_into(&mut raw_ro, &mut pay).unwrap(),
+            Some(FRAME_TAG_EVENT_JSON)
+        );
+        // Attempt raw T_IN + ClaimInput + Spawn + Kill on standby connection -> all rejected/ignored!
+        write_frame_no_flush(
+            &mut raw_ro,
+            FRAME_TAG_WRITE_INPUT,
+            &encode_session_bytes("s2", b"echo RAW_FORGED_STANDBY\n"),
+        )
+        .unwrap();
+        for (rid, req) in [
+            (
+                2u64,
+                MuxRequest::ClaimInput {
+                    session_id: "s2".into(),
+                },
+            ),
+            (
+                3u64,
+                MuxRequest::Kill {
+                    session_id: "s2".into(),
+                },
+            ),
+            (
+                4u64,
+                MuxRequest::Spawn {
+                    session_id: "s-forged".into(),
+                    program: "/bin/sh".into(),
+                    args: vec![],
+                    cwd: "/tmp".into(),
+                    envs: vec![],
+                    rows: 24,
+                    cols: 80,
+                    initial_history_b64: None,
+                    divider_label: None,
+                    seed_to_scrollback_only: false,
+                },
+            ),
+        ] {
+            write_frame_no_flush(
+                &mut raw_ro,
+                FRAME_TAG_REQUEST_JSON,
+                &serde_json::to_vec(&MuxRequestEnvelope { req_id: rid, req }).unwrap(),
+            )
+            .unwrap();
+            raw_ro.flush().unwrap();
+            assert_eq!(
+                read_frame_into(&mut raw_ro, &mut pay).unwrap(),
+                Some(FRAME_TAG_EVENT_JSON)
+            );
+            let env: MuxEventEnvelope = serde_json::from_slice(&pay).unwrap();
+            assert!(
+                matches!(env.event, MuxEvent::Error { .. }),
+                "expected daemon error on forged standby request {rid}, got {:?}",
+                env.event
+            );
+        }
+    }
+    nap(80);
+    assert!(
+        !has_l(&pa2, "STANDBY_FORBIDDEN_CLIENT") && !has_l(&pa2, "RAW_FORGED_STANDBY"),
+        "standby connection must never write to PTY"
+    );
+    assert_eq!(sz(&ca, "s2"), Some((24, 80)));
+
+    // All-or-nothing batch failure: wrong expected_generation on s2 MUST leave s1 & s2 untouched!
+    let bad_batch = ca.transfer_owners(
+        "tx-bad-gen",
+        cb.client_id(),
+        vec![
+            MuxOwnerTransferItem {
+                session_id: "s1".into(),
+                expected_generation: 1,
+            },
+            MuxOwnerTransferItem {
+                session_id: "s2".into(),
+                expected_generation: 99,
+            },
+        ],
+        false,
+        Duration::from_secs(3),
+    );
+    assert!(bad_batch.is_err());
+    for sid in ["s1", "s2"] {
+        let sum = ca
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.session_id == sid)
+            .unwrap();
+        assert_eq!(sum.owner_client_id, Some(ca.client_id()));
+        assert_eq!(sum.generation, 1, "failed batch must not mutate {sid}");
+    }
+    assert!(
+        !ca.query_transfer("tx-bad-gen", vec!["s1".into(), "s2".into()], Duration::from_secs(2))
+            .unwrap()
+            .committed
+    );
+
+    // Atomic batch transfer of (s1, s2, s3-exited) from A -> B!
+    let spec = vec![
+        MuxOwnerTransferItem {
+            session_id: "s1".into(),
+            expected_generation: 1,
+        },
+        MuxOwnerTransferItem {
+            session_id: "s2".into(),
+            expected_generation: 1,
+        },
+        MuxOwnerTransferItem {
+            session_id: "s3-exited".into(),
+            expected_generation: 1,
+        },
+    ];
+    let xfer = ca
+        .transfer_owners(
+            "tx-relay-1",
+            cb.client_id(),
+            spec.clone(),
+            false,
+            Duration::from_secs(3),
+        )
+        .expect("atomic transfer_owners should succeed");
+    assert_eq!(xfer.target_client_id, cb.client_id());
+    assert_eq!(xfer.sessions.len(), 3);
+    assert!(xfer.sessions.iter().all(|s| s.generation == 2));
+    assert!(
+        xfer.sessions
+            .iter()
+            .find(|s| s.session_id == "s3-exited")
+            .unwrap()
+            .exited
+    );
+    assert!(!alive(pid3), "exited session must NEVER respawn child process");
+
+    // Idempotent retry returns exact same outcome without bumping generation to 3; conflict fails!
+    let xfer_idem = ca
+        .transfer_owners(
+            "tx-relay-1",
+            cb.client_id(),
+            spec.clone(),
+            false,
+            Duration::from_secs(3),
+        )
+        .expect("idempotent transfer_owners retry");
+    assert_eq!(xfer_idem, xfer);
+    assert!(ca
+        .transfer_owners(
+            "tx-relay-1",
+            cb.client_id(),
+            vec![spec[0].clone()],
+            false,
+            Duration::from_secs(3),
+        )
+        .is_err());
+
+    // Wait briefly for B's notice applier to process promotion (and call promote_from_standby_readonly).
+    cb.promote_from_standby_readonly(&xfer.sessions);
+    assert!(!cb.is_standby_readonly());
+
+    // Old App A is IMMEDIATELY fenced on both legacy write_input and generation-checked write_input_op!
+    pa2.write_input(b"echo STALE_A_LEGACY_WRITE\n");
+    assert!(pa2
+        .write_input_op("op-stale-a", b"echo STALE_A_OP\n", true)
+        .is_err());
+
+    // New App B is now authoritative owner: can resize and execute idempotent write_input_op!
+    pb2.resize(32, 100);
+    let b_op = pb2
+        .write_input_op("op-b-live-1", b"echo B_TOOK_OVER_CLEANLY\n", true)
+        .expect("promoted B write_input_op must succeed");
+    assert!(b_op.accepted && !b_op.deduplicated && b_op.generation == 2);
+    scr(&pb2, "B_TOOK_OVER_CLEANLY", 4);
+    assert!(!has_l(&pb2, "STALE_A_LEGACY_WRITE") && !has_l(&pb2, "STALE_A_OP"));
+    assert_eq!(sz(&cb, "s2"), Some((32, 100)));
+
+    // Verify s1 continuous output stream arrived completely intact on B with unchanged child PID!
+    scr(&pb1, "STREAM_S1_120", 5);
+    assert_eq!(pb1.child_pid(), pid1);
+    assert!(!pb1.needs_resync());
+    let dump_b1 = String::from_utf8_lossy(&pb1.export_history_ansi(2000)).into_owned();
+    for idx in 1..=120 {
+        let line = format!("STREAM_S1_{idx:03}");
+        assert!(dump_b1.contains(&line), "B missed continuous output {line}");
+    }
+
+    // QueryTransfer confirms committed state & current owner.
+    let q = cb
+        .query_transfer("tx-relay-1", vec![], Duration::from_secs(2))
+        .unwrap();
+    assert!(q.committed && q.target_client_id == Some(cb.client_id()));
+    assert!(q
+        .sessions
+        .iter()
+        .filter(|s| s.session_id != "s3-exited")
+        .all(|s| s.owner_client_id == Some(cb.client_id()) && s.generation == 2));
+
+    // Crash recovery test: while B is still alive, A CANNOT reclaim ownership via allow_recovery_reclaim!
+    let premature_reclaim = ca.transfer_owners(
+        "tx-reclaim-premature",
+        ca.client_id(),
+        vec![
+            MuxOwnerTransferItem {
+                session_id: "s1".into(),
+                expected_generation: 2,
+            },
+            MuxOwnerTransferItem {
+                session_id: "s2".into(),
+                expected_generation: 2,
+            },
+        ],
+        true,
+        Duration::from_secs(2),
+    );
+    assert!(
+        premature_reclaim.is_err(),
+        "must refuse recovery reclaim while owner B is still connected!"
+    );
+
+    // Simulate B crashing before writing Committed -> drop B's connection & PTY handles!
+    drop((pb_orphan, pb1, pb2, pb3, cb));
+    assert!(wait(3, || {
+        ca.query_transfer("tx-relay-1", vec!["s2".into()], Duration::from_secs(2))
+            .unwrap()
+            .sessions
+            .first()
+            .is_some_and(|s| s.owner_client_id.is_none())
+    }));
+
+    // Now authorized recovery side A reclaims s1 & s2 at generation 3!
+    let reclaim = ca
+        .transfer_owners(
+            "tx-reclaim-after-b-crash",
+            ca.client_id(),
+            vec![
+                MuxOwnerTransferItem {
+                    session_id: "s1".into(),
+                    expected_generation: 2,
+                },
+                MuxOwnerTransferItem {
+                    session_id: "s2".into(),
+                    expected_generation: 2,
+                },
+            ],
+            true,
+            Duration::from_secs(3),
+        )
+        .expect("authorized recovery reclaim after B disconnect must succeed");
+    ca.promote_from_standby_readonly(&reclaim.sessions);
+    assert!(reclaim.sessions.iter().all(|s| s.generation == 3));
+    let a_resumed = pa2
+        .write_input_op("op-a-recovered", b"echo A_RECOVERED_AFTER_B_CRASH\n", true)
+        .expect("A should write cleanly after recovery reclaim");
+    assert!(a_resumed.accepted && a_resumed.generation == 3);
+    scr(&pa2, "A_RECOVERED_AFTER_B_CRASH", 4);
+}

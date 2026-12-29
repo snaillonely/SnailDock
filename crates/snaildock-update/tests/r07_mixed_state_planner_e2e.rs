@@ -309,6 +309,7 @@ fn live_comp(id: ComponentId, hash: &str, proto_name: &str, proto: ProtocolRange
         build: 1,
         build_id: format!("{}-0.1.6-b1", id.as_str()),
         component_hash: hash.into(),
+        shell_code_fingerprint: None,
         pid: (id != ComponentId::Hook).then_some(100),
         pid_start_identity: (id != ComponentId::Hook).then_some("10:20".into()),
         exec_generation: 0,
@@ -718,6 +719,7 @@ fn r07_all_seven_table_outcomes_and_multi_flag_precedence_with_journal_reopen_pa
                 waiting_safe_reason: None,
                 recovery_required_reason: None,
                 has_managed_disk_bundle: true,
+                shell_code_matched_release_id: None,
             }),
         })
         .unwrap();

@@ -642,6 +642,7 @@ time.sleep(3)
                 client_version: "0.1.6".into(),
                 client_pid: std::process::id(),
                 capabilities: vec![CAP_SEQUENCED_OUTPUT.into()],
+                standby_readonly: false,
             },
         })
         .unwrap();
@@ -652,6 +653,7 @@ time.sleep(3)
                 session_id: "reconn-sid".into(),
                 claim_input: false,
                 prefer_checkpoint: false,
+                strict_readonly: false,
             },
         })
         .unwrap();

@@ -13,6 +13,7 @@ snaildock-sys.workspace = true
 snaildock-update.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 snaildock-terminal.workspace = true
 uuid.workspace = true
@@ -22,3 +23,6 @@ block2.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
+
+[dev-dependencies]
+snaildock-storage.workspace = true

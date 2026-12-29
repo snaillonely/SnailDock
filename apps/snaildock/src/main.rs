@@ -1,3 +1,5 @@
+mod unified_host;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,6 +90,23 @@ fn print_snapshot(snap: &UpdateSnapshotDto, as_json: bool) {
         },
         snap.tx_id.as_deref().unwrap_or("-")
     );
+    if let Some(app_comp) = snap
+        .runtime_components
+        .iter()
+        .find(|c| c.role == "app" || c.role == "shell")
+    {
+        println!(
+            "running:   v{} (build {}, pid={:?})",
+            app_comp.version, app_comp.build, app_comp.pid
+        );
+        if let Some(ref inst) = snap.installed_release {
+            if (inst.version != app_comp.version || inst.build != app_comp.build)
+                && !snap.shell_restart_required
+            {
+                println!("status_note: 已安装，下次启动生效");
+            }
+        }
+    }
     if let Some(ref r) = snap.installed_release {
         println!(
             "installed: {} v{} (build {}, channel={}, id={})",
@@ -146,7 +165,7 @@ fn print_snapshot(snap: &UpdateSnapshotDto, as_json: bool) {
         println!("action_required: disk bundle sync pending (`snaildock update retry <tx-id>`)");
     }
     if snap.shell_restart_required {
-        println!("action_required: restart shell (`snaildock update restart-shell`)");
+        println!("action_required: relaunch app (`snaildock update relaunch-app`)");
     }
     if let Some(ref reason) = snap.deferred_reason {
         println!("deferred_reason: {reason}");
@@ -575,7 +594,7 @@ fn run_update_subcommand(args: &[String]) -> ! {
                 .collect();
             if pos.len() < 2 {
                 eprintln!(
-                    "usage: snaildock update import-local <dmg> <release-envelope> [--stage-only] [--restart-shell] [--wait] [--json]"
+                    "usage: snaildock update import-local <dmg> <release-envelope> [--stage-only] [--relaunch-app|--restart-shell] [--wait] [--json]"
                 );
                 std::process::exit(1);
             }
@@ -583,7 +602,8 @@ fn run_update_subcommand(args: &[String]) -> ! {
             let env_path = fs::canonicalize(pos[1]).unwrap_or_else(|_| PathBuf::from(pos[1]));
             let stage_only = has_flag(args, "--stage-only");
             let no_launch = has_flag(args, "--no-launch");
-            let explicit_shell_restart = has_flag(args, "--restart-shell");
+            let explicit_shell_restart =
+                has_flag(args, "--relaunch-app") || has_flag(args, "--restart-shell");
 
             let req = ShellControlRequest::UpdateImportLocal {
                 dmg_path: dmg.to_string_lossy().into_owned(),
@@ -700,7 +720,8 @@ fn run_update_subcommand(args: &[String]) -> ! {
             }
         }
         Some("apply") => {
-            let explicit_shell_restart = has_flag(args, "--restart-shell");
+            let explicit_shell_restart =
+                has_flag(args, "--relaunch-app") || has_flag(args, "--restart-shell");
             let req = ShellControlRequest::UpdateApply {
                 tx_id: flag_val(args, "--tx-id"),
                 explicit_shell_restart,
@@ -838,7 +859,7 @@ fn run_update_subcommand(args: &[String]) -> ! {
                 snaildock_shell::CliUpdateCommandKind::Cancel,
             );
         }
-        Some("restart-shell") => {
+        Some("relaunch-app" | "restart-shell") => {
             let silent = has_flag(args, "--silent");
             match snaildock_shell::send_shell_control_request_classified(
                 &sock,
@@ -1103,7 +1124,7 @@ fn run_update_subcommand(args: &[String]) -> ! {
         }
         _ => {
             eprintln!(
-                "usage: snaildock update <check|prepare|import-local|apply|status|retry|cancel|restart-shell|doctor|verify-local> [options]"
+                "usage: snaildock update <check|prepare|import-local|apply|status|retry|cancel|relaunch-app|restart-shell|doctor|verify-local> [options]"
             );
             std::process::exit(1);
         }
@@ -1418,8 +1439,19 @@ fn run_release_subcommand(args: &[String]) -> ! {
                 std::process::exit(1);
             });
 
-            let mut components = Vec::with_capacity(ComponentId::ALL.len());
-            for cid in ComponentId::ALL {
+            let has_legacy_helpers = app_path
+                .join(ComponentId::UiWorker.bundle_rel_path())
+                .is_file()
+                && app_path
+                    .join(ComponentId::Cored.bundle_rel_path())
+                    .is_file();
+            let pack_cids: &[ComponentId] = if has_legacy_helpers {
+                &ComponentId::ALL
+            } else {
+                &ComponentId::REQUIRED_TWO_PROCESS
+            };
+            let mut components = Vec::with_capacity(pack_cids.len());
+            for &cid in pack_cids {
                 let rel = cid.bundle_rel_path();
                 let abs = app_path.join(rel);
                 let meta = fs::metadata(&abs).unwrap_or_else(|e| {
@@ -1635,13 +1667,40 @@ fn run_release_subcommand(args: &[String]) -> ! {
     }
 }
 
+/// Deterministic Shell source fingerprint marker embedded into the Tier 1 Shell binary so the
+/// update planner can distinguish genuine Shell code changes from UI/Worker/build/codesign churn
+/// without altering the signed `ReleasePayload` JSON schema.
+#[used]
+pub static SHELL_CODE_FP_MARKER: &str =
+    concat!("@@SNAILDOCK_SHELL_CODE_FP_V1:", env!("SNAILDOCK_SHELL_CODE_FP"), "@@");
+
 fn main() {
+    let _ = std::hint::black_box(SHELL_CODE_FP_MARKER);
     let argv0 = std::env::args().next().unwrap_or_default();
     let invoked_as_ui_worker = Path::new(&argv0)
         .file_name()
         .and_then(|n| n.to_str())
         == Some("snaildock-ui-worker");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if !invoked_as_ui_worker
+        && std::env::var("SNAILDOCK_ISOLATED_HEADLESS_WORKER").as_deref() == Ok("1")
+        && (has_flag(&args, "--surface-socket") || std::env::var_os("SNAILDOCK_SURFACE_SOCK").is_some())
+    {
+        let sock = flag_val(&args, "--surface-socket")
+            .or_else(|| std::env::var("SNAILDOCK_SURFACE_SOCK").ok())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                eprintln!("missing --surface-socket or SNAILDOCK_SURFACE_SOCK");
+                std::process::exit(2);
+            });
+        let ver = flag_val(&args, "--version")
+            .unwrap_or_else(|| snaildock_domain::effective_release_version().to_string());
+        if let Err(e) = snaildock_shell::run_isolated_headless_worker_from_env(&sock, &ver) {
+            eprintln!("isolated headless ui_worker failed: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if invoked_as_ui_worker {
         match args.first().map(String::as_str) {
             Some("--version" | "-V") => {
@@ -1713,12 +1772,12 @@ fn main() {
                  Update Commands:\n\
                  \x20 snaildock update check [--json]\n\
                  \x20 snaildock update prepare [--json]\n\
-                 \x20 snaildock update import-local <dmg> <release-envelope> [--stage-only] [--restart-shell] [--wait] [--wait-timeout-secs <N>] [--json]\n\
-                 \x20 snaildock update apply [--tx-id <tx-id>] [--restart-shell] [--wait] [--wait-timeout-secs <N>] [--json]\n\
-                 \x20 snaildock update status [--json]            (reports live-not-probed when Shell is offline)\n\
+                 \x20 snaildock update import-local <dmg> <release-envelope> [--stage-only] [--relaunch-app] [--wait] [--wait-timeout-secs <N>] [--json]\n\
+                 \x20 snaildock update apply [--tx-id <tx-id>] [--relaunch-app] [--wait] [--wait-timeout-secs <N>] [--json]\n\
+                 \x20 snaildock update status [--json]            (reports live-not-probed when App is offline)\n\
                  \x20 snaildock update retry <tx-id> [--wait] [--wait-timeout-secs <N>] [--json]\n\
                  \x20 snaildock update cancel [<tx-id>] [--json]\n\
-                 \x20 snaildock update restart-shell [--silent] [--wait] [--wait-timeout-secs <N>] [--json]\n\
+                 \x20 snaildock update relaunch-app [--silent] [--wait] [--wait-timeout-secs <N>] [--json]\n\
                  \x20 snaildock update doctor [--json]            (read-only, credentials/nonces redacted)\n\
                  \x20 snaildock update verify-local <dmg> <release-envelope> [--json]\n\
                  \x20 snaildock reload-ui [--tx-id <tx-id>] [--wait] [--wait-timeout-secs <N>] [--json]\n\
@@ -1736,7 +1795,7 @@ fn main() {
                  \n\
                  Diagnostics:\n\
                  \x20 snaildock --release-info\n\
-                 \x20 snaildock --direct                     Run local single-process GPUI diagnostic mode",
+                 \x20 snaildock --direct                     Run unified single-process GPUI mode",
                 env!("CARGO_PKG_VERSION")
             )
         }
@@ -1806,21 +1865,16 @@ fn main() {
         _ => {}
     }
 
-    let force_direct = args.iter().any(|a| a == "--direct")
-        || std::env::var("SNAILDOCK_DIRECT_GPUI")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-
-    if !force_direct
-        && cfg!(target_os = "macos")
-        && snaildock_shell::resolve_bundled_helper_binary("snaildock-ui-worker", None).is_some()
-    {
-        if let Err(e) = snaildock_shell::run_immortal_shell() {
-            eprintln!("[snaildock] immortal shell failed ({e:#})");
+    if args.iter().any(|a| a == "--standby-relay") {
+        if let Err(e) = unified_host::run_standby_relay_candidate() {
+            eprintln!("[snaildock] standby relay candidate failed ({e:#})");
             std::process::exit(1);
         }
         return;
     }
 
-    snaildock_ui::run_app();
+    if let Err(e) = unified_host::run_unified_app_host() {
+        eprintln!("[snaildock] unified GPUI app host failed ({e:#})");
+        std::process::exit(1);
+    }
 }

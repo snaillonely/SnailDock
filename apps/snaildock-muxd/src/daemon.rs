@@ -33,7 +33,7 @@ use snaildock_terminal::{
     MuxEvent as E, MuxRequest as R, CAP_BINARY_CHECKPOINT as C_BIN, CAP_CLAIM_INPUT as C_CLM,
     CAP_GRID_CHECKPOINT as C_GRID, CAP_HOT_EXEC_UPGRADE as C_EXEC,
     CAP_IDEMPOTENT_WRITE_OP as C_WOP, CAP_INPUT_OWNERSHIP as C_OWN, CAP_SEQUENCED_OUTPUT as C_SEQ,
-    *,
+    CAP_STRICT_READONLY_ATTACH as C_SRO, CAP_TRANSFER_OWNERS as C_XFER, *,
 };
 
 use crate::{ms, secs, ver};
@@ -120,8 +120,14 @@ fn release_bytes(cb: &AtomicUsize, gb: &AtomicUsize, n: usize) {
     }
 }
 #[derive(Clone)]
-struct ClientHandle(mpsc::SyncSender<Item>, AU, AU, Arc<AtomicU8>);
+struct ClientHandle(mpsc::SyncSender<Item>, AU, AU, Arc<AtomicU8>, AB);
 impl ClientHandle {
+    fn is_standby_readonly(&self) -> bool {
+        self.4.load(Acquire)
+    }
+    fn set_standby_readonly(&self, v: bool) {
+        self.4.store(v, Release);
+    }
     fn cap(&self, bit: u8) -> bool {
         self.3.load(Acquire) & bit != 0
     }
@@ -201,6 +207,16 @@ struct MuxTxReceipt {
     target_binary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MuxTransferReceipt {
+    tx_id: String,
+    from_client_id: u64,
+    target_client_id: u64,
+    allow_recovery_reclaim: bool,
+    request_spec: Vec<MuxOwnerTransferItem>,
+    transferred: Vec<MuxTransferredSession>,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct AdoptedSessionExtra {
     input_generation: u64,
@@ -212,6 +228,8 @@ struct MuxExecSidecarState {
     sessions: HashMap<String, AdoptedSessionExtra>,
     #[serde(default)]
     tx_ledger: Vec<MuxTxReceipt>,
+    #[serde(default)]
+    transfer_ledger: Vec<MuxTransferReceipt>,
 }
 
 fn write_all_pty_fd_complete(fd: RawFd, data: &[u8], timeout: std::time::Duration) -> io::Result<usize> {
@@ -311,16 +329,22 @@ impl ManagedMuxSession {
             owner_client_id: i.owner_client_id,
         }
     }
-    fn write_pty(&self, cid: u64, d: &[u8]) {
+    fn write_pty(&self, cid: u64, tx: &ClientHandle, d: &[u8]) {
+        if tx.is_standby_readonly() {
+            return;
+        }
         let ok = !self.exited.load(Acquire) && !d.is_empty();
-        if ok && self.inner.lock().owner_client_id.is_none_or(|o| o == cid) {
+        if ok && self.inner.lock().owner_client_id == Some(cid) {
             self.input_writer.write(d);
         }
     }
-    fn resize_if_owner(&self, cid: u64, rows: u16, cols: u16) {
+    fn resize_if_owner(&self, cid: u64, tx: &ClientHandle, rows: u16, cols: u16) {
+        if tx.is_standby_readonly() {
+            return;
+        }
         let (r, c) = (rows.max(6), cols.max(20));
         let mut i = self.inner.lock();
-        if i.owner_client_id.is_some_and(|o| o != cid) || (i.grid.rows(), i.grid.cols()) == (r, c) {
+        if i.owner_client_id != Some(cid) || (i.grid.rows(), i.grid.cols()) == (r, c) {
             return;
         }
         i.grid.resize(r as usize, c as usize);
@@ -330,6 +354,15 @@ impl ManagedMuxSession {
             let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
             (ws.ws_row, ws.ws_col) = (r, c);
             unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+        }
+    }
+    fn set_palette_if_owner(&self, cid: u64, tx: &ClientHandle, pal: TerminalColorPalette) {
+        if tx.is_standby_readonly() {
+            return;
+        }
+        let mut i = self.inner.lock();
+        if i.owner_client_id == Some(cid) {
+            i.grid.set_palette(pal);
         }
     }
     fn remove_sub(&self, cid: u64) {
@@ -354,10 +387,12 @@ impl ManagedMuxSession {
         id: u64,
         cl: bool,
         prefer_checkpoint: bool,
+        strict_readonly: bool,
     ) -> Result<(u64, bool, bool, bool), bool> {
         let mut i = self.inner.lock();
-        let will = cl || i.owner_client_id.is_none();
-        let own = will || i.owner_client_id == Some(cid);
+        let effective_ro = strict_readonly || tx.is_standby_readonly();
+        let will = !effective_ro && (cl || i.owner_client_id.is_none());
+        let own = !effective_ro && (will || i.owner_client_id == Some(cid));
         if will && i.owner_client_id.is_some_and(|prev| prev != cid) {
             // Bump session input generation on ownership transfer via attach(claim_input=true) so
             // stale owners are fenced immediately (R08).
@@ -443,6 +478,9 @@ struct DaemonState {
     exec_generation: u64,
     last_tx_id: Option<String>,
     tx_ledger: Mutex<VecDeque<MuxTxReceipt>>,
+    transfer_lock: Mutex<()>,
+    transfer_ledger: Mutex<VecDeque<MuxTransferReceipt>>,
+    clients: Mutex<HashMap<u64, ClientHandle>>,
     build_id: String,
     startup_bin: Option<(PathBuf, String)>,
     sessions: Mutex<HashMap<String, Arc<ManagedMuxSession>>>,
@@ -504,6 +542,9 @@ impl DaemonState {
             exec_generation,
             last_tx_id,
             tx_ledger: Mutex::new(VecDeque::with_capacity(64)),
+            transfer_lock: Mutex::new(()),
+            transfer_ledger: Mutex::new(VecDeque::with_capacity(64)),
+            clients: Mutex::new(HashMap::new()),
             build_id,
             startup_bin,
             sessions: Mutex::new(HashMap::new()),
@@ -702,7 +743,8 @@ fn handle_client(st: Arc<DaemonState>, stream: UnixStream, _permit: Permit) {
     let _ = (stream.set_read_timeout(t), ws.set_write_timeout(t));
     let (tx, rx) = mpsc::sync_channel::<Item>(2048);
     let (qb, gb) = (AU::default(), st.global_bytes.clone());
-    let handle = ClientHandle(tx, qb, gb, Arc::default());
+    let handle = ClientHandle(tx, qb, gb, Arc::default(), AB::default());
+    st.clients.lock().insert(cid, handle.clone());
     let writer = spawn_t(format!("mux-writer-{cid}"), move || {
         let mut w = BufWriter::with_capacity(64 << 10, ws);
         let send = |w: &mut BufWriter<UnixStream>, it: Item| {
@@ -725,7 +767,7 @@ fn handle_client(st: Arc<DaemonState>, stream: UnixStream, _permit: Permit) {
     let (mut buf, mut hello) = (Vec::with_capacity(16 << 10), false);
     while let Ok(Some(tag)) = read_frame_into(&mut rd, &mut buf) {
         if tag == T_IN {
-            let f = |(s, d)| st.session(s).map(|x| x.write_pty(cid, d));
+            let f = |(s, d)| st.session(s).map(|x| x.write_pty(cid, &handle, d));
             let _ = decode_session_bytes(&buf).and_then(f);
         } else if tag == T_REQ {
             if let Ok(env) = serde_json::from_slice::<MuxRequestEnvelope>(&buf) {
@@ -738,6 +780,7 @@ fn handle_client(st: Arc<DaemonState>, stream: UnixStream, _permit: Permit) {
             }
         }
     }
+    st.clients.lock().remove(&cid);
     st.snapshot().iter().for_each(|s| s.remove_sub(cid));
     drop(handle);
     let _ = writer.ok().map(thread::JoinHandle::join);
@@ -751,17 +794,22 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             client_version: cv,
             client_pid: pid,
             capabilities: caps,
+            standby_readonly,
         } => {
             if pv != MUX_PROTOCOL_VERSION {
                 let m = format!("protocol mismatch: daemon v{MUX_PROTOCOL_VERSION}, client v{pv}");
                 return tx.err(id, "hello", m);
             }
             tx.set_caps(&caps);
-            muxlog!("client connected: id={cid} pid={pid} version={cv} caps={caps:?}");
+            tx.set_standby_readonly(standby_readonly);
+            st.clients.lock().insert(cid, tx.clone());
+            muxlog!("client connected: id={cid} pid={pid} version={cv} standby_ro={standby_readonly} caps={caps:?}");
             let sessions = st.snapshot().iter().map(|s| s.summary()).collect();
-            let capabilities = [C_GRID, C_BIN, C_SEQ, C_OWN, C_CLM, C_EXEC, C_WOP]
-                .map(Into::into)
-                .into();
+            let capabilities = [
+                C_GRID, C_BIN, C_SEQ, C_OWN, C_CLM, C_EXEC, C_WOP, C_SRO, C_XFER,
+            ]
+            .map(Into::into)
+            .into();
             send(E::Welcome {
                 protocol_version: MUX_PROTOCOL_VERSION,
                 daemon_version: ver().into(),
@@ -772,6 +820,7 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
                 capabilities,
                 exec_generation: st.exec_generation,
                 last_tx_id: st.last_tx_id.clone(),
+                client_id: cid,
             });
         }
         R::Ping => {
@@ -804,6 +853,9 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             divider_label: div,
             seed_to_scrollback_only: sb_only,
         } => {
+            if tx.is_standby_readonly() {
+                return tx.err(id, "spawn", "standby_readonly_forbidden");
+            }
             if st.session(&sid).is_some_and(|e| !e.exited.load(Relaxed)) {
                 return tx.err(id, "spawn", format!("session '{sid}' already alive"));
             }
@@ -872,18 +924,19 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             session_id: sid,
             claim_input,
             prefer_checkpoint,
-            ..
+            strict_readonly,
         } => {
             let Some(s) = st.session(&sid) else {
                 return miss("attach", &sid);
             };
             for _ in 0..100 {
-                match s.try_attach(cid, tx, id, claim_input, prefer_checkpoint) {
+                match s.try_attach(cid, tx, id, claim_input, prefer_checkpoint, strict_readonly) {
                     Ok((seq, used_cp, bin, own)) => {
                         muxlog!(
-                            "attached client={cid} to session={} pid={} seq={seq} checkpoint={used_cp} bin={bin} owner={own}",
+                            "attached client={cid} to session={} pid={} seq={seq} checkpoint={used_cp} bin={bin} owner={own} ro={}",
                             s.id,
-                            s.child_pid
+                            s.child_pid,
+                            strict_readonly || tx.is_standby_readonly()
                         );
                         return;
                     }
@@ -894,6 +947,9 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             tx.err(id, "attach", "client outbound queue saturated");
         }
         R::ClaimInput { session_id: sid } => {
+            if tx.is_standby_readonly() {
+                return tx.err(id, "claim_input", "standby_readonly_forbidden");
+            }
             let Some(s) = st.session(&sid) else {
                 return miss("claim_input", &sid);
             };
@@ -920,12 +976,242 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             let (sn, pid) = (&s.id, s.child_pid);
             muxlog!("claimed input c={cid} s={sn} pid={pid} gen={cur_gen} seq={seq} sub={was}");
         }
+        R::TransferOwners {
+            tx_id,
+            target_client_id,
+            sessions,
+            allow_recovery_reclaim,
+        } => {
+            if tx.is_standby_readonly() {
+                return tx.err(id, "transfer_owners", "standby_readonly_forbidden");
+            }
+            let tx_id = tx_id.trim().to_string();
+            if tx_id.is_empty() {
+                return tx.err(id, "transfer_owners", "tx_id must be non-empty");
+            }
+            if allow_recovery_reclaim && target_client_id != cid {
+                return tx.err(
+                    id,
+                    "transfer_owners",
+                    "recovery reclaim must target the caller client",
+                );
+            }
+
+            let mut norm_spec = sessions;
+            norm_spec.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            for pair in norm_spec.windows(2) {
+                if pair[0].session_id == pair[1].session_id
+                    && pair[0].expected_generation != pair[1].expected_generation
+                {
+                    return tx.err(
+                        id,
+                        "transfer_owners",
+                        format!(
+                            "conflicting duplicate session '{}' in transfer_owners",
+                            pair[0].session_id
+                        ),
+                    );
+                }
+            }
+            norm_spec.dedup_by(|a, b| a.session_id == b.session_id);
+
+            let _xfer_guard = st.transfer_lock.lock();
+            {
+                let ledger = st.transfer_ledger.lock();
+                if let Some(existing) = ledger.iter().find(|r| r.tx_id == tx_id) {
+                    if existing.target_client_id == target_client_id
+                        && existing.allow_recovery_reclaim == allow_recovery_reclaim
+                        && existing.request_spec == norm_spec
+                    {
+                        let out = existing.transferred.clone();
+                        drop(ledger);
+                        if let Some(th) = st.clients.lock().get(&target_client_id).cloned() {
+                            th.set_standby_readonly(false);
+                        }
+                        send(E::OwnersTransferred {
+                            tx_id,
+                            target_client_id,
+                            sessions: out,
+                        });
+                        return;
+                    }
+                    let msg = format!(
+                        "tx_id_conflict: transfer tx_id '{tx_id}' already committed for target={} spec={:?}",
+                        existing.target_client_id, existing.request_spec
+                    );
+                    drop(ledger);
+                    return tx.err(id, "transfer_owners", msg);
+                }
+            }
+
+            let (target_handle, live_client_ids) = {
+                let clients = st.clients.lock();
+                let th = clients.get(&target_client_id).cloned();
+                let live: std::collections::HashSet<u64> = clients.keys().copied().collect();
+                (th, live)
+            };
+            let Some(target_handle) = target_handle else {
+                return tx.err(
+                    id,
+                    "transfer_owners",
+                    format!("target_client_not_connected: client_id={target_client_id}"),
+                );
+            };
+
+            let mut resolved = Vec::with_capacity(norm_spec.len());
+            {
+                let map = st.sessions.lock();
+                for item in &norm_spec {
+                    let Some(sess) = map.get(&item.session_id).cloned() else {
+                        return tx.err(
+                            id,
+                            "transfer_owners",
+                            format!("session_not_found: '{}'", item.session_id),
+                        );
+                    };
+                    resolved.push((item.clone(), sess));
+                }
+            }
+
+            // Lock all target SessionInners in deterministic sorted `session_id` order (all-or-nothing!).
+            let mut guards = Vec::with_capacity(resolved.len());
+            for (_, sess) in &resolved {
+                guards.push(sess.inner.lock());
+            }
+
+            // Phase 1: Validate EVERY session's owner and expected_generation before mutating any!
+            for ((item, sess), g) in resolved.iter().zip(guards.iter()) {
+                let cur_gen = g.input_generation.max(1);
+                if cur_gen != item.expected_generation {
+                    return tx.err(
+                        id,
+                        "transfer_owners",
+                        format!(
+                            "generation_mismatch: session '{}' expected {}, actual {}",
+                            item.session_id, item.expected_generation, cur_gen
+                        ),
+                    );
+                }
+                let is_exited = sess.exited.load(Acquire);
+                let owner_ok = if allow_recovery_reclaim {
+                    match g.owner_client_id {
+                        None => true,
+                        Some(o) if o == cid => true,
+                        Some(o) => !live_client_ids.contains(&o),
+                    }
+                } else {
+                    g.owner_client_id == Some(cid) || (is_exited && g.owner_client_id.is_none())
+                };
+                if !owner_ok {
+                    return tx.err(
+                        id,
+                        "transfer_owners",
+                        format!(
+                            "not_input_owner: session '{}' owner={:?}, caller={cid}",
+                            item.session_id, g.owner_client_id
+                        ),
+                    );
+                }
+            }
+
+            // Phase 2: Commit atomic batch ownership transfer & bump generation on every session!
+            let mut transferred = Vec::with_capacity(resolved.len());
+            for ((item, sess), g) in resolved.iter().zip(guards.iter_mut()) {
+                let next_gen = g.input_generation.max(1).saturating_add(1);
+                g.input_generation = next_gen;
+                g.owner_client_id = Some(target_client_id);
+                g.subscribers
+                    .entry(target_client_id)
+                    .or_insert_with(|| target_handle.clone());
+                transferred.push(MuxTransferredSession {
+                    session_id: item.session_id.clone(),
+                    generation: next_gen,
+                    seq: g.seq,
+                    exited: sess.exited.load(Acquire),
+                });
+            }
+            drop(guards);
+
+            target_handle.set_standby_readonly(false);
+            {
+                let mut ledger = st.transfer_ledger.lock();
+                if ledger.len() >= MAX_MUX_TX_LEDGER {
+                    ledger.pop_front();
+                }
+                ledger.push_back(MuxTransferReceipt {
+                    tx_id: tx_id.clone(),
+                    from_client_id: cid,
+                    target_client_id,
+                    allow_recovery_reclaim,
+                    request_spec: norm_spec,
+                    transferred: transferred.clone(),
+                });
+            }
+            muxlog!(
+                "transferred owners tx={tx_id} from={cid} to={target_client_id} count={} reclaim={allow_recovery_reclaim}",
+                transferred.len()
+            );
+            if target_client_id != cid {
+                let _ = target_handle.notice(
+                    None,
+                    E::OwnersTransferred {
+                        tx_id: tx_id.clone(),
+                        target_client_id,
+                        sessions: transferred.clone(),
+                    },
+                );
+            }
+            send(E::OwnersTransferred {
+                tx_id,
+                target_client_id,
+                sessions: transferred,
+            });
+        }
+        R::QueryTransfer { tx_id, session_ids } => {
+            let receipt = st
+                .transfer_ledger
+                .lock()
+                .iter()
+                .find(|r| r.tx_id == tx_id)
+                .cloned();
+            let mut target_sids: Vec<String> = if !session_ids.is_empty() {
+                session_ids
+            } else if let Some(ref r) = receipt {
+                r.transferred.iter().map(|t| t.session_id.clone()).collect()
+            } else {
+                st.sessions.lock().keys().cloned().collect()
+            };
+            target_sids.sort();
+            target_sids.dedup();
+            let mut statuses = Vec::with_capacity(target_sids.len());
+            for sid in target_sids {
+                if let Some(sess) = st.session(&sid) {
+                    let i = sess.inner.lock();
+                    statuses.push(MuxSessionOwnerStatus {
+                        session_id: sid,
+                        owner_client_id: i.owner_client_id,
+                        generation: i.input_generation.max(1),
+                        seq: i.seq,
+                        exited: sess.exited.load(Acquire),
+                    });
+                }
+            }
+            send(E::TransferStatus {
+                tx_id,
+                committed: receipt.is_some(),
+                target_client_id: receipt.map(|r| r.target_client_id),
+                sessions: statuses,
+            });
+        }
         R::WriteInputOp {
             session_id: sid,
             op_id,
             data_b64,
             expected_generation,
         } => {
+            if tx.is_standby_readonly() {
+                return tx.err(id, "write_input_op", "standby_readonly_forbidden");
+            }
             let Some(s) = st.session(&sid) else {
                 return miss("write_input_op", &sid);
             };
@@ -938,7 +1224,7 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             let data = b64_decode(&data_b64);
             let cur_gen = {
                 let i = s.inner.lock();
-                if i.owner_client_id.is_some_and(|o| o != cid) {
+                if i.owner_client_id != Some(cid) {
                     return tx.err(id, "write_input_op", "not_input_owner");
                 }
                 let g = i.input_generation.max(1);
@@ -1038,7 +1324,7 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             rows,
             cols,
         } => {
-            let _ = st.session(&sid).map(|s| s.resize_if_owner(cid, rows, cols));
+            let _ = st.session(&sid).map(|s| s.resize_if_owner(cid, tx, rows, cols));
         }
         R::SetPalette {
             session_id: sid,
@@ -1049,9 +1335,12 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             let pal = TerminalColorPalette { fg, bg, cursor };
             let _ = st
                 .session(&sid)
-                .map(|s| s.inner.lock().grid.set_palette(pal));
+                .map(|s| s.set_palette_if_owner(cid, tx, pal));
         }
         R::Kill { session_id: sid } => {
+            if tx.is_standby_readonly() {
+                return tx.err(id, "kill", "standby_readonly_forbidden");
+            }
             if let Some(s) = st.sessions.lock().remove(&sid) {
                 muxlog!("killing session={sid} pid={}", s.child_pid);
                 s.kill();
@@ -1067,6 +1356,9 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             tx.ack(id, "client_detach");
         }
         R::ShutdownIfIdle => {
+            if tx.is_standby_readonly() {
+                return tx.err(id, "shutdown_if_idle", "standby_readonly_forbidden");
+            }
             let live = st.live_and_total().0;
             let a = ["shutdown_if_idle_busy", "shutdown_if_idle"][(live == 0) as usize];
             muxlog!("ShutdownIfIdle {a} ({live} live sessions)");
@@ -1079,6 +1371,9 @@ fn handle_rpc(st: &Arc<DaemonState>, cid: u64, tx: &ClientHandle, id: u64, req: 
             tx_id,
             expected_exec_generation,
         } => {
+            if tx.is_standby_readonly() {
+                return tx.err(id, "hot_exec_upgrade", "standby_readonly_forbidden");
+            }
             let target = PathBuf::from(&binary_path);
             let target_identity = snaildock_sys::sha256_file_hex(&target)
                 .unwrap_or_else(|_| binary_path.clone());
@@ -1349,6 +1644,7 @@ fn perform_in_place_exec(
 
     let next_exec_gen = st.exec_generation.saturating_add(1);
     sidecar.tx_ledger = st.tx_ledger.lock().iter().cloned().collect();
+    sidecar.transfer_ledger = st.transfer_ledger.lock().iter().cloned().collect();
     if let Some(tid) = tx_id {
         if sidecar.tx_ledger.len() >= MAX_MUX_TX_LEDGER {
             sidecar.tx_ledger.remove(0);
@@ -1511,6 +1807,7 @@ pub fn run_daemon_adopt(state_fd: RawFd) -> Result<()> {
         last_tx_id,
     ));
     *st.tx_ledger.lock() = VecDeque::from(std::mem::take(&mut sidecar.tx_ledger));
+    *st.transfer_ledger.lock() = VecDeque::from(std::mem::take(&mut sidecar.transfer_ledger));
 
     let mut adopted_live = 0usize;
     for s in handoff.sessions {
@@ -1713,7 +2010,7 @@ mod tests {
 
     fn mk_c(cap: usize, caps: &[&str]) -> (ClientHandle, mpsc::Receiver<Item>) {
         let (tx, rx) = mpsc::sync_channel(cap);
-        let h = ClientHandle(tx, AU::default(), AU::default(), Arc::default());
+        let h = ClientHandle(tx, AU::default(), AU::default(), Arc::default(), AB::default());
         h.set_caps(&caps.iter().map(|s| (*s).into()).collect::<Vec<_>>());
         (h, rx)
     }
@@ -1828,8 +2125,8 @@ mod tests {
         c[3].0 .1.store(MAX_CLI_BYTES, Release);
         assert!(is_att(&c[1].1) && is_leg(&c[2].1));
         let s = st.session("s1").unwrap();
-        s.write_pty(999, b"fenced\n");
-        s.write_pty(1, b"HI_MULTI_AFTER_ATTACH\n");
+        s.write_pty(999, &c[1].0, b"fenced\n");
+        s.write_pty(1, &c[0].0, b"HI_MULTI_AFTER_ATTACH\n");
         thread::sleep(ms(120));
         let _ = [&c[2].1, &c[3].1].map(|r| while r.try_recv().is_ok() {});
         let a = r#"{"type":"attach","session_id":"s1","claim_input":false}"#;

@@ -4,7 +4,8 @@ use snaildock_domain::{
     HookEnvelope, StoredFrecencyIndex, CTL_PROTOCOL_VERSION,
 };
 use snaildock_sys::{
-    ctl_socket_path, hook_socket_path, send_ctl_request, send_hook_envelope, shell_jump_db_path,
+    ctl_socket_path, generate_hook_event_id, hook_socket_path, send_ctl_request,
+    send_hook_envelope, shell_jump_db_path,
 };
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Read};
@@ -93,6 +94,7 @@ fn main() {
     let native_session_id =
         ev("SNAILDOCK_NATIVE_SESSION_ID").or_else(|| pick_str(&payload, SESSION_KEYS));
     let envelope = HookEnvelope {
+        event_id: generate_hook_event_id(),
         agent_kind,
         event_name,
         native_session_id,

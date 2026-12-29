@@ -103,9 +103,9 @@ git diff --stat
 
 ## 常见问题
 
-**重载界面会中断正在运行的命令吗？**
+**升级或重启应用会中断正在运行的命令吗？**
 
-SnailDock 使用 Rust、GPUI 和 Metal 构建。原生窗口、界面渲染和终端会话由不同进程管理，兼容的界面更新可以保留窗口和后台终端。主动关闭正在执行任务的会话可能中断命令，重新打开会话也不保证恢复原进程。详见[系统架构](docs/architecture.md)。
+SnailDock 使用 Rust、GPUI 和 Metal 构建，采用 `App + muxd` 双进程架构。应用主进程直接在进程内负责原生窗口与界面渲染，独立守护进程 `muxd` 托管终端会话；升级时新版在后台完成预热再原位接管窗口，运行中的终端和 Agent 任务保持不断连。主动关闭正在执行任务的会话仍会结束对应命令。详见[系统架构](docs/architecture.md)。
 
 **项目数据和账号信息保存在哪里？**
 
@@ -121,7 +121,7 @@ SD="/Applications/SnailDock.app/Contents/MacOS/snaildock"
 "$SD" update status --json
 ```
 
-如果提示等待重启，请先保存工作。遇到更新失败时，保留事务 ID，参阅[应用更新与故障排查](docs/updates.md)了解下载、重试和诊断命令。
+如果提示等待交互安全点（`WaitingSafe`），请先完成当前输入、原生弹窗或文件保存。遇到更新失败时，保留事务 ID，参阅[应用更新](docs/updates.md)了解准备、应用、重试和诊断命令。
 
 ## 从源码构建
 
@@ -161,9 +161,9 @@ cargo check --locked --workspace
 | 如果你想修改 | 可以从这里开始 |
 | --- | --- |
 | Agent 探测、账号、会话和用量 | [adapters](crates/snaildock-adapters) · [runtime](crates/snaildock-runtime) · [storage](crates/snaildock-storage) |
-| 工作台、窗口与渲染 | [ui](crates/snaildock-ui) · [shell](crates/snaildock-shell) · [ui-worker](apps/snaildock-ui-worker) |
+| 工作台、窗口与渲染 | [ui](crates/snaildock-ui) · [platform](crates/snaildock-platform) · [shell](crates/snaildock-shell) |
 | 文档编辑与预览 | [document](crates/snaildock-document) · [code](crates/snaildock-code) · [markdown](crates/snaildock-markdown) |
-| 终端和后台服务 | [terminal](crates/snaildock-terminal) · [muxd](apps/snaildock-muxd) · [cored](apps/snaildock-cored) |
+| 终端与 Hook 工具 | [terminal](crates/snaildock-terminal) · [muxd](apps/snaildock-muxd) · [hook](apps/snaildock-hook) |
 | 命令行、升级与安装 | [snaildock](apps/snaildock) · [update](crates/snaildock-update) · [scripts](scripts) |
 
 在 [GitHub Issues](https://github.com/snaillonely/SnailDock/issues) 反馈问题时，请附上 macOS 版本、使用的 Agent、最小复现步骤和预期结果。如果涉及凭据或其他敏感数据，请勿在公开问题中粘贴原始内容。

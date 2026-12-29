@@ -14,11 +14,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 pub const USAGE_PARSER_VERSION: &str = "local-usage-v3-snaildock";
 pub use snaildock_domain::{sha256_hex, sha256_hex_bytes as sha256_bytes_hex};
 const ORCH_FILE: &str = "orchestration_runs.json";
+
+static STORAGE_STANDBY_READONLY: AtomicBool = AtomicBool::new(false);
+
+/// Configure process-wide read-only storage fencing for Standby App warmup (`true`) or
+/// post-quiesce Old App freeze (`true`). While enabled, SQLite opens strictly read-only with
+/// zero DDL/writes, and all JSON/history/frecency/usage writes are suppressed.
+pub fn set_storage_standby_readonly(readonly: bool) {
+    STORAGE_STANDBY_READONLY.store(readonly, AtomicOrd::SeqCst);
+}
+
+pub fn is_storage_standby_readonly() -> bool {
+    STORAGE_STANDBY_READONLY.load(AtomicOrd::Acquire)
+}
 
 macro_rules! row_struct {
     ($ty:ident => $($f:ident: $v:expr),* $(,)?) => { $ty { $($f: $v,)* } };
@@ -178,7 +192,8 @@ records! {
         by_sess: HashMap<String, (SessionUsageSummary, ModelMap)>; }
     local pub SnailDockStorage {
         data_dir: PathBuf; pub(crate) usage_conn: Arc<Mutex<Connection>>; usage_reader: Arc<Mutex<Connection>>;
-        orchestration_file_sig: Arc<Mutex<Option<(u64, u64, i64, u64)>>>; async_writer: OnceLock<WriterHandle>; }
+        orchestration_file_sig: Arc<Mutex<Option<(u64, u64, i64, u64)>>>; async_writer: OnceLock<WriterHandle>;
+        standby_opened_readonly: Arc<AtomicBool>; }
 }
 
 pub(crate) fn r_str(r: &Row<'_>, i: usize) -> rusqlite::Result<String> {
@@ -233,7 +248,9 @@ fn drain_writer(worker: SnailDockStorage, rx: mpsc::Receiver<WriteCmd>) {
                 }
             }
             for f in todo.into_iter().rev() {
-                f(&worker);
+                if !is_storage_standby_readonly() {
+                    f(&worker);
+                }
             }
             if let Some(a) = ack {
                 let _ = a.send(());
@@ -553,6 +570,42 @@ impl SnailDockStorage {
         Self::open_at(&app_data_dir())
     }
     pub fn open_at(dir: &Path) -> Result<Self> {
+        let db = dir.join("usage-index.db");
+        if is_storage_standby_readonly() {
+            let open_ro = || -> Result<Connection> {
+                if db.is_file() {
+                    let c = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    c.set_prepared_statement_cache_capacity(64);
+                    c.execute_batch(
+                        "PRAGMA query_only=ON; PRAGMA busy_timeout=2500; PRAGMA cache_size=-2048;",
+                    )?;
+                    Ok(c)
+                } else {
+                    let c = Connection::open_in_memory()?;
+                    c.execute_batch(include_str!("schema_usage_index.sql"))?;
+                    c.execute_batch("PRAGMA query_only=ON;")?;
+                    Ok(c)
+                }
+            };
+            let w = open_ro()?;
+            let r = open_ro()?;
+            return Ok(row_struct!(Self =>
+                data_dir: dir.to_path_buf(), usage_conn: Arc::new(Mutex::new(w)),
+                usage_reader: Arc::new(Mutex::new(r)),
+                orchestration_file_sig: Default::default(), async_writer: Default::default(),
+                standby_opened_readonly: Arc::new(AtomicBool::new(true))
+            ));
+        }
+        let (w, r) = Self::open_rw_connections(dir)?;
+        Ok(row_struct!(Self =>
+            data_dir: dir.to_path_buf(), usage_conn: Arc::new(Mutex::new(w)),
+            usage_reader: Arc::new(Mutex::new(r)),
+            orchestration_file_sig: Default::default(), async_writer: Default::default(),
+            standby_opened_readonly: Arc::new(AtomicBool::new(false))
+        ))
+    }
+
+    fn open_rw_connections(dir: &Path) -> Result<(Connection, Connection)> {
         std::fs::create_dir_all(dir)?;
         let db = dir.join("usage-index.db");
         let w = Connection::open(&db)?;
@@ -565,11 +618,20 @@ impl SnailDockStorage {
         r.set_prepared_statement_cache_capacity(64);
         let rp = "PRAGMA query_only=ON; PRAGMA busy_timeout=2500; PRAGMA cache_size=-2048;";
         r.execute_batch(rp)?;
-        Ok(row_struct!(Self =>
-            data_dir: dir.to_path_buf(), usage_conn: Arc::new(Mutex::new(w)),
-            usage_reader: Arc::new(Mutex::new(r)),
-            orchestration_file_sig: Default::default(), async_writer: Default::default()
-        ))
+        Ok((w, r))
+    }
+
+    /// Upgrade a Standby-opened read-only `SnailDockStorage` instance into the single active
+    /// read-write storage owner AFTER acquiring `.instance.lock` and writing `Committed`.
+    pub fn promote_to_active_writer(&self) -> Result<()> {
+        set_storage_standby_readonly(false);
+        if self.standby_opened_readonly.load(AtomicOrd::Acquire) {
+            let (w, r) = Self::open_rw_connections(&self.data_dir)?;
+            *self.usage_conn.lock() = w;
+            *self.usage_reader.lock() = r;
+            self.standby_opened_readonly.store(false, AtomicOrd::Release);
+        }
+        Ok(())
     }
 
     fn writer_handle(&self) -> &WriterHandle {
@@ -579,7 +641,8 @@ impl SnailDockStorage {
                 data_dir: self.data_dir.clone(), usage_conn: Arc::clone(&self.usage_conn),
                 usage_reader: Arc::clone(&self.usage_reader),
                 orchestration_file_sig: Arc::clone(&self.orchestration_file_sig),
-                async_writer: Default::default()
+                async_writer: Default::default(),
+                standby_opened_readonly: Arc::clone(&self.standby_opened_readonly)
             );
             let tb = std::thread::Builder::new().name("snaildock-db-writer".into());
             let jh = tb.spawn(move || drain_writer(worker, rx)).expect("spawn");
@@ -587,6 +650,9 @@ impl SnailDockStorage {
         })
     }
     fn enqueue(&self, cmd: WriteCmd) {
+        if is_storage_standby_readonly() {
+            return;
+        }
         if let Some(ref tx) = self.writer_handle().tx {
             let _ = tx.send(cmd);
         }
@@ -660,6 +726,9 @@ impl SnailDockStorage {
         read_json(&self.data_dir.join(file))
     }
     fn save_json_atomic<T: Serialize>(&self, file: &str, value: &T) -> Result<()> {
+        if is_storage_standby_readonly() {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec_pretty(value)?;
         write_atomic(&self.data_dir.join(file), &bytes)
     }
@@ -668,6 +737,9 @@ impl SnailDockStorage {
         (!sid.trim().is_empty()).then(|| self.data_dir.join("terminal_history").join(name))
     }
     pub fn save_terminal_history(&self, session_id: &str, ansi_bytes: &[u8]) -> Result<()> {
+        if is_storage_standby_readonly() {
+            return Ok(());
+        }
         let (Some(path), false) = (self.term_path(session_id), ansi_bytes.is_empty()) else {
             return Ok(());
         };
@@ -685,12 +757,18 @@ impl SnailDockStorage {
         std::fs::read(path).ok().filter(|b| !b.is_empty())
     }
     pub fn delete_terminal_history(&self, session_id: &str) {
+        if is_storage_standby_readonly() {
+            return;
+        }
         if let Some(p) = self.term_path(session_id) {
             let _ = std::fs::remove_file(p);
         }
     }
 
     pub fn write_orchestration_pr_diff(&self, r: &str, p: &str, v: u64, d: &str) -> Result<String> {
+        if is_storage_standby_readonly() {
+            anyhow::bail!("storage is fenced read-only during standby/handoff");
+        }
         let (r, p) = (sanitize_component(r), sanitize_component(p));
         let rel = format!("orchestration_diffs/{r}/{p}-v{}.diff", v.max(1));
         write_atomic(&self.data_dir.join(&rel), d.as_bytes())?;
@@ -747,6 +825,9 @@ impl SnailDockStorage {
                 if let Some(ver) = raw_ver.filter(|&v| v > ORCH_VER as u64) {
                     return Err(too_new(ver));
                 }
+                if is_storage_standby_readonly() {
+                    return Err((true, format!("{ORCH_FILE} 损坏（{err}），待命只读模式跳过备份与覆盖")));
+                }
                 let ts = chrono::Utc::now().timestamp();
                 let bk = self.data_dir.join(format!("{ORCH_FILE}.corrupt-{ts}"));
                 match std::fs::copy(path, &bk) {
@@ -778,6 +859,9 @@ impl SnailDockStorage {
         }
     }
     pub fn save_orchestration_runs(&self, store: &OrchestrationStoreFile) -> Result<()> {
+        if is_storage_standby_readonly() {
+            return Ok(());
+        }
         let v = store.schema_version;
         if v > ORCH_VER {
             anyhow::bail!(
@@ -805,6 +889,9 @@ impl SnailDockStorage {
         self.load_json_or_default(SHELL_JUMP_DB_FILENAME)
     }
     pub fn touch_frecency(&self, dir_path: &str) -> Result<()> {
+        if is_storage_standby_readonly() {
+            return Ok(());
+        }
         let path = self.frecency_db_path();
         snaildock_sys::with_advisory_lock(&path, || {
             let mut idx: StoredFrecencyIndex = read_json(&path);
@@ -843,7 +930,7 @@ impl SnailDockStorage {
     }
 
     pub fn ingest_indexed_files(&self, bundles: &[IndexedFileBundle]) -> Result<usize> {
-        if bundles.is_empty() {
+        if bundles.is_empty() || is_storage_standby_readonly() {
             return Ok(0);
         }
         ingest_bundles(&mut self.usage_conn.lock(), bundles)
@@ -1092,7 +1179,9 @@ mod tests {
     use super::*;
     use DashboardPeriod as P;
 
-    records! { local Ctx { dir: PathBuf; s: SnailDockStorage; today: NaiveDate; day: String; ts: i64; } }
+    static TEST_FENCE_LOCK: Mutex<()> = Mutex::new(());
+
+    records! { local Ctx { dir: PathBuf; s: SnailDockStorage; today: NaiveDate; day: String; ts: i64; _guard: parking_lot::MutexGuard<'static, ()>; } }
     impl Drop for Ctx {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -1100,12 +1189,14 @@ mod tests {
     }
     impl Ctx {
         fn new(label: &str, h: u32, m: u32) -> Self {
+            let guard = TEST_FENCE_LOCK.lock();
+            set_storage_standby_readonly(false);
             let id = uuid::Uuid::new_v4().simple();
             let dir = std::env::temp_dir().join(format!("snaildock_storage_{label}_{id}"));
             let s = SnailDockStorage::open_at(&dir).unwrap();
             let today = Local::now().date_naive();
             let ts = local_us(today, h, m).unwrap();
-            row_struct!(Self => dir: dir, s: s, today: today, day: today.to_string(), ts: ts)
+            row_struct!(Self => dir: dir, s: s, today: today, day: today.to_string(), ts: ts, _guard: guard)
         }
         fn qp(&self, q: &str, p: Option<&str>, lim: usize) -> usize {
             self.s.query_indexed_prompts(q, p, lim).rows.len()
@@ -1313,5 +1404,44 @@ mod tests {
         std::fs::create_dir(&op).unwrap();
         assert!(warn().contains("读取") && st.save_orchestration_runs(&file).is_err());
         std::fs::remove_dir(&op).unwrap();
+    }
+
+    #[test]
+    fn standby_readonly_fence_blocks_all_writes_until_promoted() {
+        let _guard = TEST_FENCE_LOCK.lock();
+        let id = uuid::Uuid::new_v4().simple();
+        let dir = std::env::temp_dir().join(format!("snaildock_storage_standby_{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Brand-new dir opened in standby readonly mode touches zero files on disk!
+        set_storage_standby_readonly(true);
+        let st_ro = SnailDockStorage::open_at(&dir).unwrap();
+        assert!(!dir.join("usage-index.db").exists());
+        let mut s = st_ro.load_settings();
+        s.theme = snaildock_domain::ThemeId::Dracula;
+        st_ro.save_settings(&s).unwrap();
+        st_ro.enqueue_save_settings(s.clone());
+        st_ro.save_terminal_history("s1", b"secret").unwrap();
+        st_ro.touch_frecency("/tmp/standby").unwrap();
+        st_ro.flush_async_writes();
+        assert!(!dir.join("settings.json").exists());
+        assert!(!dir.join("terminal_history/s1.ansi").exists());
+
+        // 2. Promote to active writer -> DB and JSON writes succeed cleanly!
+        st_ro.promote_to_active_writer().unwrap();
+        assert!(!is_storage_standby_readonly());
+        assert!(dir.join("usage-index.db").exists());
+        st_ro.save_settings(&s).unwrap();
+        assert_eq!(st_ro.load_settings().theme, snaildock_domain::ThemeId::Dracula);
+
+        // 3. Post-quiesce freeze on Old App A prevents late quit-saves from clobbering disk!
+        set_storage_standby_readonly(true);
+        let mut stale = s.clone();
+        stale.theme = snaildock_domain::ThemeId::Nord;
+        st_ro.save_settings(&stale).unwrap();
+        set_storage_standby_readonly(false);
+        assert_eq!(st_ro.load_settings().theme, snaildock_domain::ThemeId::Dracula);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

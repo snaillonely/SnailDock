@@ -66,9 +66,19 @@ mod macos_appkit {
         pub fn macos_reveal_hidden_fullscreen_windows() { () }
         pub fn macos_reveal_hidden_fullscreen_windows_active(_: bool) { () }
         pub fn macos_reveal_hidden_fullscreen_windows_background() { () }
+        pub fn macos_is_this_app_active() -> bool { true }
+        pub fn macos_capture_live_app_windows_for_relay() -> (bool, Option<String>, Vec<snaildock_domain::WindowRelaunchRecord>) { (false, None, Vec::new()) }
+        pub fn macos_apply_standby_window_geometries(_: &[snaildock_domain::WindowRelaunchRecord], _: bool) { () }
+        pub fn macos_show_fullscreen_relay_cover(_: Option<&str>, _: u32) { () }
+        pub fn macos_dismiss_fullscreen_relay_cover() { () }
+        pub fn macos_reveal_standby_windows_for_cutover(_: &[snaildock_domain::WindowRelaunchRecord], _: bool, _: bool, _: bool) { () }
+        pub fn macos_hide_all_windows_immediately() { () }
+        pub fn macos_fast_relay_terminate() { std::process::exit(0) }
         pub fn probe_macos_permissions_detailed() -> MacOsPermissionsReport { MacOsPermissionsReport { accessibility_trusted: false, screen_recording_granted: false, full_disk_access: false, notifications_available: Path::new("/usr/bin/osascript").exists(), running_as_app_bundle: false } }
         pub fn trash_item_at_path(p: &Path) -> Result<(), String> { Err(if !p.exists() { "目标文件或目录不存在" } else { "当前平台不支持原生废纸篓" }.into()) }
     }
+    pub fn run_on_macos_main_async<F: FnOnce() + Send + 'static>(f: F) { f(); }
+    pub fn run_on_macos_main_sync_any<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R { f() }
 }
 
 pub use handoff::{

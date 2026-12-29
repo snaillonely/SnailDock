@@ -2282,7 +2282,7 @@ impl ProjectDeckView {
                 None,
                 !pal.is_light(),
             );
-        } else if !crate::remote_hooks::is_remote_worker_mode() {
+        } else if !plat::is_remote_worker_mode() {
             plat::sync_preview_webview_theme(
                 self.window_uid,
                 !pal.is_light(),

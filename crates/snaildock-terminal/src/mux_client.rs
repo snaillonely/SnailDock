@@ -44,10 +44,12 @@ pub_struct! {
     struct ApplierChannel { queue: Mutex<ApplierQueue>, data_cv: Condvar, space_cv: Condvar }
     pub(crate) struct MuxSessionSink {
         shared: Arc<TermShared>, generation: AtomicU64, last_seq: AtomicU64,
+        attached: AtomicBool, strict_readonly: AtomicBool,
         needs_resync: AtomicBool, resync_in_flight: AtomicBool, next_resync_at: Mutex<Instant>,
     }
     struct MuxCore {
         outbound: (Mutex<ClientOutQueue>, Condvar), applier: ApplierChannel, connected: AtomicBool,
+        standby_readonly: AtomicBool,
         pending_rpcs: Mutex<HashMap<u64, mpsc::SyncSender<MuxEvent>>>,
         sinks: Mutex<HashMap<String, Arc<MuxSessionSink>>>,
     }
@@ -55,11 +57,17 @@ pub_struct! {
     pub struct MuxClaimInputOutcome { owner_claimed: bool, stream_continuous: bool, generation: u64, seq: u64 }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct MuxWriteOpOutcome { accepted: bool, deduplicated: bool, bytes_written: usize, generation: u64 }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MuxTransferOutcome { tx_id: String, target_client_id: u64, sessions: Vec<MuxTransferredSession> }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MuxTransferQueryOutcome {
+        tx_id: String, committed: bool, target_client_id: Option<u64>, sessions: Vec<MuxSessionOwnerStatus>,
+    }
     #[derive(Debug, Clone, Default)]
     pub struct MuxDaemonStatus {
         connected: bool, protocol_version: u32, daemon_version: String, daemon_pid: u32,
         daemon_generation: String, daemon_build_id: String, capabilities: Vec<String>, socket_path: PathBuf,
-        exec_generation: u64,
+        exec_generation: u64, client_id: u64, standby_readonly: bool,
     }
     #[derive(Debug, Clone, Default)]
     pub struct MuxPingDetails {
@@ -144,6 +152,7 @@ fwd! { fn
         sink.shared.dims.store(dims, Ordering::Release);
         sink.generation.store(gen, Ordering::Release);
         sink.last_seq.store(seq, Ordering::Release);
+        sink.attached.store(true, Ordering::Release);
         sink.needs_resync.store(false, Ordering::Release);
         sink.shared.exit_code.store(exit_code, Ordering::Release);
         sink.shared.sync_active.store(false, Ordering::Relaxed);
@@ -171,9 +180,19 @@ fwd! { fn
                     && s.last_seq.load(Ordering::Acquire) == *seq;
                 if continuous {
                     s.generation.store(*g, Ordering::Release);
+                    s.strict_readonly.store(false, Ordering::Release);
                 }
                 continuous
             });
+        }
+        MuxEvent::OwnersTransferred { sessions, .. } => {
+            core.standby_readonly.store(false, Ordering::Release);
+            for item in sessions.iter() {
+                if let Some(s) = core.sink(&item.session_id) {
+                    s.generation.store(item.generation, Ordering::Release);
+                    s.strict_readonly.store(false, Ordering::Release);
+                }
+            }
         }
         MuxEvent::ResyncRequired { session_id: sid, .. } => when!(let Some(s) = core.sink(sid) => { s.needs_resync.store(true, Ordering::Release); s.shared.wake(); }),
         MuxEvent::Exited { session_id: sid, exit_code: c } => when!(let Some(s) = core.sink(sid) => s.shared.finish_exit(*c)),
@@ -183,16 +202,29 @@ fwd! { fn
 
 impl MuxSessionSink {
     fwd! { fn
-        pub(crate) fn new(shared: Arc<TermShared>, gen: u64) -> Arc<Self> => Arc::new(Self { shared, generation: AtomicU64::new(gen), last_seq: AtomicU64::new(0), needs_resync: AtomicBool::new(false), resync_in_flight: AtomicBool::new(false), next_resync_at: Mutex::new(Instant::now()) });
+        pub(crate) fn new(shared: Arc<TermShared>, gen: u64) -> Arc<Self> => Self::new_with_readonly(shared, gen, false);
+        pub(crate) fn new_with_readonly(shared: Arc<TermShared>, gen: u64, strict_readonly: bool) -> Arc<Self> => Arc::new(Self {
+            shared,
+            generation: AtomicU64::new(gen),
+            last_seq: AtomicU64::new(0),
+            attached: AtomicBool::new(false),
+            strict_readonly: AtomicBool::new(strict_readonly),
+            needs_resync: AtomicBool::new(false),
+            resync_in_flight: AtomicBool::new(false),
+            next_resync_at: Mutex::new(Instant::now()),
+        });
     }
 }
 
 impl MuxCore {
     fwd! { fn
-        fn new() -> Arc<Self> => Arc::new(Self {
+        fn new(standby_readonly: bool) -> Arc<Self> => Arc::new(Self {
             outbound: (Mutex::new(ClientOutQueue { frames: VecDeque::with_capacity(64), ..Default::default() }), Condvar::new()),
             applier: ApplierChannel { queue: Mutex::new(ApplierQueue { items: VecDeque::with_capacity(128), ..Default::default() }), data_cv: Condvar::new(), space_cv: Condvar::new() },
-            connected: AtomicBool::new(true), pending_rpcs: Mutex::new(HashMap::new()), sinks: Mutex::new(HashMap::new()),
+            connected: AtomicBool::new(true),
+            standby_readonly: AtomicBool::new(standby_readonly),
+            pending_rpcs: Mutex::new(HashMap::new()),
+            sinks: Mutex::new(HashMap::new()),
         });
     }
     fwd! {
@@ -239,14 +271,27 @@ fn rpc_expect<T>(
 
 impl MuxClient {
     pub fn connect(socket_path: &Path, client_version: &str) -> Result<Arc<Self>> {
+        Self::connect_with_options(socket_path, client_version, false)
+    }
+
+    pub fn connect_standby_readonly(socket_path: &Path, client_version: &str) -> Result<Arc<Self>> {
+        Self::connect_with_options(socket_path, client_version, true)
+    }
+
+    pub fn connect_with_options(
+        socket_path: &Path,
+        client_version: &str,
+        standby_readonly: bool,
+    ) -> Result<Arc<Self>> {
         let stream = UnixStream::connect(socket_path)
             .with_context(|| format!("connect snaildock-muxd at {}", socket_path.display()))?;
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let rstream = stream.try_clone().context("clone muxd socket")?;
-        let core = MuxCore::new();
+        let core = MuxCore::new(standby_readonly);
         let st = MuxDaemonStatus {
             protocol_version: MUX_PROTOCOL_VERSION,
             socket_path: socket_path.to_path_buf(),
+            standby_readonly,
             ..Default::default()
         };
         let shutdown_stream = stream.try_clone().ok();
@@ -269,27 +314,32 @@ impl MuxClient {
             CAP_CLAIM_INPUT,
             CAP_HOT_EXEC_UPGRADE,
             CAP_IDEMPOTENT_WRITE_OP,
+            CAP_STRICT_READONLY_ATTACH,
+            CAP_TRANSFER_OWNERS,
         ];
         let req = MuxRequest::Hello {
             protocol_version: MUX_PROTOCOL_VERSION,
             client_version: client_version.into(),
             client_pid: std::process::id(),
             capabilities: caps.into_iter().map(str::to_string).collect(),
+            standby_readonly,
         };
         let ev = client.rpc(req, Duration::from_secs(5))?;
-        let (pv, dv, pid, gen, bid, caps, exec_gen) = rpc_expect(ev, "muxd hello failed: ", |ev| match ev {
-            MuxEvent::Welcome {
-                protocol_version: a,
-                daemon_version: b,
-                daemon_pid: c,
-                daemon_generation: d,
-                daemon_build_id: e,
-                capabilities: f,
-                exec_generation: g,
-                ..
-            } => Ok((a, b, c, d, e, f, g)),
-            other => Err(Box::new(other)),
-        })?;
+        let (pv, dv, pid, gen, bid, caps, exec_gen, client_id) =
+            rpc_expect(ev, "muxd hello failed: ", |ev| match ev {
+                MuxEvent::Welcome {
+                    protocol_version: a,
+                    daemon_version: b,
+                    daemon_pid: c,
+                    daemon_generation: d,
+                    daemon_build_id: e,
+                    capabilities: f,
+                    exec_generation: g,
+                    client_id: h,
+                    ..
+                } => Ok((a, b, c, d, e, f, g, h)),
+                other => Err(Box::new(other)),
+            })?;
         if pv != MUX_PROTOCOL_VERSION {
             bail!("mux protocol mismatch: client v{MUX_PROTOCOL_VERSION} vs daemon v{pv}");
         }
@@ -300,7 +350,9 @@ impl MuxClient {
             info.daemon_version,
             info.daemon_pid,
             info.exec_generation,
-        ) = (true, pv, dv, pid, exec_gen);
+            info.client_id,
+            info.standby_readonly,
+        ) = (true, pv, dv, pid, exec_gen, client_id, standby_readonly);
         info.daemon_generation = if gen.is_empty() {
             format!("pid-{pid}")
         } else {
@@ -311,18 +363,75 @@ impl MuxClient {
         Ok(client)
     }
 
+    pub fn promote_from_standby_readonly(&self, transferred: &[MuxTransferredSession]) {
+        self.core.standby_readonly.store(false, Ordering::Release);
+        self.daemon_info.lock().standby_readonly = false;
+        let sinks = self.core.sinks.lock();
+        for item in transferred {
+            if let Some(sink) = sinks.get(&item.session_id) {
+                sink.generation.store(item.generation, Ordering::Release);
+                sink.strict_readonly.store(false, Ordering::Release);
+            }
+        }
+        for sink in sinks.values() {
+            sink.strict_readonly.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn session_seq_and_generation(&self, session_id: &str) -> Option<(u64, u64)> {
+        let sink = self.core.sink(session_id)?;
+        Some((
+            sink.last_seq.load(Ordering::Acquire),
+            sink.generation.load(Ordering::Acquire),
+        ))
+    }
+
+    pub fn attached_session_seqs(&self) -> HashMap<String, u64> {
+        self.core
+            .sinks
+            .lock()
+            .iter()
+            .filter(|(_, s)| s.attached.load(Ordering::Acquire))
+            .map(|(sid, s)| (sid.clone(), s.last_seq.load(Ordering::Acquire)))
+            .collect()
+    }
+
     fwd! {
         pub fn is_connected(&self) -> bool => self.core.connected.load(Ordering::Relaxed);
+        pub fn is_standby_readonly(&self) -> bool => self.core.standby_readonly.load(Ordering::Acquire);
+        pub fn client_id(&self) -> u64 => self.daemon_info.lock().client_id;
         pub fn socket_path(&self) -> &Path => &self.socket_path;
-        pub fn status(&self) -> MuxDaemonStatus => { let mut st = self.daemon_info.lock().clone(); st.connected = self.is_connected(); st };
+        pub fn status(&self) -> MuxDaemonStatus => {
+            let mut st = self.daemon_info.lock().clone();
+            st.connected = self.is_connected();
+            st.standby_readonly = self.is_standby_readonly();
+            st
+        };
         pub fn supports_capability(&self, cap: &str) -> bool => self.daemon_info.lock().capabilities.iter().any(|c| c == cap);
-        pub fn resize(&self, session_id: &str, rows: u16, cols: u16) => self.send_ff(MuxRequest::Resize { session_id: session_id.into(), rows, cols });
-        pub fn set_palette(&self, session_id: &str, p: TerminalColorPalette) => self.send_ff(MuxRequest::SetPalette { session_id: session_id.into(), fg: p.fg, bg: p.bg, cursor: p.cursor });
-        pub fn kill_session(&self, session_id: &str) => { self.core.sinks.lock().remove(session_id); self.send_ff(MuxRequest::Kill { session_id: session_id.into() }); };
-        pub fn kill_session_sync(&self, session_id: &str) => { self.core.sinks.lock().remove(session_id); let _ = self.rpc(MuxRequest::Kill { session_id: session_id.into() }, Duration::from_secs(3)); };
+        pub fn resize(&self, session_id: &str, rows: u16, cols: u16) => {
+            ret!(self.is_standby_readonly());
+            self.send_ff(MuxRequest::Resize { session_id: session_id.into(), rows, cols });
+        };
+        pub fn set_palette(&self, session_id: &str, p: TerminalColorPalette) => {
+            ret!(self.is_standby_readonly());
+            self.send_ff(MuxRequest::SetPalette { session_id: session_id.into(), fg: p.fg, bg: p.bg, cursor: p.cursor });
+        };
+        pub fn kill_session(&self, session_id: &str) => {
+            ret!(self.is_standby_readonly());
+            self.core.sinks.lock().remove(session_id);
+            self.send_ff(MuxRequest::Kill { session_id: session_id.into() });
+        };
+        pub fn kill_session_sync(&self, session_id: &str) => {
+            ret!(self.is_standby_readonly());
+            self.core.sinks.lock().remove(session_id);
+            let _ = self.rpc(MuxRequest::Kill { session_id: session_id.into() }, Duration::from_secs(3));
+        };
         pub fn detach_session(&self, session_id: &str) => { self.core.sinks.lock().remove(session_id); self.send_ff(MuxRequest::DetachSession { session_id: session_id.into() }); };
         pub fn notify_client_detach(&self, reason: &str, grace_secs: u64) -> Result<()> => self.rpc(MuxRequest::ClientDetach { reason: reason.into(), grace_secs }, Duration::from_secs(3)).map(|_| ());
-        pub fn shutdown_if_idle(&self) => { let _ = self.rpc(MuxRequest::ShutdownIfIdle, Duration::from_secs(2)); };
+        pub fn shutdown_if_idle(&self) => {
+            ret!(self.is_standby_readonly());
+            let _ = self.rpc(MuxRequest::ShutdownIfIdle, Duration::from_secs(2));
+        };
         pub fn hot_exec_upgrade(&self, binary_path: &Path, expected_version: Option<&str>) -> Result<(u32, usize)> => self.hot_exec_upgrade_with_tx(binary_path, expected_version, None, None);
         pub fn hot_exec_upgrade_with_tx(&self, binary_path: &Path, expected_version: Option<&str>, tx_id: Option<&str>, expected_exec_generation: Option<u64>) -> Result<(u32, usize)> => rpc_expect(
             self.rpc(MuxRequest::HotExecUpgrade {
@@ -342,21 +451,100 @@ impl MuxClient {
         pub fn ping(&self) -> Result<(String, u32, usize, usize)> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { daemon_version, daemon_pid, live_sessions, total_sessions, .. } => Ok((daemon_version, daemon_pid, live_sessions, total_sessions)), other => Err(Box::new(other)) });
         pub fn ping_detailed(&self) -> Result<MuxPingDetails> => rpc_expect(self.rpc(MuxRequest::Ping, Duration::from_secs(3))?, "", |e| match e { MuxEvent::Pong { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id } => Ok(MuxPingDetails { protocol_version, daemon_version, daemon_pid, live_sessions, total_sessions, daemon_generation, daemon_build_id, exec_generation, last_tx_id }), other => Err(Box::new(other)) });
         pub fn list_sessions(&self) -> Result<Vec<MuxSessionSummary>> => rpc_expect(self.rpc(MuxRequest::ListSessions, Duration::from_secs(5))?, "", |e| match e { MuxEvent::SessionList { sessions } => Ok(sessions), other => Err(Box::new(other)) });
-        pub fn claim_input(&self, session_id: &str, timeout: Duration) -> Result<MuxClaimInputOutcome> => rpc_expect(self.rpc(MuxRequest::ClaimInput { session_id: session_id.into() }, timeout)?, "", |e| match e { MuxEvent::InputClaimed { owner_claimed, generation, seq, was_subscribed, .. } => Ok(MuxClaimInputOutcome { owner_claimed, stream_continuous: was_subscribed, generation, seq }), other => Err(Box::new(other)) });
-        /// Execute an idempotent, generation-fenced, full-write-confirmed PTY input op (R04).
-        pub fn write_input_op(&self, session_id: &str, op_id: &str, data: &[u8], expected_generation: Option<u64>, timeout: Duration) -> Result<MuxWriteOpOutcome> => rpc_expect(
-            self.rpc(MuxRequest::WriteInputOp {
-                session_id: session_id.into(),
-                op_id: op_id.into(),
-                data_b64: b64_encode(data),
-                expected_generation,
-            }, timeout)?,
-            "muxd write_input_op failed: ",
+        pub fn claim_input(&self, session_id: &str, timeout: Duration) -> Result<MuxClaimInputOutcome> => {
+            if self.is_standby_readonly() {
+                bail!("muxd claim_input forbidden on standby read-only client");
+            }
+            rpc_expect(self.rpc(MuxRequest::ClaimInput { session_id: session_id.into() }, timeout)?, "", |e| match e { MuxEvent::InputClaimed { owner_claimed, generation, seq, was_subscribed, .. } => Ok(MuxClaimInputOutcome { owner_claimed, stream_continuous: was_subscribed, generation, seq }), other => Err(Box::new(other)) })
+        };
+        pub fn transfer_owners(
+            &self,
+            tx_id: &str,
+            target_client_id: u64,
+            sessions: Vec<MuxOwnerTransferItem>,
+            allow_recovery_reclaim: bool,
+            timeout: Duration
+        ) -> Result<MuxTransferOutcome> => {
+            if self.is_standby_readonly() {
+                bail!("muxd transfer_owners forbidden on standby read-only client");
+            }
+            let out = rpc_expect(
+                self.rpc(
+                    MuxRequest::TransferOwners {
+                        tx_id: tx_id.into(),
+                        target_client_id,
+                        sessions,
+                        allow_recovery_reclaim,
+                    },
+                    timeout,
+                )?,
+                "muxd transfer_owners failed: ",
+                |e| match e {
+                    MuxEvent::OwnersTransferred {
+                        tx_id,
+                        target_client_id,
+                        sessions,
+                    } => Ok(MuxTransferOutcome {
+                        tx_id,
+                        target_client_id,
+                        sessions,
+                    }),
+                    other => Err(Box::new(other)),
+                },
+            )?;
+            if out.target_client_id == self.client_id() && self.client_id() != 0 {
+                self.promote_from_standby_readonly(&out.sessions);
+            }
+            Ok(out)
+        };
+        pub fn query_transfer(
+            &self,
+            tx_id: &str,
+            session_ids: Vec<String>,
+            timeout: Duration
+        ) -> Result<MuxTransferQueryOutcome> => rpc_expect(
+            self.rpc(
+                MuxRequest::QueryTransfer {
+                    tx_id: tx_id.into(),
+                    session_ids,
+                },
+                timeout,
+            )?,
+            "muxd query_transfer failed: ",
             |e| match e {
-                MuxEvent::WriteInputAck { accepted, deduplicated, bytes_written, generation, .. } => Ok(MuxWriteOpOutcome { accepted, deduplicated, bytes_written, generation }),
+                MuxEvent::TransferStatus {
+                    tx_id,
+                    committed,
+                    target_client_id,
+                    sessions,
+                } => Ok(MuxTransferQueryOutcome {
+                    tx_id,
+                    committed,
+                    target_client_id,
+                    sessions,
+                }),
                 other => Err(Box::new(other)),
             },
         );
+        /// Execute an idempotent, generation-fenced, full-write-confirmed PTY input op (R04).
+        pub fn write_input_op(&self, session_id: &str, op_id: &str, data: &[u8], expected_generation: Option<u64>, timeout: Duration) -> Result<MuxWriteOpOutcome> => {
+            if self.is_standby_readonly() {
+                bail!("muxd write_input_op forbidden on standby read-only client");
+            }
+            rpc_expect(
+                self.rpc(MuxRequest::WriteInputOp {
+                    session_id: session_id.into(),
+                    op_id: op_id.into(),
+                    data_b64: b64_encode(data),
+                    expected_generation,
+                }, timeout)?,
+                "muxd write_input_op failed: ",
+                |e| match e {
+                    MuxEvent::WriteInputAck { accepted, deduplicated, bytes_written, generation, .. } => Ok(MuxWriteOpOutcome { accepted, deduplicated, bytes_written, generation }),
+                    other => Err(Box::new(other)),
+                },
+            )
+        };
         /// Query whether a previously dispatched `op_id` was durably written to the PTY (R04).
         pub fn query_write_op(&self, session_id: &str, op_id: &str, timeout: Duration) -> Result<Option<usize>> => rpc_expect(
             self.rpc(MuxRequest::QueryWriteOp {
@@ -392,6 +580,9 @@ impl MuxClient {
         };
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn spawn_and_attach(&self, sid: &str, prog: &str, args: &[String], cwd: &Path, envs: &[(String, String)], rows: u16, cols: u16, hist: Option<&[u8]>, div: Option<&str>, sb_only: bool, sink: Arc<MuxSessionSink>) -> Result<(i32, u16, u16)> => {
+            if self.is_standby_readonly() {
+                bail!("muxd spawn forbidden on standby read-only client");
+            }
             self.core.sinks.lock().insert(sid.into(), sink);
             let mut rb = defer(|| { self.core.sinks.lock().remove(sid); });
             let req = MuxRequest::Spawn { session_id: sid.into(), program: prog.into(), args: args.to_vec(), cwd: cwd.to_string_lossy().into(), envs: envs.to_vec(), rows, cols, initial_history_b64: hist.map(b64_encode), divider_label: div.map(str::to_string), seed_to_scrollback_only: sb_only };
@@ -400,14 +591,24 @@ impl MuxClient {
             Ok(out)
         };
         pub(crate) fn attach_existing_with_timeout(&self, sid: &str, claim_input: bool, prefer_checkpoint: bool, sink: Arc<MuxSessionSink>, timeout: Duration) -> Result<MuxAttachResult> => {
+            let strict_ro = self.is_standby_readonly() || sink.strict_readonly.load(Ordering::Acquire);
+            self.attach_existing_with_mode_timeout(sid, claim_input && !strict_ro, prefer_checkpoint, strict_ro, sink, timeout)
+        };
+        pub(crate) fn attach_existing_strict_readonly(&self, sid: &str, prefer_checkpoint: bool, sink: Arc<MuxSessionSink>, timeout: Duration) -> Result<MuxAttachResult> => {
+            sink.strict_readonly.store(true, Ordering::Release);
+            self.attach_existing_with_mode_timeout(sid, false, prefer_checkpoint, true, sink, timeout)
+        };
+        pub(crate) fn attach_existing_with_mode_timeout(&self, sid: &str, claim_input: bool, prefer_checkpoint: bool, strict_readonly: bool, sink: Arc<MuxSessionSink>, timeout: Duration) -> Result<MuxAttachResult> => {
+            let effective_ro = strict_readonly || self.is_standby_readonly();
+            sink.strict_readonly.store(effective_ro, Ordering::Release);
             let prev = self.core.sinks.lock().insert(sid.into(), sink);
             let mut rb = defer(|| { let mut m = self.core.sinks.lock(); if let Some(old) = prev { m.insert(sid.into(), old); } else { m.remove(sid); } });
-            let out = rpc_expect(self.rpc(MuxRequest::Attach { session_id: sid.into(), claim_input, prefer_checkpoint }, timeout)?, "muxd attach failed: ", ev_to_attach_res)?;
+            let out = rpc_expect(self.rpc(MuxRequest::Attach { session_id: sid.into(), claim_input: claim_input && !effective_ro, prefer_checkpoint, strict_readonly: effective_ro }, timeout)?, "muxd attach failed: ", ev_to_attach_res)?;
             rb.disarm();
             Ok(out)
         };
         pub fn write_input(&self, session_id: &str, data: &[u8]) => {
-            ret!(data.is_empty() || !self.is_connected());
+            ret!(data.is_empty() || !self.is_connected() || self.is_standby_readonly());
             let (lock, cv) = &self.core.outbound;
             let mut q = lock.lock();
             ret!(q.closed || !self.is_connected());
@@ -469,11 +670,18 @@ fn apply_applier_item(core: &MuxCore, item: ApplierItem, fallback_req: Option<u6
             let Some(sink) = core.sink(sid) else {
                 return;
             };
+            if !sink.attached.load(Ordering::Acquire) {
+                return;
+            }
             let prev = sink.last_seq.load(Ordering::Acquire);
             if seq > prev {
-                when!(seq > prev + 1 => sink.needs_resync.store(true, Ordering::Release));
-                sink.last_seq.store(seq, Ordering::Release);
-                apply_output_bytes(&sink, b);
+                if seq > prev + 1 {
+                    sink.needs_resync.store(true, Ordering::Release);
+                    sink.shared.wake();
+                } else {
+                    sink.last_seq.store(seq, Ordering::Release);
+                    apply_output_bytes(&sink, b);
+                }
             }
         }
         ApplierItem::AttachedBin(buf) => match decode_binary_attached_frame(&buf) {
@@ -578,7 +786,8 @@ fn reader_loop(read_stream: UnixStream, core: Arc<MuxCore>) {
                             | MuxEvent::InputClaimed { .. }
                             | MuxEvent::ResyncRequired { .. }
                             | MuxEvent::Exited { .. }
-                    );
+                    ) || (env.req_id.is_none()
+                        && matches!(env.event, MuxEvent::OwnersTransferred { .. }));
                     if q {
                         Some(ApplierItem::SessionEvent(Box::new(env)))
                     } else {
@@ -601,7 +810,7 @@ mod tests {
     fwd! { fn
         fn send_ev(w: &mut UnixStream, req_id: Option<u64>, event: MuxEvent) => { let raw = serde_json::to_vec(&MuxEventEnvelope { req_id, event }).unwrap(); write_frame_no_flush(w, FRAME_TAG_EVENT_JSON, &raw).unwrap(); let _ = w.flush(); };
         fn read_req(r: &mut UnixStream) -> Option<MuxRequestEnvelope> => { let mut b = Vec::new(); (read_frame_into(r, &mut b).ok()?? == FRAME_TAG_REQUEST_JSON).then(|| serde_json::from_slice(&b).ok()).flatten() };
-        fn welcome(pv: u32, pid: u32, bid: &str, caps: &[&str]) -> MuxEvent => MuxEvent::Welcome { protocol_version: pv, daemon_version: "0.1.0".into(), daemon_pid: pid, exec_generation: 0, sessions: vec![], daemon_generation: String::new(), daemon_build_id: bid.into(), capabilities: caps.iter().map(|s| (*s).into()).collect(), last_tx_id: None };
+        fn welcome(pv: u32, pid: u32, bid: &str, caps: &[&str]) -> MuxEvent => MuxEvent::Welcome { protocol_version: pv, daemon_version: "0.1.0".into(), daemon_pid: pid, exec_generation: 0, sessions: vec![], daemon_generation: String::new(), daemon_build_id: bid.into(), capabilities: caps.iter().map(|s| (*s).into()).collect(), last_tx_id: None, client_id: 1 };
         fn mk_att(sid: String, cp: GridCheckpoint) -> MuxEvent => MuxEvent::Attached { session_id: sid, child_pid: 11, rows: 10, cols: 40, cwd: "/tmp".into(), title: "T2".into(), exited: false, exit_code: 0, seed_history_b64: None, seed_divider: None, seed_scrollback_only: false, replay_b64: String::new(), used_raw_only: false, modes: None, generation: 1, seq: 2, owner_claimed: false, checkpoint: Some(Box::new(cp)), used_binary_checkpoint: false };
         fn mk_claim(sid: String) -> MuxEvent => MuxEvent::InputClaimed { session_id: sid, owner_claimed: true, generation: 1, seq: 5, was_subscribed: true, rows: 10, cols: 40 };
         fn mk_resync(sid: &str) -> MuxEvent => MuxEvent::ResyncRequired { session_id: sid.into(), current_seq: 9, reason: "overflow".into() };

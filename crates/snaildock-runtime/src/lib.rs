@@ -36,9 +36,10 @@ pub use orchestration::{
     evaluate_spawn_guards_with_live_sessions,
     evaluate_spawn_guards_with_live_sessions_and_inflight, flush_ctl_identity_writes,
     push_board_entry, record_pr_review_comment, start_ctl_ipc_server,
-    step_occupies_live_concurrency_slot, upsert_local_pr, validate_finish_orchestration,
-    visible_runs_for_caller, CtlIdentityRegistry, CtlRole, IncomingCtlEnvelope, IpcServerHandle,
-    OrchestrationWaitHub, PendingPlanApproval, TrustedCtlCaller, TrustedCtlIdentity,
+    start_ctl_ipc_server_with_listener, step_occupies_live_concurrency_slot, upsert_local_pr,
+    validate_finish_orchestration, visible_runs_for_caller, CtlIdentityRegistry, CtlRole,
+    IncomingCtlEnvelope, IpcServerHandle, OrchestrationWaitHub, PendingPlanApproval,
+    TrustedCtlCaller, TrustedCtlIdentity,
 };
 pub use pty_signals::{
     detect_pty_active_bg_task_count, detect_pty_active_subagent_count,
@@ -95,13 +96,17 @@ use snaildock_platform::{
 };
 use snaildock_storage::{SnailDockStorage, PersistedSessionRecord};
 use parking_lot::Mutex;
-use snaildock_terminal::{MuxClient, MuxDaemonStatus, MuxSessionSummary, PtyTerminal};
+use snaildock_terminal::{
+    MuxClient, MuxDaemonStatus, MuxOwnerTransferItem, MuxSessionSummary, MuxTransferredSession,
+    PtyTerminal,
+};
 use uuid::Uuid;
 
 use crate::ctl_runtime::CompletedCtlBgOp;
 use crate::git_files::{
     parse_parent_info_from_handoff_doc, prepare_shell_integration_dir, remove_git_window_activity,
-    start_background_telemetry_worker, start_hook_socket_server, trigger_background_usage_scan,
+    start_background_telemetry_worker, start_hook_socket_server,
+    start_hook_socket_server_with_listener, trigger_background_usage_scan,
     update_git_window_activity,
 };
 use crate::handoff::HandoffBgEvent;
@@ -199,6 +204,154 @@ static GLOBAL_RUNTIME_HUB: OnceLock<Mutex<GlobalRuntimeState>> = OnceLock::new()
 static HUB_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static HISTORY_FLUSH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static MUX_ROTATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static STANDBY_RELAY_MODE: AtomicBool = AtomicBool::new(false);
+static HANDED_OFF_SKIP_QUIT_SAVE: AtomicBool = AtomicBool::new(false);
+static TELEMETRY_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+const HOOK_DEDUP_LEDGER_CAP: usize = 4096;
+
+#[derive(Default)]
+struct HookDedupLedger {
+    loaded_dir: Option<PathBuf>,
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+static HOOK_DEDUP_LEDGER: OnceLock<Mutex<HookDedupLedger>> = OnceLock::new();
+
+fn hook_dedup_ledger() -> &'static Mutex<HookDedupLedger> {
+    HOOK_DEDUP_LEDGER.get_or_init(Default::default)
+}
+
+fn hook_dedup_persist_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("hooks/consumed_event_ids.json")
+}
+
+fn ensure_hook_dedup_loaded(g: &mut HookDedupLedger, data_dir: &Path) {
+    if g.loaded_dir.as_deref() == Some(data_dir) {
+        return;
+    }
+    g.loaded_dir = Some(data_dir.to_path_buf());
+    g.order.clear();
+    g.seen.clear();
+    let p = hook_dedup_persist_path(data_dir);
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+            for id in ids {
+                if !id.is_empty() && g.seen.insert(id.clone()) {
+                    g.order.push_back(id);
+                }
+            }
+            while g.order.len() > HOOK_DEDUP_LEDGER_CAP {
+                if let Some(old) = g.order.pop_front() {
+                    g.seen.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+fn persist_hook_dedup_locked(g: &HookDedupLedger, data_dir: &Path) {
+    if snaildock_storage::is_storage_standby_readonly() {
+        return;
+    }
+    let p = hook_dedup_persist_path(data_dir);
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let vec: Vec<&String> = g.order.iter().collect();
+    if let Ok(bytes) = serde_json::to_vec(&vec) {
+        let _ = snaildock_sys::write_atomic_durable(&p, &bytes);
+    }
+}
+
+pub(crate) fn accept_deduped_hook_event_id(event_id: &str, data_dir: &Path) -> bool {
+    let trimmed = event_id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut g = hook_dedup_ledger().lock();
+    ensure_hook_dedup_loaded(&mut g, data_dir);
+    if !g.seen.insert(trimmed.to_string()) {
+        return false;
+    }
+    g.order.push_back(trimmed.to_string());
+    while g.order.len() > HOOK_DEDUP_LEDGER_CAP {
+        if let Some(old) = g.order.pop_front() {
+            g.seen.remove(&old);
+        }
+    }
+    persist_hook_dedup_locked(&g, data_dir);
+    true
+}
+
+pub fn export_consumed_hook_event_ids(data_dir: &Path) -> Vec<String> {
+    let mut g = hook_dedup_ledger().lock();
+    ensure_hook_dedup_loaded(&mut g, data_dir);
+    g.order.iter().cloned().collect()
+}
+
+pub fn import_consumed_hook_event_ids(data_dir: &Path, ids: Vec<String>) {
+    let mut g = hook_dedup_ledger().lock();
+    ensure_hook_dedup_loaded(&mut g, data_dir);
+    for id in ids {
+        let t = id.trim();
+        if !t.is_empty() && g.seen.insert(t.to_string()) {
+            g.order.push_back(t.to_string());
+        }
+    }
+    while g.order.len() > HOOK_DEDUP_LEDGER_CAP {
+        if let Some(old) = g.order.pop_front() {
+            g.seen.remove(&old);
+        }
+    }
+    persist_hook_dedup_locked(&g, data_dir);
+}
+
+/// Enable or disable Standby Relay Mode for Candidate App B before initializing GPUI/runtime.
+/// While active, App B opens storage strictly read-only, skips socket binds / scans / spawns,
+/// and attaches to `muxd` in strict read-only mode.
+pub fn set_standby_relay_mode(standby: bool) {
+    STANDBY_RELAY_MODE.store(standby, Ordering::SeqCst);
+    snaildock_storage::set_storage_standby_readonly(standby);
+    snaildock_platform::set_media_server_standby_deferred(standby);
+}
+
+pub fn is_standby_relay_mode() -> bool {
+    STANDBY_RELAY_MODE.load(Ordering::Acquire)
+}
+
+/// Mark Old App A as handed off so its shutdown/Drop paths never overwrite New App B's disk state.
+pub fn mark_runtime_handed_off_skip_quit_save() {
+    HANDED_OFF_SKIP_QUIT_SAVE.store(true, Ordering::SeqCst);
+    snaildock_storage::set_storage_standby_readonly(true);
+}
+
+pub fn is_runtime_handed_off_skip_quit_save() -> bool {
+    HANDED_OFF_SKIP_QUIT_SAVE.load(Ordering::Acquire)
+}
+
+/// Exported listener FDs, owned `muxd` session generations, media grants, and hook dedup state
+/// captured when Old App A enters `Quiescing` for `A -> B` single-writer handoff.
+#[derive(Debug, Default)]
+pub struct RuntimeQuiesceExport {
+    pub mux_client_id: u64,
+    pub owned_mux_sessions: Vec<MuxOwnerTransferItem>,
+    pub hook_listener_fd: Option<std::os::unix::io::RawFd>,
+    pub ctl_listener_fd: Option<std::os::unix::io::RawFd>,
+    pub media_handoff: Option<(
+        std::os::unix::io::RawFd,
+        u16,
+        String,
+        Vec<snaildock_domain::SerializedMediaGrant>,
+    )>,
+    pub consumed_hook_event_ids: Vec<String>,
+}
 
 fn hub_init_lock() -> &'static Mutex<()> {
     HUB_INIT_LOCK.get_or_init(|| Mutex::new(()))
@@ -513,7 +666,25 @@ fn connect_or_spawn_mux_client(allow_idle_rotate: bool) -> Option<Arc<MuxClient>
     Some(c)
 }
 
+fn connect_standby_readonly_mux_client() -> Option<Arc<MuxClient>> {
+    if is_mux_disabled() {
+        return None;
+    }
+    let sock = snaildock_platform::mux_socket_path();
+    if !sock.exists() {
+        return None;
+    }
+    let cur = env!("CARGO_PKG_VERSION");
+    MuxClient::connect_standby_readonly(&sock, cur).ok()
+}
+
 pub fn flush_all_sessions_to_disk() {
+    if is_standby_relay_mode()
+        || is_runtime_handed_off_skip_quit_save()
+        || snaildock_storage::is_storage_standby_readonly()
+    {
+        return;
+    }
     let (storage, ws, ptys) = {
         let h = runtime_hub().lock();
         let Some(st) = h.resources.as_ref().map(|r| Arc::clone(&r.storage)) else {
@@ -571,6 +742,442 @@ pub fn shutdown_all_sessions_and_muxd() {
     if let Some(cored) = active_cored_client() {
         let _ = cored.shutdown();
     }
+}
+
+/// Snapshot the running runtime's `muxd` `client_id` and per-session output sequence numbers
+/// (used by Standby App B to report `StandbyReady` and verify terminal stream catch-up).
+pub fn current_mux_client_id_and_seqs() -> Option<(u64, HashMap<String, u64>)> {
+    let client = runtime_hub().lock().mux_client.clone()?;
+    if !client.is_connected() {
+        return None;
+    }
+    Some((client.client_id(), client.attached_session_seqs()))
+}
+
+/// Snapshot `(mux_client_id, Vec<MuxOwnerTransferItem>, HashMap<String, u64>)` for all live `muxd`
+/// sessions ACTUALLY OWNED by Old App A (`ms.owner_client_id == Some(cid)`), strictly obeying
+/// `docs/architecture.md` ("切换时只转移 A 实际拥有的会话，保留其他只读连接").
+pub fn snapshot_active_mux_owned_sessions() -> (u64, Vec<MuxOwnerTransferItem>, HashMap<String, u64>) {
+    let (client, sessions) = {
+        let h = runtime_hub().lock();
+        (h.mux_client.clone(), h.sessions.clone())
+    };
+    let Some(c) = client.filter(|c| c.is_connected()) else {
+        return (0, Vec::new(), HashMap::new());
+    };
+    let cid = c.client_id();
+    let mut seqs = c.attached_session_seqs();
+    let mut items = Vec::new();
+    if cid > 0 {
+        if let Ok(live_list) = c.list_sessions() {
+            for ms in live_list {
+                if !ms.exited && ms.owner_client_id == Some(cid) {
+                    seqs.entry(ms.session_id.clone()).or_insert(ms.seq);
+                    items.push(MuxOwnerTransferItem {
+                        session_id: ms.session_id,
+                        expected_generation: ms.generation.max(1),
+                    });
+                }
+            }
+        } else {
+            for s in &sessions {
+                if let Some(pty) = s.live_pty().filter(|p| p.is_mux_backed() && !p.is_exited()) {
+                    let gen = pty.mux_generation();
+                    if gen > 0 {
+                        items.push(MuxOwnerTransferItem {
+                            session_id: s.id.clone(),
+                            expected_generation: gen,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    items.dedup_by(|a, b| a.session_id == b.session_id);
+    (cid, items, seqs)
+}
+
+/// Quiesce Old App A's business request entrypoints, wake parked CTL waiters with `handoff_retry`,
+/// drain in-flight short IPC requests, flush storage, fence Old App A read-only, and export
+/// listener FDs + owned `muxd` session generations + media grants + hook dedup IDs.
+pub fn quiesce_and_export_runtime_handoff(drain_timeout: Duration) -> RuntimeQuiesceExport {
+    let (storage, wait_hub, hook_ipc, ctl_ipc) = {
+        let h = runtime_hub().lock();
+        (
+            h.resources.as_ref().map(|r| Arc::clone(&r.storage)),
+            h.resources
+                .as_ref()
+                .map(|r| Arc::clone(&r.orchestration_wait_hub)),
+            h._hook_ipc_handle.clone(),
+            h._ctl_ipc_handle.clone(),
+        )
+    };
+    if let Some(ref wh) = wait_hub {
+        wh.set_handoff_draining(true);
+    }
+    if let Some(ref h) = hook_ipc {
+        h.pause_accept();
+    }
+    if let Some(ref c) = ctl_ipc {
+        c.pause_accept();
+    }
+    let media_handoff = snaildock_platform::LocalMediaServer::pause_and_export_handoff();
+    let dl = Instant::now() + drain_timeout;
+    if let Some(ref h) = hook_ipc {
+        let _ = h.wait_in_flight_drain(dl.saturating_duration_since(Instant::now()));
+    }
+    if let Some(ref c) = ctl_ipc {
+        let _ = c.wait_in_flight_drain(dl.saturating_duration_since(Instant::now()));
+    }
+    flush_all_sessions_to_disk();
+    snaildock_storage::set_storage_standby_readonly(true);
+    let (mux_client_id, owned_mux_sessions, _) = snapshot_active_mux_owned_sessions();
+    let consumed_hook_event_ids = storage
+        .as_ref()
+        .map(|s| export_consumed_hook_event_ids(s.data_dir()))
+        .unwrap_or_default();
+    RuntimeQuiesceExport {
+        mux_client_id,
+        owned_mux_sessions,
+        hook_listener_fd: hook_ipc
+            .as_ref()
+            .map(IpcServerHandle::listener_raw_fd)
+            .filter(|&fd| fd >= 0),
+        ctl_listener_fd: ctl_ipc
+            .as_ref()
+            .map(IpcServerHandle::listener_raw_fd)
+            .filter(|&fd| fd >= 0),
+        media_handoff,
+        consumed_hook_event_ids,
+    }
+}
+
+/// Immediately unfreeze Old App A if handoff is aborted or exceeds freeze budget before `Committed`.
+pub fn abort_quiesce_and_resume_runtime() {
+    HANDED_OFF_SKIP_QUIT_SAVE.store(false, Ordering::SeqCst);
+    snaildock_storage::set_storage_standby_readonly(false);
+    let (wait_hub, hook_ipc, ctl_ipc) = {
+        let h = runtime_hub().lock();
+        (
+            h.resources
+                .as_ref()
+                .map(|r| Arc::clone(&r.orchestration_wait_hub)),
+            h._hook_ipc_handle.clone(),
+            h._ctl_ipc_handle.clone(),
+        )
+    };
+    if let Some(wh) = wait_hub {
+        wh.set_handoff_draining(false);
+    }
+    if let Some(h) = hook_ipc {
+        h.resume_accept();
+    }
+    if let Some(c) = ctl_ipc {
+        c.resume_accept();
+    }
+    snaildock_platform::LocalMediaServer::resume_after_aborted_handoff();
+}
+
+/// Atomically transfer `muxd` write ownership from Old App A to Standby App B (`target_client_id`).
+pub fn transfer_mux_owners_from_active(
+    tx_id: &str,
+    target_client_id: u64,
+    sessions: &[MuxOwnerTransferItem],
+    timeout: Duration,
+) -> Result<Vec<MuxTransferredSession>> {
+    if sessions.is_empty() || target_client_id == 0 {
+        return Ok(Vec::new());
+    }
+    let client = runtime_hub()
+        .lock()
+        .mux_client
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("active runtime has no muxd connection"))?;
+    let res = client.transfer_owners(tx_id, target_client_id, sessions.to_vec(), false, timeout)?;
+    Ok(res.sessions)
+}
+
+/// Authorized recovery reclaim on Old App A if `muxd` ownership was transferred to Candidate App B
+/// (`transferred`), B crashed BEFORE `Committed`, and B's connection is confirmed gone.
+pub fn reclaim_mux_owners_after_candidate_crash(
+    tx_id: &str,
+    transferred: &[MuxTransferredSession],
+    timeout: Duration,
+) -> Result<()> {
+    if transferred.is_empty() {
+        return Ok(());
+    }
+    let client = runtime_hub()
+        .lock()
+        .mux_client
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("active runtime has no muxd connection for reclaim"))?;
+    let my_cid = client.client_id();
+    let items: Vec<MuxOwnerTransferItem> = transferred
+        .iter()
+        .filter(|t| !t.exited)
+        .map(|t| MuxOwnerTransferItem {
+            session_id: t.session_id.clone(),
+            expected_generation: t.generation,
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let reclaim_tx = format!("{tx_id}:recovery-reclaim");
+    let dl = Instant::now() + Duration::from_millis(300);
+    loop {
+        match client.transfer_owners(&reclaim_tx, my_cid, items.clone(), true, timeout) {
+            Ok(res) => {
+                client.promote_from_standby_readonly(&res.sessions);
+                return Ok(());
+            }
+            Err(e) if Instant::now() < dl => {
+                std::thread::sleep(Duration::from_millis(10));
+                let _ = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Stop Old App A's socket acceptors after `Committed` WITHOUT unlinking bound socket files.
+pub fn finalize_old_runtime_after_commit() {
+    mark_runtime_handed_off_skip_quit_save();
+    let (hook_ipc, ctl_ipc) = {
+        let mut h = runtime_hub().lock();
+        (h._hook_ipc_handle.take(), h._ctl_ipc_handle.take())
+    };
+    if let Some(h) = hook_ipc {
+        h.stop_without_unlinking();
+    }
+    if let Some(c) = ctl_ipc {
+        c.stop_without_unlinking();
+    }
+    snaildock_platform::LocalMediaServer::shutdown_global();
+}
+
+/// Promote Standby App B's runtime to the sole active writer after acquiring `.instance.lock` +
+/// `engine.lock` and recording durable `Committed`:
+/// - Unfences SQLite/JSON storage to read-write
+/// - Reloads final quiesced workspace/settings/worktree/orchestration/CTL identity state from A
+/// - Promotes `MuxClient` & syncs live terminal dimensions
+/// - Adopts `SCM_RIGHTS` listener FDs (`hook.sock`, `ctl.sock`, `LocalMediaServer`) & drains offline hooks
+/// - Starts shell integration, usage index scan, and background telemetry worker
+pub fn promote_standby_runtime_to_active(
+    transferred_sessions: &[MuxTransferredSession],
+    adopted_hook_listener: Option<std::os::unix::net::UnixListener>,
+    adopted_ctl_listener: Option<std::os::unix::net::UnixListener>,
+    adopted_media: Option<(
+        std::net::TcpListener,
+        String,
+        Vec<snaildock_domain::SerializedMediaGrant>,
+    )>,
+    consumed_hook_ids: Vec<String>,
+) -> Result<()> {
+    set_standby_relay_mode(false);
+    HANDED_OFF_SKIP_QUIT_SAVE.store(false, Ordering::SeqCst);
+
+    let (storage, hooks_q, ctl_q, wait_hub, ids, syncing, bg_in, bg_out, wake_tx) = {
+        let h = runtime_hub().lock();
+        let res = h
+            .resources
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("standby runtime hub is not initialized"))?;
+        let tx = h
+            .window_wakers
+            .first()
+            .map(|(_, tx)| tx.clone())
+            .unwrap_or_else(|| async_channel::bounded::<()>(1).0);
+        (
+            Arc::clone(&res.storage),
+            Arc::clone(&res.incoming_hooks),
+            Arc::clone(&res.incoming_ctl),
+            Arc::clone(&res.orchestration_wait_hub),
+            res.ctl_identities.clone(),
+            Arc::clone(&res.usage_syncing),
+            Arc::clone(&h.bg_input),
+            Arc::clone(&h.bg_output),
+            tx,
+        )
+    };
+
+    storage.promote_to_active_writer()?;
+    import_consumed_hook_event_ids(storage.data_dir(), consumed_hook_ids);
+    ids.reload_from_disk();
+
+    let fresh_settings = storage.load_settings();
+    let fresh_worktrees = storage.load_session_worktrees();
+    let fresh_trusted_wt = storage.load_trusted_worktree_configs();
+    let (fresh_orch, _) = storage.load_orchestration_runs_checked();
+    let shared_orch = Arc::new(fresh_orch);
+    wait_hub.publish_shared(Arc::clone(&shared_orch));
+
+    // Drain any offline hooks queued during the brief cutover window in strict FIFO order.
+    if let Ok(offline_hooks) = snaildock_sys::drain_offline_hook_envelopes(&hook_socket_path()) {
+        if !offline_hooks.is_empty() {
+            let mut g = hooks_q.lock();
+            let mut combined = offline_hooks;
+            combined.append(&mut *g);
+            *g = combined;
+        }
+    }
+
+    let hook_sock = hook_socket_path();
+    let hook_handle = match adopted_hook_listener {
+        Some(listener) => {
+            start_hook_socket_server_with_listener(listener, &hook_sock, false, Arc::clone(&hooks_q))
+                .ok()
+        }
+        None => start_hook_socket_server(&hook_sock, Arc::clone(&hooks_q)).ok(),
+    };
+
+    let ctl_sock = snaildock_platform::ctl_socket_path();
+    let ctl_handle = match adopted_ctl_listener {
+        Some(listener) => start_ctl_ipc_server_with_listener(
+            listener,
+            ctl_sock,
+            false,
+            Arc::clone(&ctl_q),
+            Arc::clone(&wait_hub),
+            ids.clone(),
+            wake_tx.clone(),
+        )
+        .ok(),
+        None => start_ctl_ipc_server(
+            ctl_sock,
+            Arc::clone(&ctl_q),
+            Arc::clone(&wait_hub),
+            ids.clone(),
+            wake_tx.clone(),
+        )
+        .ok(),
+    };
+
+    if let Some((tcp_listener, secret_token, grants)) = adopted_media {
+        let _ = snaildock_platform::LocalMediaServer::adopt_handed_off_server(
+            tcp_listener,
+            secret_token,
+            grants,
+            false,
+        );
+    } else {
+        snaildock_platform::set_media_server_standby_deferred(false);
+    }
+
+    let (zdir, brc) = prepare_shell_integration_dir(storage.data_dir())
+        .map_or((None, None), |(z, b)| (Some(z), Some(b)));
+
+    let fresh_ws = storage.load_workspace_state();
+    let wakers = {
+        let mut h = runtime_hub().lock();
+        if h.mux_client.is_none() {
+            h.mux_client = connect_or_spawn_mux_client(false);
+        }
+        if let Some(ref mux) = h.mux_client {
+            mux.promote_from_standby_readonly(transferred_sessions);
+        }
+        // Merge any new projects/sessions created on Old App A while Standby App B was warming up.
+        for p in &fresh_ws.projects {
+            if is_dir_str(p) && !h.projects.iter().any(|ep| &ep.path == p) {
+                h.projects.push(ProjectEntry {
+                    path: p.clone(),
+                    name: short_dir_name(p, false),
+                    pinned: fresh_settings.pinned_projects.contains(p),
+                    collapsed: fresh_settings.collapsed_projects.contains(p),
+                    git_branch: None,
+                    git_dirty_count: 0,
+                    git_added_lines: 0,
+                    git_deleted_lines: 0,
+                });
+            }
+        }
+        let mux_clone = h.mux_client.clone();
+        for rec in &fresh_ws.sessions {
+            if !h.sessions.iter().any(|s| s.id == rec.id) && is_dir_str(&rec.project_path) {
+                let surf = format!(
+                    "surf_{}",
+                    rec.id
+                        .trim_start_matches("sess_")
+                        .chars()
+                        .take(12)
+                        .collect::<String>()
+                );
+                let mut s = ManagedSession::new_skeleton(
+                    rec.id.clone(),
+                    surf,
+                    rec.project_path.clone(),
+                    rec.agent_kind,
+                    rec.title.clone(),
+                    rec.model.clone(),
+                    rec.created_at,
+                    rec.updated_at,
+                );
+                s.apply_persisted_metadata(rec.clone());
+                s.runtime_phase = SessionLifecyclePhase::Dormant;
+                if let Some(ref c) = mux_clone {
+                    if transferred_sessions
+                        .iter()
+                        .any(|t| t.session_id == rec.id && !t.exited)
+                    {
+                        if let Ok(pty) = PtyTerminal::attach_via_mux_with_options(
+                            Arc::clone(c),
+                            &rec.id,
+                            true,
+                            false,
+                            Some(wake_tx.clone()),
+                        ) {
+                            c.promote_from_standby_readonly(transferred_sessions);
+                            s.pty = Some(pty);
+                            s.runtime_phase = SessionLifecyclePhase::Running;
+                            s.state = SessionState::Ready;
+                        }
+                    }
+                }
+                h.sessions.push(s);
+            }
+        }
+        // Sync owner terminal dimensions to muxd now that B holds write ownership.
+        for s in &h.sessions {
+            if let Some(pty) = s.live_pty().filter(|p| p.is_mux_backed() && !p.is_exited()) {
+                pty.sync_owner_dimensions_to_mux();
+            }
+        }
+        h.settings = fresh_settings.clone();
+        h.worktree_store = fresh_worktrees;
+        h.trusted_worktree_configs = fresh_trusted_wt;
+        h.orchestration_store = shared_orch;
+        h.shell_zdotdir = zdir;
+        h.shell_bashrc = brc;
+        if let Some(hh) = hook_handle {
+            h._hook_ipc_handle = Some(hh);
+        }
+        if let Some(ch) = ctl_handle {
+            h._ctl_ipc_handle = Some(ch);
+        }
+        h.settings_rev = h.settings_rev.wrapping_add(1);
+        h.workspace_rev = h.workspace_rev.wrapping_add(1);
+        h.worktree_rev = h.worktree_rev.wrapping_add(1);
+        h.orchestration_rev = h.orchestration_rev.wrapping_add(1);
+        h.revision = h.revision.wrapping_add(1);
+        h.window_wakers.clone()
+    };
+
+    if !syncing.swap(true, Ordering::SeqCst) {
+        trigger_background_usage_scan(
+            Arc::clone(&storage),
+            fresh_settings.agent_accounts,
+            fresh_settings.extra_usage_roots,
+            syncing,
+        );
+    }
+    if !TELEMETRY_WORKER_STARTED.swap(true, Ordering::AcqRel) {
+        start_background_telemetry_worker(bg_in, bg_out);
+    }
+    broadcast_hub_wake(&wakers, None);
+    let _ = wake_tx.try_send(());
+    Ok(())
 }
 
 pub struct SnailDockCoordinator {
@@ -654,7 +1261,11 @@ impl SnailDockCoordinator {
     }
     fn attach_mux(&self, c: Arc<MuxClient>, sid: &str) -> Result<Arc<PtyTerminal>> {
         let w = Some(self.ui_wake_tx.clone());
-        PtyTerminal::attach_via_mux_with_options(c, sid, true, true, w)
+        if c.is_standby_readonly() || is_standby_relay_mode() {
+            PtyTerminal::attach_via_mux_strict_readonly(c, sid, true, w)
+        } else {
+            PtyTerminal::attach_via_mux_with_options(c, sid, true, true, w)
+        }
     }
     fn bind_reattached_pty(s: &mut ManagedSession, pty: Arc<PtyTerminal>, cwd: &str) {
         s.pty = Some(pty);
@@ -858,6 +1469,7 @@ impl SnailDockCoordinator {
         {
             return Ok(coord);
         }
+        let standby = is_standby_relay_mode();
         let st = Arc::new(SnailDockStorage::open_default()?);
         let settings = st.load_settings();
         let (hooks, ctl) = (
@@ -868,20 +1480,34 @@ impl SnailDockCoordinator {
         let wait_hub = Arc::new(OrchestrationWaitHub::new(orch_init.clone()));
         let ids = CtlIdentityRegistry::load_or_new(st.data_dir().join("ctl_identities.json"));
         let use_cored = active_cored_client().is_some();
-        let hook_ipc = if use_cored {
+        let hook_ipc = if use_cored || standby {
             None
         } else {
+            if let Ok(offline_hooks) = snaildock_sys::drain_offline_hook_envelopes(&hook_socket_path())
+            {
+                if !offline_hooks.is_empty() {
+                    hooks.lock().extend(offline_hooks);
+                }
+            }
             start_hook_socket_server(&hook_socket_path(), Arc::clone(&hooks)).ok()
         };
-        let syncing = Arc::new(AtomicBool::new(true));
-        trigger_background_usage_scan(
-            Arc::clone(&st),
-            settings.agent_accounts.clone(),
-            settings.extra_usage_roots.clone(),
-            Arc::clone(&syncing),
-        );
-        let (zdir, brc) = prepare_shell_integration_dir(st.data_dir())
-            .map_or((None, None), |(z, b)| (Some(z), Some(b)));
+        let syncing = Arc::new(AtomicBool::new(!standby));
+        if !standby {
+            trigger_background_usage_scan(
+                Arc::clone(&st),
+                settings.agent_accounts.clone(),
+                settings.extra_usage_roots.clone(),
+                Arc::clone(&syncing),
+            );
+        }
+        let (zdir, brc) = if standby {
+            let zd = st.data_dir().join("shell/zsh");
+            let bp = st.data_dir().join("shell/bash/bash.rc");
+            (zd.is_dir().then_some(zd), bp.is_file().then_some(bp))
+        } else {
+            prepare_shell_integration_dir(st.data_dir())
+                .map_or((None, None), |(z, b)| (Some(z), Some(b)))
+        };
         let (bg_in, bg_out) = {
             let h = runtime_hub().lock();
             (Arc::clone(&h.bg_input), Arc::clone(&h.bg_output))
@@ -900,6 +1526,11 @@ impl SnailDockCoordinator {
             pending_plan_approvals: Default::default(),
             quota_cache: qcache,
             quota_polling: Default::default(),
+        };
+        let mux_client = if standby {
+            connect_standby_readonly_mux_client()
+        } else {
+            connect_or_spawn_mux_client(true)
         };
         let mut lhub = GlobalRuntimeState {
             resources: None,
@@ -920,7 +1551,7 @@ impl SnailDockCoordinator {
             shell_bashrc: brc,
             bg_input: Arc::clone(&bg_in),
             bg_output: Arc::clone(&bg_out),
-            mux_client: connect_or_spawn_mux_client(true),
+            mux_client,
             _hook_ipc_handle: hook_ipc,
             window_wakers: vec![(1, tx.clone())],
             ..Default::default()
@@ -928,27 +1559,29 @@ impl SnailDockCoordinator {
         let mut c = Self::attach_window_from_hub(&lhub, &resources, 1, None, tx.clone(), rx);
         lhub.resources = Some(resources);
         c.restore_or_bootstrap_workspace();
-        let pend: HashSet<_> = c
-            .pending_background_reattaches
-            .iter()
-            .map(|p| p.rec.id.as_str())
-            .collect();
-        let keep: HashSet<String> = c
-            .sessions
-            .iter()
-            .filter(|s| {
-                !matches!(s.state, SessionState::Stopped(_) | SessionState::Error(_))
-                    && !matches!(
-                        s.runtime_phase,
-                        SessionLifecyclePhase::Exited(_) | SessionLifecyclePhase::Failed(_)
-                    )
-                    && (!matches!(s.runtime_phase, SessionLifecyclePhase::Dormant)
-                        || pend.contains(s.id.as_str()))
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        c.ctl_identities.prune_to_sessions(&keep);
-        let ctl_ipc = if use_cored {
+        if !standby {
+            let pend: HashSet<_> = c
+                .pending_background_reattaches
+                .iter()
+                .map(|p| p.rec.id.as_str())
+                .collect();
+            let keep: HashSet<String> = c
+                .sessions
+                .iter()
+                .filter(|s| {
+                    !matches!(s.state, SessionState::Stopped(_) | SessionState::Error(_))
+                        && !matches!(
+                            s.runtime_phase,
+                            SessionLifecyclePhase::Exited(_) | SessionLifecyclePhase::Failed(_)
+                        )
+                        && (!matches!(s.runtime_phase, SessionLifecyclePhase::Dormant)
+                            || pend.contains(s.id.as_str()))
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            c.ctl_identities.prune_to_sessions(&keep);
+        }
+        let ctl_ipc = if use_cored || standby {
             None
         } else {
             start_ctl_ipc_server(
@@ -962,9 +1595,11 @@ impl SnailDockCoordinator {
         };
         if let Some(w) = orch_warn {
             eprintln!("[snaildock-runtime] {w}");
-            c.show_toast(w);
+            if !standby {
+                c.show_toast(w);
+            }
         }
-        if retry_pending_worktree_cleanups(&mut c.worktree_store) > 0 {
+        if !standby && retry_pending_worktree_cleanups(&mut c.worktree_store) > 0 {
             c.storage
                 .enqueue_save_session_worktrees(c.worktree_store.clone());
         }
@@ -974,7 +1609,10 @@ impl SnailDockCoordinator {
         lhub.sessions = c.sessions.clone();
         lhub.worktree_store = c.worktree_store.clone();
         lhub.mux_client = c.mux_client.clone();
-        lhub.reattached_mux_count = c.reattached_mux_count;
+        lhub.reattached_mux_count = if standby { 0 } else { c.reattached_mux_count };
+        if standby {
+            c.reattached_mux_count = 0;
+        }
         lhub._ctl_ipc_handle = ctl_ipc;
         if let Some(ref sid) = c.active_session_id {
             lhub.window_active_sessions.insert(1, sid.clone());
@@ -982,8 +1620,12 @@ impl SnailDockCoordinator {
         *c.known_hub_session_ids.lock() = c.sessions.iter().map(|s| s.id.clone()).collect();
         *c.known_hub_project_paths.lock() = c.projects.iter().map(|p| p.path.clone()).collect();
         *runtime_hub().lock() = lhub;
-        c.push_bg_probe_input();
-        start_background_telemetry_worker(bg_in, bg_out);
+        if !standby {
+            c.push_bg_probe_input();
+            if !TELEMETRY_WORKER_STARTED.swap(true, Ordering::AcqRel) {
+                start_background_telemetry_worker(bg_in, bg_out);
+            }
+        }
         Ok(c)
     }
 
@@ -1622,7 +2264,7 @@ impl SnailDockCoordinator {
                     rec.work_root_override.as_deref(),
                 )
             });
-        if !wake {
+        if !wake || is_standby_relay_mode() {
             self.restore_dormant_session_record(rec, vnid, ct, cwd);
             return;
         }
@@ -1699,7 +2341,7 @@ impl SnailDockCoordinator {
                 self.persist_workspace();
             }
         }
-        if !live_mux.is_empty() {
+        if !live_mux.is_empty() && !is_standby_relay_mode() {
             let mut orphans: Vec<_> = live_mux.into_values().collect();
             orphans.sort_by_key(|s| s.created_at_ms);
             for s in orphans {
@@ -1716,7 +2358,9 @@ impl SnailDockCoordinator {
                 .map(|p| pstr(&p))
                 .unwrap_or_else(|_| home_fallback());
             self.ensure_project(&d);
-            let _ = self.spawn_session(&d, AgentKind::Shell, None);
+            if !is_standby_relay_mode() {
+                let _ = self.spawn_session(&d, AgentKind::Shell, None);
+            }
         }
         if self.active_session_id.is_none() {
             self.active_session_id = self.sessions.first().map(|s| s.id.clone());
@@ -1724,7 +2368,11 @@ impl SnailDockCoordinator {
     }
 
     pub fn persist_workspace(&self) {
-        if is_tier2_shadow_readonly() {
+        if is_tier2_shadow_readonly()
+            || is_standby_relay_mode()
+            || is_runtime_handed_off_skip_quit_save()
+            || snaildock_storage::is_storage_standby_readonly()
+        {
             return;
         }
         let st = build_workspace_persist_state(
@@ -1744,6 +2392,12 @@ impl SnailDockCoordinator {
     }
 
     pub(crate) fn autosave_dirty_terminal_histories_async(&mut self) {
+        if is_standby_relay_mode()
+            || is_runtime_handed_off_skip_quit_save()
+            || snaildock_storage::is_storage_standby_readonly()
+        {
+            return;
+        }
         if self.last_history_autosave.elapsed() < Duration::from_secs(5) {
             return;
         }
@@ -1782,7 +2436,11 @@ impl SnailDockCoordinator {
     }
 
     pub fn save_settings(&mut self) {
-        if is_tier2_shadow_readonly() {
+        if is_tier2_shadow_readonly()
+            || is_standby_relay_mode()
+            || is_runtime_handed_off_skip_quit_save()
+            || snaildock_storage::is_storage_standby_readonly()
+        {
             return;
         }
         if let Some(cored) = active_cored_client() {
@@ -1793,7 +2451,11 @@ impl SnailDockCoordinator {
         self.sync_settings_to_hub();
     }
     pub fn save_settings_sync(&mut self) {
-        if is_tier2_shadow_readonly() {
+        if is_tier2_shadow_readonly()
+            || is_standby_relay_mode()
+            || is_runtime_handed_off_skip_quit_save()
+            || snaildock_storage::is_storage_standby_readonly()
+        {
             return;
         }
         if let Some(cored) = active_cored_client() {
@@ -3080,16 +3742,26 @@ impl SnailDockCoordinator {
                     let spawn = std::thread::Builder::new()
                         .name("snaildock-bg-reattach".into())
                         .spawn(move || {
+                            let readonly = c.is_standby_readonly() || is_standby_relay_mode();
                             let out: Vec<_> = ids
                                 .into_iter()
                                 .map(|sid| {
-                                    let r = PtyTerminal::attach_via_mux_with_options(
-                                        Arc::clone(&c),
-                                        &sid,
-                                        true,
-                                        true,
-                                        Some(wk.clone()),
-                                    );
+                                    let r = if readonly {
+                                        PtyTerminal::attach_via_mux_strict_readonly(
+                                            Arc::clone(&c),
+                                            &sid,
+                                            true,
+                                            Some(wk.clone()),
+                                        )
+                                    } else {
+                                        PtyTerminal::attach_via_mux_with_options(
+                                            Arc::clone(&c),
+                                            &sid,
+                                            true,
+                                            true,
+                                            Some(wk.clone()),
+                                        )
+                                    };
                                     (sid, r)
                                 })
                                 .collect();

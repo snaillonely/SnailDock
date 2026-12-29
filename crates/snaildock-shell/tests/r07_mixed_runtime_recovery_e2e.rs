@@ -1078,6 +1078,7 @@ fn r07_per_role_startup_recovery_mixed_gen_higher_build_lkg_and_recovery_require
             build: 10,
             build_id: "muxd-live".into(),
             component_hash: v1.payload.component(ComponentId::Muxd).unwrap().sha256.clone(),
+            shell_code_fingerprint: None,
             pid: Some(777),
             pid_start_identity: Some("1:2".into()),
             exec_generation: 0,

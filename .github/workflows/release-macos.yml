@@ -193,8 +193,8 @@ jobs:
           git diff --check
           for script in scripts/*.sh; do bash -n "$script"; done
           python3 -B -m py_compile scripts/sign_release_envelope.py
-          cargo build --locked -p snaildock -p snaildock-muxd -p snaildock-cored -p snaildock-hook
-          cargo test --locked --no-fail-fast -p snaildock-update -p snaildock-shell -p snaildock-muxd -p snaildock-cored -p snaildock -p snaildock-domain -p snaildock-sys -- --test-threads=1
+          cargo build --locked -p snaildock -p snaildock-muxd -p snaildock-hook
+          cargo test --locked --no-fail-fast -p snaildock-update -p snaildock-shell -p snaildock-muxd -p snaildock-hook -p snaildock -p snaildock-domain -p snaildock-sys -- --test-threads=1
           cargo test --locked -p snaildock-ui --lib -- r06_ r10_ --test-threads=1
           cargo check --locked --workspace
 
@@ -212,7 +212,7 @@ jobs:
             --context "${RELEASE_CONTEXT_PATH}" \
             --bin-dir "${BIN_SRC}" \
             --out "${BUILD_MANIFEST_PATH}"
-          for bin_name in snaildock snaildock-ui-worker snaildock-muxd snaildock-cored snaildock-hook; do
+          for bin_name in snaildock snaildock-muxd snaildock-hook; do
             cp "${BIN_SRC}/${bin_name}" "${JOB_HANDOFF_DIR}/bin/${bin_name}"
           done
 
@@ -286,7 +286,7 @@ jobs:
           name: unsigned-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.SIGN_INPUT_DIR }}
 
-      - name: Verify release authorization, commit ancestry & all 5 binary SHA-256 digests before credential import
+      - name: Verify release authorization, commit ancestry & all 3 binary SHA-256 digests before credential import
         shell: bash
         env:
           ACTUAL_REPO: ${{ github.repository }}
@@ -307,7 +307,7 @@ jobs:
             --expected-commit "${EXPECTED_SHA}" \
             --verify-origin-ancestry
           cp "${SIGN_INPUT_DIR}/release_context.json" "${RELEASE_CONTEXT_PATH}"
-          for bin_name in snaildock snaildock-ui-worker snaildock-muxd snaildock-cored snaildock-hook; do
+          for bin_name in snaildock snaildock-muxd snaildock-hook; do
             cp "${SIGN_INPUT_DIR}/bin/${bin_name}" "${SIGN_TARGET_DIR}/aarch64-apple-darwin/release/${bin_name}"
             chmod 755 "${SIGN_TARGET_DIR}/aarch64-apple-darwin/release/${bin_name}"
           done

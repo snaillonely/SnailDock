@@ -2495,8 +2495,8 @@ fn render_settings_general(view: &SV, u: Ui<'_>, cx: SvCx<'_, '_>) -> Div {
         "Automatically download, verify, and hot-update at a safe point",
     );
     let d3 = m.bi(
-        "仅当新版本已安装到磁盘且应用后台空闲无草稿时静默重启外壳（默认关闭）",
-        "Silently restart Shell only when installed, idle in background, and no unsaved drafts (off by default)",
+        "应用切到后台后自动无感重启外壳（支持全屏后台重启并自动保留草稿、窗口与终端会话）",
+        "Silently restart Shell when switched to background (supports fullscreen background restart while preserving drafts, windows, and terminal sessions)",
     );
     let ut1 = u.toggle("st-toggle-auto-check-updates", t1, d1, ac_u, ut1_cb);
     let ut2 = u.toggle("st-toggle-auto-install-updates", t2, d2, ai_u, ut2_cb);

@@ -19,6 +19,10 @@ pub struct LiveComponentInventory {
     pub build: u64,
     pub build_id: String,
     pub component_hash: String,
+    /// Optional embedded Tier 1 Shell source-code fingerprint (`SHELL_CODE_FP_V1`), independent of
+    /// build number, commit SHA, UI worker hash, and Apple bundle code signature.
+    #[serde(default)]
+    pub shell_code_fingerprint: Option<String>,
     pub pid: Option<u32>,
     pub pid_start_identity: Option<String>,
     pub exec_generation: u64,
@@ -150,12 +154,48 @@ pub enum ActivationPlan {
     },
 }
 
+/// Return true when the currently running Tier 1 Shell binary is functionally identical to
+/// `target_shell` (either exact binary SHA-256 match, or matching embedded `SHELL_CODE_FP_V1`
+/// fingerprint with no activation epoch increase).
+pub fn shell_code_matches(
+    inv_shell: &LiveComponentInventory,
+    target_shell: &ComponentSpec,
+    target_shell_code_fp: Option<&str>,
+) -> bool {
+    if !inv_shell.component_hash.is_empty() && inv_shell.component_hash == target_shell.sha256 {
+        return true;
+    }
+    if let (Some(cur_fp), Some(tgt_fp)) = (
+        inv_shell.shell_code_fingerprint.as_deref(),
+        target_shell_code_fp,
+    ) {
+        if !cur_fp.is_empty() && cur_fp == tgt_fp {
+            let cur_epoch = inv_shell.activation_epoch.unwrap_or(1);
+            let tgt_epoch = target_shell.activation_epoch.unwrap_or(1);
+            return tgt_epoch <= cur_epoch;
+        }
+    }
+    false
+}
+
 /// Pure compatibility planner: zero I/O, zero GPUI, zero IPC (Doc 07 §2.1, §8).
 pub fn plan_activation(
+    target: &ReleasePayload,
+    target_id: ReleaseId,
+    inv: &RuntimeInventory,
+    opts: PlanOptions,
+) -> ActivationPlan {
+    plan_activation_with_shell_fp(target, target_id, inv, opts, None)
+}
+
+/// Pure compatibility planner with optional target Shell source-code fingerprint (`SHELL_CODE_FP_V1`)
+/// so pure UI/daemon builds whose Tier 1 Shell source did not change never require a Shell restart.
+pub fn plan_activation_with_shell_fp(
     target: &ReleasePayload,
     _target_id: ReleaseId,
     inv: &RuntimeInventory,
     opts: PlanOptions,
+    target_shell_code_fp: Option<&str>,
 ) -> ActivationPlan {
     // 1. Platform / arch / engine schema checks.
     if target.min_update_engine_schema > inv.engine_schema
@@ -185,20 +225,141 @@ pub fn plan_activation(
         };
     }
 
-    let (Some(t_shell), Some(t_worker), Some(t_muxd), Some(t_cored), Some(t_hook)) = (
+    let (Some(t_shell), Some(t_muxd), Some(t_hook)) = (
         target.component(ComponentId::Shell),
-        target.component(ComponentId::UiWorker),
         target.component(ComponentId::Muxd),
-        target.component(ComponentId::Cored),
         target.component(ComponentId::Hook),
     ) else {
         return ActivationPlan::Reject {
             reason: "target release payload missing one or more required components".into(),
         };
     };
+    let t_worker_opt = target.component(ComponentId::UiWorker);
+    let t_cored_opt = target.component(ComponentId::Cored);
+
+    // 2-Process (`App + muxd`) unified planner branch when target is a 3-component bundle
+    // (`[Shell (App), Muxd, Hook]`).
+    if t_worker_opt.is_none() && t_cored_opt.is_none() {
+        let app_code_matches = shell_code_matches(&inv.shell, t_shell, target_shell_code_fp);
+        let disk_matches = inv
+            .disk
+            .installed_tree_sha256
+            .as_deref()
+            .is_some_and(|h| h == target.bundle.tree_sha256);
+
+        if !opts.explicit_shell_restart
+            && app_code_matches
+            && (inv.disk.target_bundle_path.is_none() || disk_matches)
+        {
+            return ActivationPlan::Noop {
+                reason: format!(
+                    "App and installed bundle already match v{} (build {})",
+                    target.version, target.build
+                ),
+            };
+        }
+
+        if inv.disk.app_translocated {
+            return ActivationPlan::Deferred {
+                reason: "application is running under macOS App Translocation".into(),
+                unblock_condition: "move SnailDock.app into /Applications and relaunch".into(),
+            };
+        }
+        if inv.disk.read_only_volume {
+            return ActivationPlan::Deferred {
+                reason: "installed bundle resides on a read-only volume (e.g. mounted DMG)".into(),
+                unblock_condition: "copy SnailDock.app to a writable Applications directory".into(),
+            };
+        }
+        if !inv.disk.writable && inv.disk.target_bundle_path.is_some() {
+            return ActivationPlan::Deferred {
+                reason: "target .app directory is not writable by current user".into(),
+                unblock_condition: "grant write permission or install manually".into(),
+            };
+        }
+
+        // Verify muxd protocol compatibility: normal 2-process App upgrades NEVER invoke
+        // `HotExecUpgrade` on muxd while protocol overlaps (`docs/architecture.md`, `docs/updates.md`).
+        let muxd_proto_compatible = inv.muxd.as_ref().is_none_or(|cur_mux| {
+            cur_mux.reachable
+                && (protocol_overlap_live(cur_mux, t_muxd, "mux").is_some()
+                    || handoff_forward_compat(cur_mux, t_muxd))
+        });
+        if let Some(ref cur_mux) = inv.muxd {
+            if !cur_mux.reachable {
+                return ActivationPlan::Deferred {
+                    reason: "muxd daemon is unreachable; refusing silent skip".into(),
+                    unblock_condition: "restore muxd connectivity or restart SnailDock".into(),
+                };
+            }
+            if !muxd_proto_compatible && inv.activity.live_pty_count > 0 {
+                return ActivationPlan::Deferred {
+                    reason: "active Agent/PTY sessions have no compatible muxd protocol path for upgrade".into(),
+                    unblock_condition: "finish active terminal sessions before upgrading incompatible muxd protocol".into(),
+                };
+            }
+        }
+
+        // Build/signature-only change (`app_code_matches == true`) without `--relaunch-app` / `--restart-shell`:
+        // sync `.app` bundle on disk in-place with zero process relaunch ("已安装，下次启动生效").
+        if app_code_matches && !opts.explicit_shell_restart {
+            let mut steps = vec![ActivationStep::CommitRuntime];
+            if !disk_matches && inv.disk.target_bundle_path.is_some() {
+                steps.push(ActivationStep::SyncDiskBundle);
+            }
+            return ActivationPlan::Hot {
+                ordered_steps: steps,
+                rollback_sets: Vec::new(),
+                deferred_components: Vec::new(),
+                deferred_reasons: Vec::new(),
+                shell_restart_after_sync: false,
+            };
+        }
+
+        // App code changed OR user explicitly requested `--relaunch-app` / `--restart-shell`:
+        // run 2-Phase Interactive-Warmup Standby Relay (`A -> B`) automatically (without requiring
+        // `--restart-shell` on everyday upgrades!).
+        if let Some((reason, unblock)) =
+            check_shell_restart_safepoint(&inv.activity, !opts.explicit_shell_restart && opts.automatic)
+        {
+            return ActivationPlan::Deferred {
+                reason,
+                unblock_condition: unblock,
+            };
+        }
+        let reason = if opts.explicit_shell_restart {
+            format!(
+                "explicit App standby relay verification requested for v{} (build {})",
+                target.version, target.build
+            )
+        } else {
+            format!(
+                "App code updated to v{} (build {}); activating via background warmup + dual-window relay",
+                target.version, target.build
+            )
+        };
+        return ActivationPlan::RestartShell {
+            reason,
+            session_preservation_contract: SessionPreservationContract {
+                preserve_pty_sessions: muxd_proto_compatible,
+                preserve_cored_daemons: true,
+                save_window_geometry_and_drafts: true,
+                native_fullscreen_space_preserved: false,
+                silent_background_eligible: !inv.activity.app_active
+                    && !inv.activity.active_modal
+                    && !inv.activity.in_flight_document_save,
+            },
+        };
+    }
+
+    let (Some(t_worker), Some(t_cored)) = (t_worker_opt, t_cored_opt) else {
+        return ActivationPlan::Reject {
+            reason: "target release payload missing one or more required legacy components".into(),
+        };
+    };
 
     // 2. Check if already fully applied (all present running components + installed disk bundle match target).
-    let shell_matches = inv.shell.component_hash == t_shell.sha256;
+    let shell_matches = shell_code_matches(&inv.shell, t_shell, target_shell_code_fp);
     let worker_matches = inv
         .worker
         .as_ref()
@@ -217,7 +378,8 @@ pub fn plan_activation(
         .as_deref()
         .is_some_and(|h| h == target.bundle.tree_sha256);
 
-    if shell_matches
+    if !opts.explicit_shell_restart
+        && shell_matches
         && worker_matches
         && muxd_matches
         && cored_matches
@@ -266,9 +428,8 @@ pub fn plan_activation(
         !cur_db_read.contains(tgt_db_write)
     });
 
-    if shell_epoch_bumped || !shell_worker_compat || cored_db_irreversible || opts.explicit_shell_restart
-    {
-        // Even for Shell restart, verify target target bundle is writable and user is at a safe point.
+    if shell_epoch_bumped || !shell_worker_compat || cored_db_irreversible {
+        // Even for Shell restart, verify target bundle is writable and user is at a safe point.
         if !inv.disk.writable && inv.disk.target_bundle_path.is_some() {
             return ActivationPlan::Deferred {
                 reason: "target .app directory is not writable by current user".into(),
@@ -283,12 +444,16 @@ pub fn plan_activation(
                 unblock_condition: unblock,
             };
         }
-        if inv.activity.native_fullscreen && !opts.explicit_shell_restart {
+        if inv.activity.native_fullscreen
+            && (!opts.automatic || inv.activity.app_active)
+            && !opts.explicit_shell_restart
+        {
             return ActivationPlan::Deferred {
                 reason: "Shell restart required while window is in native fullscreen / Split View"
                     .into(),
-                unblock_condition: "exit native fullscreen or trigger explicit Restart Shell"
-                    .into(),
+                unblock_condition:
+                    "switch app to background, exit native fullscreen, or trigger explicit Restart Shell"
+                        .into(),
             };
         }
 
@@ -310,10 +475,8 @@ pub fn plan_activation(
             )
         } else if cored_db_irreversible {
             "target cored introduces an irreversible database schema migration".into()
-        } else if !shell_worker_compat {
-            "target UI worker requires newer Shell surface protocol".into()
         } else {
-            "explicit Shell restart requested".into()
+            "target UI worker requires newer Shell surface protocol".into()
         };
 
         return ActivationPlan::RestartShell {
@@ -324,11 +487,39 @@ pub fn plan_activation(
                 save_window_geometry_and_drafts: true,
                 native_fullscreen_space_preserved: false,
                 silent_background_eligible: !inv.activity.app_active
-                    && !inv.activity.native_fullscreen
-                    && !inv.activity.dirty_unsaved_draft
-                    && !inv.activity.active_modal,
+                    && !inv.activity.active_modal
+                    && !inv.activity.in_flight_document_save,
             },
         };
+    }
+
+    // 4b. When the user explicitly requested `--restart-shell` on a compatible release, keep the
+    // running Shell alive while syncing `.app` on disk (`SyncWhileShellAlive`) and handing off
+    // daemons, then hand over via the fast dual-window overlap relay (skipping redundant 5s worker
+    // hot-swap probation inside the exiting Shell).
+    if opts.explicit_shell_restart {
+        if !inv.disk.writable && inv.disk.target_bundle_path.is_some() {
+            return ActivationPlan::Deferred {
+                reason: "target .app directory is not writable by current user".into(),
+                unblock_condition: "grant write permission or install manually".into(),
+            };
+        }
+        if let Some((reason, unblock)) = check_shell_restart_safepoint(&inv.activity, false) {
+            return ActivationPlan::Deferred {
+                reason,
+                unblock_condition: unblock,
+            };
+        }
+        let preserve_pty = inv.muxd.as_ref().is_none_or(|cur_mux| {
+            protocol_overlap_live(cur_mux, t_worker, "mux").is_some()
+                || handoff_forward_compat(cur_mux, t_muxd)
+        });
+        if inv.activity.live_pty_count > 0 && !preserve_pty {
+            return ActivationPlan::Deferred {
+                reason: "active Agent/PTY sessions have no compatible muxd handoff path for Shell restart".into(),
+                unblock_condition: "finish active terminal sessions before restarting Shell".into(),
+            };
+        }
     }
 
     // 5. Check safe-point blockers for hot activation (never reject/blacklist!).
@@ -437,7 +628,10 @@ pub fn plan_activation(
     }
 
     // Check UI Worker handoff compatibility (including rollback readability!).
-    let worker_needs_upgrade = !worker_matches;
+    // When `explicit_shell_restart` is true, skip the in-place Worker shadow/cutover/probation
+    // inside the exiting Shell because the new Shell will immediately boot the target Worker via
+    // dual-window overlap relay.
+    let worker_needs_upgrade = !worker_matches && !opts.explicit_shell_restart;
     if worker_needs_upgrade {
         if let Some(ref cur_w) = inv.worker {
             if !handoff_forward_compat(cur_w, t_worker) {
@@ -449,8 +643,8 @@ pub fn plan_activation(
                         save_window_geometry_and_drafts: true,
                         native_fullscreen_space_preserved: false,
                         silent_background_eligible: !inv.activity.app_active
-                            && !inv.activity.native_fullscreen
-                            && !inv.activity.dirty_unsaved_draft,
+                            && !inv.activity.active_modal
+                            && !inv.activity.in_flight_document_save,
                     },
                 };
             }
@@ -467,8 +661,8 @@ pub fn plan_activation(
                         save_window_geometry_and_drafts: true,
                         native_fullscreen_space_preserved: false,
                         silent_background_eligible: !inv.activity.app_active
-                            && !inv.activity.native_fullscreen
-                            && !inv.activity.dirty_unsaved_draft,
+                            && !inv.activity.active_modal
+                            && !inv.activity.in_flight_document_save,
                     },
                 };
             }
@@ -529,12 +723,15 @@ pub fn plan_activation(
         keep_new_cored_if_healthy: cored_will_upgrade,
     }];
 
+    let shell_restart_after_sync =
+        opts.explicit_shell_restart || (!shell_matches && inv.disk.target_bundle_path.is_some());
+
     ActivationPlan::Hot {
         ordered_steps,
         rollback_sets,
         deferred_components,
         deferred_reasons,
-        shell_restart_after_sync: !shell_matches && inv.disk.target_bundle_path.is_some(),
+        shell_restart_after_sync,
     }
 }
 
@@ -881,11 +1078,12 @@ pub fn check_hot_activity_deferral(act: &ActivityInventory) -> Option<(String, S
 /// scheduler, and pre-exit verification in `restart_shell_locked` (R06).
 ///
 /// - Both silent and explicit restarts defer while an atomic document save, IME preedit, mouse
-///   drag, fullscreen transition, or interactive modal is active.
-/// - Silent background restarts additionally defer while the app is active, in native fullscreen
-///   / Split View, or holding dirty unsaved drafts.
-/// - Explicit restarts allow native fullscreen and dirty drafts ONLY because the Shell persists
-///   a verified `0600` multi-window + draft checkpoint before stopping workers.
+///   drag, fullscreen transition, interactive modal, or unknown/stale UI activity state is active.
+/// - Silent background restarts additionally defer while the app is active in the foreground.
+/// - Both explicit and background silent restarts allow native fullscreen (when backgrounded, the
+///   Space is off-screen and new Shell defers fullscreen re-entry until activated) and unsaved
+///   drafts (protected by a verified `0600` `HandoffEnvelope` checkpoint before stopping workers,
+///   with immediate abort if coherent export fails).
 pub fn check_shell_restart_safepoint(
     act: &ActivityInventory,
     silent: bool,
@@ -893,26 +1091,11 @@ pub fn check_shell_restart_safepoint(
     if let Some(blocker) = check_hot_activity_deferral(act) {
         return Some(blocker);
     }
-    if silent {
-        if act.app_active {
-            return Some((
-                "silent Shell restart deferred while app is active".into(),
-                "switch app to background or trigger explicit Restart Shell".into(),
-            ));
-        }
-        if act.native_fullscreen {
-            return Some((
-                "silent Shell restart deferred while window is in native fullscreen / Split View"
-                    .into(),
-                "exit native fullscreen or trigger explicit Restart Shell".into(),
-            ));
-        }
-        if act.dirty_unsaved_draft {
-            return Some((
-                "silent Shell restart deferred while unsaved document draft is open".into(),
-                "save unsaved draft or trigger explicit Restart Shell".into(),
-            ));
-        }
+    if silent && act.app_active {
+        return Some((
+            "silent Shell restart deferred while app is active".into(),
+            "switch app to background or trigger explicit Restart Shell".into(),
+        ));
     }
     None
 }

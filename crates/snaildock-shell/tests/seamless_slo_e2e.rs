@@ -1205,6 +1205,7 @@ fn slo_full_three_tier_live_upgrade_muxd_cored_and_ui_worker_zero_drop() {
     });
     let _ = snaildock_sys::send_hook_envelope(
         &HookEnvelope {
+            event_id: "slo-hk-1".into(),
             agent_kind: "codex".into(),
             event_name: "PreToolUse".into(),
             native_session_id: None,

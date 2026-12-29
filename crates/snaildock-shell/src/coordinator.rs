@@ -26,16 +26,16 @@ use snaildock_runtime::CoredClient;
 use snaildock_terminal::{MuxClient, MUX_PROTOCOL_VERSION};
 use snaildock_update::{
     check_shell_restart_safepoint, current_pid_start_identity, evaluate_deployment_outcome,
-    execute_install_request, is_app_translocated, is_target_parent_writable,
-    read_bundle_plist_meta, read_pid_start_identity, sha256_file_hex, ActivationPlan,
-    ActivationStep, AttemptRow, AttemptStatus, Cancellation, ComponentId, ComponentInstanceRow,
-    DeferredComponentReason, DeploymentStatusInput, DeploymentStatusMeta, DiskInventory,
-    ErrorStage, EvaluatedDeploymentStatus, GitHubReleaseSource, InstallMode, InstallRequest,
-    JournalFaultPoint, LiveComponentInventory, LocalFileSource, ObservedStepProbe, PlanOptions,
-    ProtocolRange, ReleaseCandidate, ReleaseId, ReleaseSource, ReqwestTransport,
-    RuntimeCommitBatch, RuntimeInventory, RuntimeSetRecord, SystemGitHubTokenProvider,
-    UpdateEngine, UpdateError, UpdateErrorCode, UpdatePolicy, UpdateProxy, UpdateResult,
-    VerifiedRelease, UPDATE_ENGINE_SCHEMA_V1,
+    execute_install_request, extract_shell_code_fingerprint, is_app_translocated,
+    is_target_parent_writable, read_bundle_plist_meta, read_pid_start_identity, sha256_file_hex,
+    shell_code_matches, ActivationPlan, ActivationStep, AttemptRow, AttemptStatus, Cancellation,
+    ComponentId, ComponentInstanceRow, DeferredComponentReason, DeploymentStatusInput,
+    DeploymentStatusMeta, DiskInventory, ErrorStage, EvaluatedDeploymentStatus, GitHubReleaseSource,
+    InstallMode, InstallRequest, JournalFaultPoint, LiveComponentInventory, LocalFileSource,
+    ObservedStepProbe, PlanOptions, ProtocolRange, ReleaseCandidate, ReleaseId, ReleaseSource,
+    ReqwestTransport, RuntimeCommitBatch, RuntimeInventory, RuntimeSetRecord,
+    SystemGitHubTokenProvider, UpdateEngine, UpdateError, UpdateErrorCode, UpdatePolicy,
+    UpdateProxy, UpdateResult, VerifiedRelease, UPDATE_ENGINE_SCHEMA_V1,
 };
 
 use crate::orchestrator::{PendingWorkerCommitInfo, ShellOrchestrator, WorkerSwapOutcome};
@@ -83,6 +83,10 @@ struct CoordinatorInner {
     /// When set (or when authoritative SQLite journal reports `RecoveryRequired`), only read-only
     /// status/doctor queries are permitted; automatic and manual update mutations fail closed.
     recovery_blocked_reason: Mutex<Option<String>>,
+    /// Shared process-level `EngineOwnerLock` owned by `run_immortal_shell` so Dual-Window Overlap
+    /// Relay can release `engine.lock` cleanly before spawning the replacement Shell while keeping
+    /// Old Shell's frozen `NSWindow`s visible on screen (and re-acquire it on candidate failure).
+    engine_owner_lock: Mutex<Option<Arc<Mutex<Option<snaildock_update::EngineOwnerLock>>>>>,
     scheduler_wake: (StdMutex<u64>, Condvar),
 }
 
@@ -158,9 +162,67 @@ impl UpgradeCoordinator {
                 detached_relauncher_override: Mutex::new(None),
                 daemon_ack_loss_fault: Mutex::new(None),
                 recovery_blocked_reason: Mutex::new(None),
+                engine_owner_lock: Mutex::new(None),
                 scheduler_wake: (StdMutex::new(0), Condvar::new()),
             }),
         }
+    }
+
+    /// Attach the live process's `EngineOwnerLock` handle so Dual-Window Overlap Relay can
+    /// hand off single-writer ownership cleanly while keeping Old Shell windows painted.
+    pub fn attach_engine_owner_lock(
+        &self,
+        lock: Arc<Mutex<Option<snaildock_update::EngineOwnerLock>>>,
+    ) {
+        *self.inner.engine_owner_lock.lock() = Some(lock);
+    }
+
+    fn has_engine_owner_lock(&self) -> bool {
+        self.inner
+            .engine_owner_lock
+            .lock()
+            .as_ref()
+            .is_some_and(|cell| cell.lock().is_some())
+    }
+
+    fn release_engine_owner_lock(&self) {
+        if let Some(cell) = self.inner.engine_owner_lock.lock().as_ref() {
+            let _ = cell.lock().take();
+        }
+    }
+
+    fn reacquire_engine_owner_lock(&self) -> bool {
+        if let Some(cell) = self.inner.engine_owner_lock.lock().as_ref() {
+            if let Ok(new_lock) = self.inner.engine.try_acquire_owner_lock() {
+                *cell.lock() = Some(new_lock);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Called reactively from AppKit (`NSApplicationDidResignActiveNotification`) when SnailDock
+    /// moves to the background. Records the transition timestamp and wakes the scheduler so
+    /// silent background Shell restart runs promptly (~3s settle instead of polling every 5s).
+    pub fn on_app_resigned_active(&self) {
+        let should_wake = {
+            let mut st = self.inner.state.lock();
+            if st.background_since.is_none() {
+                st.background_since = Some(Instant::now());
+            }
+            st.policy.allow_background_shell_restart
+                && (st.snapshot.shell_restart_required
+                    || st.snapshot.phase == UpdatePhase::WaitingSafe)
+        };
+        if should_wake {
+            self.wake_scheduler();
+        }
+    }
+
+    /// Called reactively from AppKit (`NSApplicationDidBecomeActiveNotification`) when the user
+    /// returns to SnailDock. Immediately cancels any pending background restart countdown.
+    pub fn on_app_became_active(&self) {
+        self.inner.state.lock().background_since = None;
     }
 
     #[doc(hidden)]
@@ -352,25 +414,50 @@ impl UpgradeCoordinator {
                         }
                     }
 
-                    // Optional silent background Shell restart ONLY when user explicitly opted in
-                    // (`allow_background_shell_restart`), app is inactive >= 15s, AND every
-                    // safe-point condition (no fullscreen, modal, IME, drag, in-flight save, or
-                    // unsaved draft) passes live re-check (R06)!
+                    // Silent background Shell restart when enabled (`allow_background_shell_restart`,
+                    // enabled by default), app is inactive >= 3s, and live safe-point checks pass
+                    // (allows background native fullscreen and verified 0600 draft checkpoints;
+                    // still blocks active app, modal, IME, drag, fullscreen transition, or
+                    // in-flight atomic save).
+                    let mut short_poll = false;
                     if allow_bg_restart {
                         let is_active = coord.inner.orch.presenter().is_app_active();
-                        let candidate_due = {
+                        let (candidate_due, waiting_safe_due, tracking_bg) = {
                             let mut st = coord.inner.state.lock();
                             if is_active {
                                 st.background_since = None;
-                                false
+                                (false, false, false)
                             } else {
                                 let since = *st.background_since.get_or_insert_with(Instant::now);
-                                st.snapshot.shell_restart_required
-                                    && st.active_tx_id.is_none()
-                                    && since.elapsed() >= Duration::from_secs(15)
+                                let settled = since.elapsed() >= Duration::from_secs(3);
+                                let restart_pending =
+                                    st.snapshot.shell_restart_required && st.active_tx_id.is_none();
+                                let waiting_pending = st.snapshot.phase == UpdatePhase::WaitingSafe
+                                    && st.active_tx_id.is_none();
+                                (
+                                    restart_pending && settled,
+                                    waiting_pending && settled,
+                                    restart_pending || waiting_pending,
+                                )
                             }
                         };
-                        if candidate_due {
+                        if tracking_bg {
+                            short_poll = true;
+                        }
+                        if waiting_safe_due {
+                            let _ = coord.apply_sync_automatic();
+                        }
+                        let should_restart_now = candidate_due
+                            || (!is_active
+                                && coord.inner.state.lock().snapshot.shell_restart_required
+                                && coord.inner.state.lock().active_tx_id.is_none()
+                                && coord
+                                    .inner
+                                    .state
+                                    .lock()
+                                    .background_since
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(3)));
+                        if should_restart_now {
                             let act = coord.inner.orch.capture_activity_inventory_fresh(0);
                             if check_shell_restart_safepoint(&act, true).is_none() {
                                 let _ = coord.restart_shell_sync(true);
@@ -378,7 +465,12 @@ impl UpgradeCoordinator {
                         }
                     }
 
-                    coord.wait_scheduler_tick(&mut observed_seq, Duration::from_secs(5));
+                    let sleep_dur = if short_poll {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    coord.wait_scheduler_tick(&mut observed_seq, sleep_dur);
                 }
             });
     }
@@ -1223,6 +1315,18 @@ impl UpgradeCoordinator {
         self.apply_locked(&op, tx_id_opt, explicit_shell_restart)
     }
 
+    fn apply_sync_automatic(&self) -> UpdateResult<UpdateSnapshotDto> {
+        let op = self.inner.op_lock.lock();
+        let Some(release_id) = self.resolve_staged_release_id() else {
+            return Err(UpdateError::new(
+                ErrorStage::Plan,
+                UpdateErrorCode::NotFound,
+                "no verified staged release available to apply",
+            ));
+        };
+        self.apply_verified_release_locked_with_mode(&op, None, release_id, false, true)
+    }
+
     fn apply_locked(
         &self,
         op: &parking_lot::MutexGuard<'_, ()>,
@@ -1236,7 +1340,13 @@ impl UpgradeCoordinator {
                 "no verified staged release available to apply",
             ));
         };
-        self.apply_verified_release_locked(op, tx_id_opt, release_id, explicit_shell_restart)
+        self.apply_verified_release_locked_with_mode(
+            op,
+            tx_id_opt,
+            release_id,
+            explicit_shell_restart,
+            false,
+        )
     }
 
     fn apply_verified_release_locked(
@@ -1245,6 +1355,23 @@ impl UpgradeCoordinator {
         tx_id_opt: Option<String>,
         release_id: ReleaseId,
         explicit_shell_restart: bool,
+    ) -> UpdateResult<UpdateSnapshotDto> {
+        self.apply_verified_release_locked_with_mode(
+            op,
+            tx_id_opt,
+            release_id,
+            explicit_shell_restart,
+            false,
+        )
+    }
+
+    fn apply_verified_release_locked_with_mode(
+        &self,
+        op: &parking_lot::MutexGuard<'_, ()>,
+        tx_id_opt: Option<String>,
+        release_id: ReleaseId,
+        explicit_shell_restart: bool,
+        automatic: bool,
     ) -> UpdateResult<UpdateSnapshotDto> {
         self.ensure_not_recovery_blocked()?;
         let tx_id = tx_id_opt
@@ -1301,7 +1428,7 @@ impl UpgradeCoordinator {
             &inventory,
             PlanOptions {
                 explicit_shell_restart,
-                automatic: false,
+                automatic,
             },
         );
 
@@ -1330,6 +1457,7 @@ impl UpgradeCoordinator {
                     waiting_safe_reason: None,
                     recovery_required_reason: None,
                     has_managed_disk_bundle: inventory.disk.target_bundle_path.is_some(),
+                    shell_code_matched_release_id: Some(verified.id()),
                 };
                 // Durably record measured component instances + runtime set + installed bundle
                 // identity so offline `snapshot_from_journal` & `doctor_report` agree on FullyApplied!
@@ -1418,6 +1546,7 @@ impl UpgradeCoordinator {
                     Some(msg.clone()),
                     None,
                     false,
+                    false,
                 );
                 {
                     let mut st = self.inner.state.lock();
@@ -1484,8 +1613,12 @@ impl UpgradeCoordinator {
                     &deferred_components,
                     &deferred_reasons,
                     shell_restart_after_sync,
+                    explicit_shell_restart,
                 )?;
-                if explicit_shell_restart && hot_snap.shell_restart_required {
+                if explicit_shell_restart
+                    && !hot_snap.bundle_sync_pending
+                    && hot_snap.phase != UpdatePhase::RecoveryRequired
+                {
                     return self.restart_shell_locked(op, false);
                 }
                 Ok(hot_snap)
@@ -1504,6 +1637,7 @@ impl UpgradeCoordinator {
         plan_deferred_components: &[ComponentId],
         plan_deferred_reasons: &[DeferredComponentReason],
         shell_restart_after_sync: bool,
+        explicit_shell_restart: bool,
     ) -> UpdateResult<UpdateSnapshotDto> {
         let mut step_no = 2u32;
         let source_set_id = self
@@ -2295,6 +2429,12 @@ impl UpgradeCoordinator {
         let _ = bundle_synced;
         let post_inv = self.collect_runtime_inventory();
         let has_managed_disk = post_inv.disk.target_bundle_path.is_some();
+        let target_shell_fp =
+            extract_shell_code_fingerprint(&verified.component_path(ComponentId::Shell));
+        let shell_code_matched = verified
+            .payload()
+            .component(ComponentId::Shell)
+            .is_some_and(|s| shell_code_matches(&post_inv.shell, s, target_shell_fp.as_deref()));
         let eval = self.evaluate_live_status(
             &post_inv,
             verified,
@@ -2305,6 +2445,7 @@ impl UpgradeCoordinator {
             None,
             None,
             shell_restart_after_sync,
+            explicit_shell_restart,
         );
 
         let status = match eval.phase {
@@ -2326,7 +2467,9 @@ impl UpgradeCoordinator {
                     return Err(e);
                 }
             };
-            if eval.shell_restart_required {
+            if eval.shell_restart_required
+                && (!shell_code_matched || dep.pending_install_json.is_some())
+            {
                 dep.pending_shell_release_id = Some(verified.id());
             } else {
                 dep.pending_shell_release_id = None;
@@ -2342,6 +2485,7 @@ impl UpgradeCoordinator {
                 waiting_safe_reason: None,
                 recovery_required_reason: None,
                 has_managed_disk_bundle: has_managed_disk,
+                shell_code_matched_release_id: shell_code_matched.then_some(verified.id()),
             };
             if let Err(e) = self.inner.engine.journal().save_deployment(&dep) {
                 self.fail_attempt(tx_id, UpdatePhase::RuntimeCommitted, &e);
@@ -2388,6 +2532,35 @@ impl UpgradeCoordinator {
             .gc_unreferenced(self.inner.engine.journal(), keep_n);
 
         Ok(self.publish_snapshot())
+    }
+
+    /// Run a maintenance / boot-verification closure serialized under the coordinator's single
+    /// `op_lock` so incoming CLI/UI update mutations wait cleanly for BootReady completion.
+    pub fn run_serialized_maintenance<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _op = self.inner.op_lock.lock();
+        f()
+    }
+
+    /// Lightweight daemon health probe (`muxd_healthy`, `cored_healthy`, `cored_authority_ok`)
+    /// without hashing the `.app` bundle tree on disk (used for BootReady evidence).
+    pub fn probe_daemon_boot_health(&self) -> (bool, bool, bool) {
+        let cfg = self.inner.orch.config();
+        let muxd_healthy = cfg.muxd_socket.as_ref().is_some_and(|sock| {
+            MuxClient::connect(sock, &cfg.shell_version)
+                .and_then(|c| c.ping_detailed())
+                .is_ok()
+        });
+        let (cored_healthy, cored_authority_ok) = match cfg.cored_socket.as_ref() {
+            Some(sock) => CoredClient::new(sock.clone())
+                .ping_detailed()
+                .ok()
+                .map_or((false, false), |p| (true, p.active_generation > 0)),
+            None => (true, true),
+        };
+        (muxd_healthy, cored_healthy, cored_authority_ok)
     }
 
     /// Run reference-closure GC strictly under the coordinator's single `op_lock` (R09).
@@ -2591,6 +2764,79 @@ impl UpgradeCoordinator {
             .pending_shell_release_id
             .and_then(|id| self.inner.engine.open_verified(id).ok());
 
+        // Prefer syncing `.app` on disk via `SyncWhileShellAlive` WHILE the running Shell is still
+        // alive and interactive, so restart cutover only performs the fast sub-second handoff
+        // instead of blocking behind `_install-tx` (which would otherwise keep the screen blank
+        // for ~15s while copying + codesign-verifying the full `.app` bundle).
+        let mut needs_install_after_exit = pending_release.as_ref().is_some_and(|rel| {
+            snaildock_update::compute_bundle_tree_seal(&target_app)
+                .map(|s| s.tree_sha256 != rel.payload().bundle.tree_sha256)
+                .unwrap_or(true)
+        });
+        let has_installer_helper_override = self.inner.installer_helper_override.lock().is_some();
+        if needs_install_after_exit
+            && !has_installer_helper_override
+            && is_target_parent_writable(&target_app)
+        {
+            if let Some(ref rel) = pending_release {
+                let now = chrono::Utc::now().timestamp();
+                let sync_tx_id = format!("{tx_id}-presync");
+                let cur_tree = snaildock_update::compute_bundle_tree_seal(&target_app)
+                    .ok()
+                    .map(|s| s.tree_sha256);
+                let sync_req = InstallRequest {
+                    tx_id: sync_tx_id,
+                    nonce: uuid::Uuid::new_v4().to_string(),
+                    verified_release_id: rel.id(),
+                    expected_target_tree_sha256: cur_tree,
+                    expected_new_tree_sha256: Some(rel.payload().bundle.tree_sha256.clone()),
+                    recorded_target_path: target_app.clone(),
+                    channel: self.inner.engine.trust().channel,
+                    mode: InstallMode::SyncWhileShellAlive,
+                    expected_shell_pid: None,
+                    expected_shell_pid_start_identity: None,
+                    expected_helper_sha256: None,
+                    ready_ack_socket: None,
+                    silent_relaunch: silent,
+                    created_at_epoch: now,
+                    expires_at_epoch: Some(now.saturating_add(300)),
+                };
+                if execute_install_request(
+                    &sync_req,
+                    rel,
+                    self.inner.engine.trust(),
+                    self.inner.engine.adapter().as_ref(),
+                    self.inner.engine.journal(),
+                    None,
+                )
+                .is_ok()
+                {
+                    needs_install_after_exit = false;
+                    // Re-check safe-point after live disk sync in case user started a save/modal/drag.
+                    let post_sync_activity = self.inner.orch.capture_activity_inventory_fresh(0);
+                    if let Some((reason, unblock)) =
+                        check_shell_restart_safepoint(&post_sync_activity, silent)
+                    {
+                        let msg = format!("{reason} ({unblock})");
+                        {
+                            let mut st = self.inner.state.lock();
+                            st.snapshot.deferred_reason = Some(msg.clone());
+                            if st.snapshot.phase != UpdatePhase::AwaitingShellRestart {
+                                st.snapshot.phase = UpdatePhase::WaitingSafe;
+                            }
+                            st.snapshot.result = "waiting_safe".into();
+                        }
+                        self.publish_snapshot();
+                        return Err(UpdateError::new(
+                            ErrorStage::Restart,
+                            UpdateErrorCode::BusySafePoint,
+                            msg,
+                        ));
+                    }
+                }
+            }
+        }
+
         // Export coherent final HandoffEnvelope (routes, worktrees, unsaved drafts, selection,
         // scroll, base file revision, terminal scrolls) BEFORE stopping workers (R06)!
         let exported_handoff = match self
@@ -2687,14 +2933,8 @@ impl UpgradeCoordinator {
             return Err(e);
         }
 
-        // Check whether target_app already matches the pending release tree (full `verify_staged_bundle`
-        // + intent/mode check runs once inside `bind_restart_tx_to_synced_install_intent` below).
-        let needs_install_after_exit = pending_release.as_ref().is_some_and(|rel| {
-            snaildock_update::compute_bundle_tree_seal(&target_app)
-                .map(|s| s.tree_sha256 != rel.payload().bundle.tree_sha256)
-                .unwrap_or(true)
-        });
-
+        // `needs_install_after_exit` was evaluated above (and pre-synced via `SyncWhileShellAlive`
+        // whenever possible so the fast pre-synced relaunch path handles cutover without blank time).
         if needs_install_after_exit {
             let rel = pending_release.as_ref().unwrap();
             let canon_target = fs::canonicalize(&target_app).unwrap_or_else(|_| target_app.clone());
@@ -2887,9 +3127,168 @@ impl UpgradeCoordinator {
                 }
             }
 
-            let relaunch_res = if let Some(spawner) =
-                self.inner.detached_relauncher_override.lock().clone()
-            {
+            let detached_override = self.inner.detached_relauncher_override.lock().clone();
+            let use_dual_window_relay =
+                cfg!(target_os = "macos") && detached_override.is_none() && self.has_engine_owner_lock();
+
+            if use_dual_window_relay {
+                // Dual-Window Overlap Relay:
+                // 1. Finish ALL journal writes BEFORE dropping `engine.lock` (strict single-writer!).
+                // 2. Notify muxd of planned detach and stop Old Shell's UI Worker(s) while keeping
+                //    Old Shell's native `NSWindow`s & retained `IOSurface`s frozen on screen!
+                // 3. Unbind `shell-ctl.sock` path (keeping any open CLI response stream intact),
+                //    release `engine.lock`, bind private 0600 relay socket, and spawn New Shell.
+                // 4. Wait for New Shell's `CutoverComplete` (~350ms), hide Old Shell's windows
+                //    synchronously BEFORE sending `CutoverAck`, return snapshot so CLI flushes
+                //    cleanly, and exit Old Shell immediately!
+                // 5. On candidate crash/timeout: kill candidate, re-acquire `engine.lock`, re-bind
+                //    `shell-ctl.sock`, restart Old Shell's Worker + restore `exported_handoff`!
+                let saved_worker_spec = self.inner.orch.active_worker_spec();
+                let relay_mode = if silent {
+                    if relaunch_state.was_fullscreen && !relaunch_state.was_borderless_fullscreen {
+                        crate::relay::HandoffRelayMode::SilentBackgroundFullscreen
+                    } else {
+                        crate::relay::HandoffRelayMode::SilentBackground
+                    }
+                } else if relaunch_state.was_fullscreen && !relaunch_state.was_borderless_fullscreen
+                {
+                    crate::relay::HandoffRelayMode::Fullscreen
+                } else {
+                    crate::relay::HandoffRelayMode::Windowed
+                };
+
+                let relay_server = match crate::relay::HandoffRelayServer::bind(
+                    update_root,
+                    &tx_id,
+                    boot_nonce.clone(),
+                ) {
+                    Ok(srv) => srv,
+                    Err(e) => {
+                        let _ = snaildock_update::revoke_linked_restart_tx_from_install_intent(
+                            self.inner.engine.journal(),
+                            &tx_id,
+                        );
+                        cleanup_relaunch_files();
+                        let err = UpdateError::with_source(
+                            ErrorStage::Restart,
+                            UpdateErrorCode::Internal,
+                            "bind handoff relay socket",
+                            e,
+                        );
+                        self.fail_attempt(&tx_id, UpdatePhase::AwaitingShellRestart, &err);
+                        return Err(err);
+                    }
+                };
+
+                if let Some(ref mux_sock) = self.inner.orch.config().muxd_socket {
+                    if let Ok(cli) =
+                        MuxClient::connect(mux_sock, &self.inner.orch.config().shell_version)
+                    {
+                        let _ = cli.notify_client_detach("shell-restart", 300);
+                    }
+                }
+
+                // Mark attempt Committed BEFORE releasing engine.lock so New Shell's BootReady
+                // update to `FullyApplied / Completed` strictly happens-after Old Shell's writes!
+                {
+                    let mut st = self.inner.state.lock();
+                    st.active_tx_id = None;
+                    st.active_cancel = None;
+                    st.snapshot.can_cancel = false;
+                }
+                self.finish_attempt(&tx_id, AttemptStatus::Committed, None)?;
+                let snap = self.publish_snapshot();
+
+                self.inner.orch.stop_workers_keeping_windows_frozen();
+                self.inner.orch.unbind_control_socket_path();
+                self.release_engine_owner_lock();
+
+                let mut candidate = match crate::relay::spawn_relay_candidate_shell(
+                    &target_app,
+                    relay_server.socket_path(),
+                    &boot_nonce,
+                    relay_mode,
+                    silent,
+                ) {
+                    Ok(child) => child,
+                    Err(e) => {
+                        let _ = self.reacquire_engine_owner_lock();
+                        let _ = self.inner.orch.start_control_server();
+                        let _ = snaildock_update::revoke_linked_restart_tx_from_install_intent(
+                            self.inner.engine.journal(),
+                            &tx_id,
+                        );
+                        cleanup_relaunch_files();
+                        if let Some((w_bin, w_ver)) = saved_worker_spec {
+                            if self.inner.orch.start_initial_worker(&w_bin, &w_ver).is_ok() {
+                                if let Some(env) = exported_handoff {
+                                    let _ = self.inner.orch.deliver_initial_relaunch_handoff(
+                                        &tx_id,
+                                        env,
+                                        Duration::from_secs(2),
+                                    );
+                                }
+                            }
+                        }
+                        let err = UpdateError::with_source(
+                            ErrorStage::Restart,
+                            UpdateErrorCode::Internal,
+                            "spawn relay candidate Shell",
+                            e,
+                        );
+                        self.fail_attempt(&tx_id, UpdatePhase::AwaitingShellRestart, &err);
+                        return Err(err);
+                    }
+                };
+
+                let presenter = self.inner.orch.presenter();
+                match relay_server.wait_for_cutover(
+                    &mut candidate,
+                    Duration::from_secs(8),
+                    move || {
+                        presenter.hide_all_windows_immediately();
+                    },
+                ) {
+                    Ok(_new_pid) => {
+                        drop(relay_server);
+                        self.inner.orch.complete_relay_restart_exit();
+                        return Ok(snap);
+                    }
+                    Err(relay_err) => {
+                        let _ = candidate.kill();
+                        let _ = candidate.wait();
+                        drop(relay_server);
+                        let _ = self.reacquire_engine_owner_lock();
+                        let _ = self.inner.orch.start_control_server();
+                        let _ = snaildock_update::revoke_linked_restart_tx_from_install_intent(
+                            self.inner.engine.journal(),
+                            &tx_id,
+                        );
+                        cleanup_relaunch_files();
+                        if let Some((w_bin, w_ver)) = saved_worker_spec {
+                            if self.inner.orch.start_initial_worker(&w_bin, &w_ver).is_ok() {
+                                if let Some(env) = exported_handoff {
+                                    let _ = self.inner.orch.deliver_initial_relaunch_handoff(
+                                        &tx_id,
+                                        env,
+                                        Duration::from_secs(2),
+                                    );
+                                }
+                            }
+                        }
+                        let err = UpdateError::with_source(
+                            ErrorStage::Restart,
+                            UpdateErrorCode::Timeout,
+                            "replacement Shell failed dual-window relay cutover; kept running Shell intact",
+                            relay_err,
+                        );
+                        self.fail_attempt(&tx_id, UpdatePhase::AwaitingShellRestart, &err);
+                        return Err(err);
+                    }
+                }
+            }
+
+            let relaunch_res = if let Some(spawner) = detached_override {
                 spawner(&target_app, std::process::id(), silent)
             } else {
                 snaildock_platform::spawn_detached_app_relaunch_after_pid_with_options(
@@ -3153,6 +3552,7 @@ impl UpgradeCoordinator {
                 .map(|p| p.build_id.clone())
                 .unwrap_or_else(|| startup_shell.build_id.clone()),
             component_hash: startup_shell.component_hash.clone(),
+            shell_code_fingerprint: startup_shell.shell_code_fingerprint.clone(),
             pid: Some(startup_shell.pid),
             pid_start_identity: Some(startup_shell.pid_start_identity.clone()),
             exec_generation: 0,
@@ -3217,6 +3617,7 @@ impl UpgradeCoordinator {
                     .map(|p| p.build_id.clone())
                     .unwrap_or_else(|| format!("ui_worker-{}", pid.unwrap_or(0))),
                 component_hash: hash,
+                shell_code_fingerprint: None,
                 pid,
                 pid_start_identity: pid.and_then(snaildock_update::read_pid_start_identity),
                 exec_generation: 0,
@@ -3282,6 +3683,7 @@ impl UpgradeCoordinator {
                                 .unwrap_or_else(|| format!("muxd-pid-{}", p.daemon_pid))
                         },
                         component_hash: hash,
+                        shell_code_fingerprint: None,
                         pid: Some(p.daemon_pid),
                         pid_start_identity: snaildock_update::read_pid_start_identity(p.daemon_pid),
                         exec_generation: p.exec_generation,
@@ -3342,6 +3744,7 @@ impl UpgradeCoordinator {
                             .map(|cp| cp.build_id.clone())
                             .unwrap_or_else(|| format!("cored-pid-{}", p.daemon_pid)),
                         component_hash: hash,
+                        shell_code_fingerprint: None,
                         pid: Some(p.daemon_pid),
                         pid_start_identity: snaildock_update::read_pid_start_identity(p.daemon_pid),
                         exec_generation: 0,
@@ -3446,6 +3849,7 @@ impl UpgradeCoordinator {
                         .map(|hp| hp.build_id.clone())
                         .unwrap_or_else(|| "hook-disk-entry".into()),
                     component_hash: hash,
+                    shell_code_fingerprint: None,
                     pid: None,
                     pid_start_identity: None,
                     exec_generation: 0,
@@ -3949,11 +4353,14 @@ impl UpgradeCoordinator {
         waiting_safe_reason: Option<String>,
         recovery_reason: Option<String>,
         shell_restart_after_sync: bool,
+        force_shell_restart: bool,
     ) -> EvaluatedDeploymentStatus {
         let p = verified.payload();
+        let target_shell_fp =
+            extract_shell_code_fingerprint(&verified.component_path(ComponentId::Shell));
         let shell_matches = p
             .component(ComponentId::Shell)
-            .is_some_and(|s| s.sha256 == inv.shell.component_hash);
+            .is_some_and(|s| shell_code_matches(&inv.shell, s, target_shell_fp.as_deref()));
         let worker_matches = inv.worker.as_ref().map(|w| {
             p.component(ComponentId::UiWorker)
                 .is_some_and(|s| s.sha256 == w.component_hash)
@@ -3989,7 +4396,7 @@ impl UpgradeCoordinator {
             disk_sync_error,
             shell_update_required: shell_restart_after_sync
                 && has_managed_disk_bundle
-                && !shell_matches,
+                && (!shell_matches || force_shell_restart),
             boot_receipt_pending: false,
             cleanup_pending,
             deferred_components: deferred_components.to_vec(),
@@ -4009,6 +4416,12 @@ impl UpgradeCoordinator {
         unknown_side_effects: Vec<snaildock_domain::UnknownSideEffectNotice>,
     ) -> UpdateResult<UpdateSnapshotDto> {
         let post_inv = self.collect_runtime_inventory();
+        let target_shell_fp =
+            extract_shell_code_fingerprint(&verified.component_path(ComponentId::Shell));
+        let shell_code_matched = verified
+            .payload()
+            .component(ComponentId::Shell)
+            .is_some_and(|s| shell_code_matches(&post_inv.shell, s, target_shell_fp.as_deref()));
         let eval = self.evaluate_live_status(
             &post_inv,
             verified,
@@ -4018,7 +4431,8 @@ impl UpgradeCoordinator {
             None,
             waiting_safe_reason.clone(),
             recovery_reason.clone(),
-            post_inv.disk.target_bundle_path.is_some(),
+            post_inv.disk.target_bundle_path.is_some() && !shell_code_matched,
+            false,
         );
         let status_meta = DeploymentStatusMeta {
             deferred_components: eval.deferred_components.clone(),
@@ -4030,6 +4444,7 @@ impl UpgradeCoordinator {
             waiting_safe_reason,
             recovery_required_reason: recovery_reason,
             has_managed_disk_bundle: post_inv.disk.target_bundle_path.is_some(),
+            shell_code_matched_release_id: shell_code_matched.then_some(verified.id()),
         };
         let attempt_status = if eval.recovery_required {
             AttemptStatus::Recovering
@@ -4147,6 +4562,7 @@ impl UpgradeCoordinator {
                 build: worker_build,
                 build_id: worker_build_id,
                 component_hash: hash,
+                shell_code_fingerprint: None,
                 pid: Some(info.new_worker_pid),
                 pid_start_identity: info.new_worker_pid_start_identity.clone(),
                 exec_generation: 0,
@@ -5467,6 +5883,7 @@ fn unreachable_component(id: ComponentId) -> LiveComponentInventory {
         build: 0,
         build_id: String::new(),
         component_hash: String::new(),
+        shell_code_fingerprint: None,
         pid: None,
         pid_start_identity: None,
         exec_generation: 0,

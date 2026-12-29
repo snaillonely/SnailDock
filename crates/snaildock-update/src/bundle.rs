@@ -373,7 +373,7 @@ impl BundleAdapter for MacOsBundleAdapter {
                 ),
             ));
         }
-        for comp_id in ComponentId::ALL {
+        for comp_id in ComponentId::REQUIRED_TWO_PROCESS {
             let p = app_bundle.join(comp_id.bundle_rel_path());
             let meta = fs::symlink_metadata(&p).map_err(|_| {
                 UpdateError::new(
@@ -611,11 +611,13 @@ pub fn verify_bundle_structure_and_components(
         ));
     }
 
-    // Verify nested LSBackgroundOnly helper plists (`SnailDockMuxd.app`, `SnailDockCored.app`).
-    for (helper_rel, expected_exec, suffix) in [
-        ("Contents/Helpers/SnailDockMuxd.app", "snaildock-muxd", "muxd"),
-        ("Contents/Helpers/SnailDockCored.app", "snaildock-cored", "cored"),
-    ] {
+    // Verify nested LSBackgroundOnly helper plist (`SnailDockMuxd.app`, plus `SnailDockCored.app`
+    // only when verifying a legacy 5-component payload).
+    let mut helper_checks = vec![("Contents/Helpers/SnailDockMuxd.app", "snaildock-muxd", "muxd")];
+    if payload.component(ComponentId::Cored).is_some() {
+        helper_checks.push(("Contents/Helpers/SnailDockCored.app", "snaildock-cored", "cored"));
+    }
+    for (helper_rel, expected_exec, suffix) in helper_checks {
         let helper_dir = app_bundle.join(helper_rel);
         let hp = read_bundle_plist_meta(&helper_dir)?;
         let expected_id = format!("{}.{suffix}", payload.bundle_id);

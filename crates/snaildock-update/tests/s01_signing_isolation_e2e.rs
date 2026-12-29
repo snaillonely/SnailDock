@@ -271,13 +271,7 @@ fn main() {{
 
     let probe_ledger = dir.join("candidate_probe_ledger.jsonl");
     for (bin_name, role, protos) in [
-        (
-            "snaildock-ui-worker",
-            "ui_worker",
-            r#"{"surface":[1,1],"mux":[1,1],"cored":[1,1]}"#,
-        ),
         ("snaildock-muxd", "muxd", r#"{"mux":[1,1]}"#),
-        ("snaildock-cored", "cored", r#"{"cored":[1,1]}"#),
         ("snaildock-hook", "hook", r#"{"cored":[1,1]}"#),
     ] {
         compile_env_probe_macho(

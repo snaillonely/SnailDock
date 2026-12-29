@@ -25,14 +25,14 @@ pub use bundle::{
 };
 pub use contract::{
     compare_dotted_version, compute_bundle_tree_seal, decode_hex_32, encode_hex_lower,
-    parse_json_strict_no_duplicate_keys, parse_release_envelope, sha256_bytes_hex,
-    sha256_file_bytes, sha256_file_hex, validate_internal_relative_symlink,
-    validate_sha256_hex_strict, ArchiveSpec,
-    BundleSpec, BundleTreeSeal, ComponentId, ComponentSpec, EnvelopeSignature, ProtocolRange,
-    ReleaseChannel, ReleaseEnvelope, ReleaseId, ReleasePayload, DEV_BUNDLE_ID, ENVELOPE_FORMAT_V1,
-    MAX_ARCHIVE_BYTES, MAX_BUNDLE_ENTRY_COUNT, MAX_BUNDLE_TOTAL_BYTES, MAX_ENVELOPE_BYTES,
-    MIN_EXTRA_FREE_SPACE_BYTES, PRODUCT_NAME, RELEASE_ENVELOPE_ASSET_NAME,
-    RELEASE_SIGNING_DOMAIN_V1, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
+    extract_shell_code_fingerprint, parse_json_strict_no_duplicate_keys, parse_release_envelope,
+    sha256_bytes_hex, sha256_file_bytes, sha256_file_hex, validate_internal_relative_symlink,
+    validate_sha256_hex_strict, ArchiveSpec, BundleSpec, BundleTreeSeal, ComponentId,
+    ComponentSpec, EnvelopeSignature, ProtocolRange, ReleaseChannel, ReleaseEnvelope, ReleaseId,
+    ReleasePayload, DEV_BUNDLE_ID, ENVELOPE_FORMAT_V1, MAX_ARCHIVE_BYTES, MAX_BUNDLE_ENTRY_COUNT,
+    MAX_BUNDLE_TOTAL_BYTES, MAX_ENVELOPE_BYTES, MIN_EXTRA_FREE_SPACE_BYTES, PRODUCT_NAME,
+    RELEASE_ENVELOPE_ASSET_NAME, RELEASE_SIGNING_DOMAIN_V1, SHELL_CODE_FP_MARKER_PREFIX,
+    SHELL_CODE_FP_MARKER_SUFFIX, STABLE_BUNDLE_ID, UPDATE_ENGINE_SCHEMA_V1,
 };
 pub use errors::{ErrorStage, QuarantinePolicy, UpdateError, UpdateErrorCode, UpdateResult};
 pub use install::{
@@ -58,9 +58,10 @@ pub use journal::{
 };
 pub use planner::{
     check_hot_activity_deferral, check_shell_restart_safepoint, evaluate_deployment_outcome,
-    plan_activation, ActivationPlan, ActivationStep, ActivityInventory, DeferredComponentReason,
-    DeploymentStatusInput, DiskInventory, EvaluatedDeploymentStatus, LiveComponentInventory,
-    PlanOptions, RollbackSetSpec, RuntimeInventory, SessionPreservationContract,
+    plan_activation, plan_activation_with_shell_fp, shell_code_matches, ActivationPlan,
+    ActivationStep, ActivityInventory, DeferredComponentReason, DeploymentStatusInput,
+    DiskInventory, EvaluatedDeploymentStatus, LiveComponentInventory, PlanOptions,
+    RollbackSetSpec, RuntimeInventory, SessionPreservationContract,
 };
 pub use source::{
     validate_github_repo_slug, CandidateArchiveLocation, GitHubReleaseSource, LocalFileSource,
@@ -99,7 +100,7 @@ impl Default for UpdatePolicy {
         Self {
             auto_check: true,
             auto_install: false,
-            allow_background_shell_restart: false,
+            allow_background_shell_restart: true,
             check_interval_secs: 600,
             keep_recent_healthy_releases: 2,
         }
@@ -573,7 +574,15 @@ impl UpdateEngine {
         inventory: &RuntimeInventory,
         opts: PlanOptions,
     ) -> ActivationPlan {
-        plan_activation(release.payload(), release.id(), inventory, opts)
+        let target_shell_fp =
+            extract_shell_code_fingerprint(&release.component_path(ComponentId::Shell));
+        plan_activation_with_shell_fp(
+            release.payload(),
+            release.id(),
+            inventory,
+            opts,
+            target_shell_fp.as_deref(),
+        )
     }
 
     /// Re-open and cryptographically verify a staged release while ATOMICALLY holding a live
@@ -1371,7 +1380,9 @@ impl UpdateEngine {
             Some(inst.component_hash == target_spec.sha256)
         };
 
-        let shell_matches_target = role_matches(ComponentId::Shell).unwrap_or(false);
+        let shell_matches_target = role_matches(ComponentId::Shell).unwrap_or(false)
+            || (dep.desired_release_id.is_some()
+                && dep.status_meta.shell_code_matched_release_id == dep.desired_release_id);
         let worker_matches_target = role_matches(ComponentId::UiWorker);
         let muxd_matches_target = role_matches(ComponentId::Muxd);
         let cored_matches_target = role_matches(ComponentId::Cored);
@@ -1406,11 +1417,17 @@ impl UpdateEngine {
         });
         let boot_receipt_pending = dep.pending_install_json.as_deref().is_some_and(|raw| {
             serde_json::from_str::<DurableInstallIntent>(raw).is_ok_and(|intent| {
-                self.journal
-                    .load_boot_receipt(&intent.tx_id)
-                    .ok()
-                    .flatten()
-                    .is_none()
+                let needs_shell_boot_confirm = !shell_matches_target
+                    || dep.pending_shell_release_id.is_some()
+                    || intent.mode == InstallMode::InstallAfterShellExit
+                    || intent.linked_restart.is_some();
+                needs_shell_boot_confirm
+                    && self
+                        .journal
+                        .load_boot_receipt(&intent.tx_id)
+                        .ok()
+                        .flatten()
+                        .is_none()
             })
         });
 

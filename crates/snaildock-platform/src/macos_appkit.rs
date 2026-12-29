@@ -9,20 +9,23 @@ use std::sync::atomic::{
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
-    NSApplicationActivationOptions as ActOpt, NSBitmapImageFileType, NSBitmapImageRep,
-    NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
-    NSHapticFeedbackPerformer, NSImage, NSPasteboard, NSRunningApplication, NSScreen, NSWindow,
-    NSWindowAnimationBehavior as Anim, NSWindowCollectionBehavior as Coll, NSWindowOcclusionState,
-    NSWindowStyleMask as Mask, NSWorkspace,
+    NSApplicationActivationOptions as ActOpt, NSBackingStoreType, NSBitmapImageFileType,
+    NSBitmapImageRep, NSColor, NSHapticFeedbackManager, NSHapticFeedbackPattern,
+    NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSImage, NSPasteboard,
+    NSRunningApplication, NSScreen, NSWindow, NSWindowAnimationBehavior as Anim,
+    NSWindowCollectionBehavior as Coll, NSWindowOcclusionState, NSWindowStyleMask as Mask,
+    NSWorkspace,
 };
 use objc2_foundation::{
     NSBundle, NSData, NSDictionary, NSDistributedNotificationCenter, NSFileManager, NSNotification,
-    NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults, NSURL,
+    NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSUserDefaults,
+    NSURL,
 };
+use snaildock_domain::WindowRelaunchRecord;
 
 use crate::{
     compute_next_display_rect, display_local_visible_rect, is_split_view_tiled_fullscreen,
@@ -36,6 +39,10 @@ struct RawCFUUIDBytes {
     bytes: [u8; 16],
 }
 
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSApp: *mut AnyObject;
+}
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
@@ -60,6 +67,8 @@ struct AppKitState {
     hidden_fs: HashSet<usize>,
     transitioning_fs: HashSet<usize>,
     failed_fs: HashSet<usize>,
+    relay_cover_win_ptr: usize,
+    relay_cover_timer_ptr: usize,
 }
 
 static CACHED_DARK_MODE: AtomicU8 = AtomicU8::new(0);
@@ -77,15 +86,24 @@ pub(crate) fn ns(s: &str) -> Retained<NSString> {
 pub(crate) fn win_ptr(w: &NSWindow) -> usize {
     (w as *const NSWindow) as usize
 }
+fn is_nsapp_initialized() -> bool {
+    unsafe { !NSApp.is_null() }
+}
 fn on_mt<T: Default>(f: impl FnOnce(MainThreadMarker) -> T) -> T {
     MainThreadMarker::new().map_or_else(T::default, f)
 }
-fn app(mtm: MainThreadMarker) -> Retained<NSApplication> {
-    NSApplication::sharedApplication(mtm)
+fn try_app(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
+    // CRITICAL: Never call `NSApplication::sharedApplication` before GPUI initializes
+    // `[GPUIApplication sharedApplication]`, otherwise Cocoa permanently instantiates a plain
+    // `NSApplication` lacking GPUI's `platform` ivar!
+    is_nsapp_initialized().then(|| NSApplication::sharedApplication(mtm))
 }
 
 pub(crate) fn for_each_window(mtm: MainThreadMarker, mut f: impl FnMut(&NSWindow)) {
-    let wins = app(mtm).windows();
+    let Some(a) = try_app(mtm) else {
+        return;
+    };
+    let wins = a.windows();
     for i in 0..wins.count() {
         f(&wins.objectAtIndex(i));
     }
@@ -229,6 +247,7 @@ define_class!(
         }
         #[unsafe(method(onDidEnterFullScreen:))]
         fn on_did_enter_fullscreen(&self, n: &NSNotification) {
+            dismiss_fullscreen_relay_cover_on_mt();
             let Some(o) = n.object() else { return };
             let ptr = (&*o as *const AnyObject) as usize;
             let was = {
@@ -240,7 +259,9 @@ define_class!(
             if was {
                 if let (Some(mtm), Some(win)) = (MainThreadMarker::new(), o.downcast_ref::<NSWindow>()) {
                     if macos_is_frontmost_this_app_bundle() {
-                        activate_app_now(&app(mtm));
+                        if let Some(a) = try_app(mtm) {
+                            activate_app_now(&a);
+                        }
                         win.makeKeyAndOrderFront(None);
                     }
                     reveal_window_smooth(win, 0.14);
@@ -249,11 +270,16 @@ define_class!(
         }
         #[unsafe(method(onDidFailToEnterFullScreen:))]
         fn on_did_fail_enter_fullscreen(&self, n: &NSNotification) {
+            dismiss_fullscreen_relay_cover_on_mt();
             if let Some(p) = notif_ptr(n) {
                 let mut st = state();
                 st.transitioning_fs.remove(&p);
                 st.failed_fs.insert(p);
             }
+        }
+        #[unsafe(method(onRelayCoverFailsafeTick:))]
+        fn on_relay_cover_failsafe_tick(&self, _: &NSTimer) {
+            dismiss_fullscreen_relay_cover_on_mt();
         }
         #[unsafe(method(onExitFullScreen:))]
         fn on_exit_fullscreen(&self, n: &NSNotification) {
@@ -275,7 +301,9 @@ fn refresh_cached_dark_mode() {
 }
 
 fn refresh_cached_key_display(mtm: MainThreadMarker) {
-    let a = app(mtm);
+    let Some(a) = try_app(mtm) else {
+        return;
+    };
     let fb = NSScreen::mainScreen(mtm).or_else(|| {
         let s = NSScreen::screens(mtm);
         (s.count() > 0).then(|| s.objectAtIndex(0))
@@ -298,7 +326,10 @@ fn refresh_cached_key_display(mtm: MainThreadMarker) {
 }
 
 fn refresh_cached_window_occlusion(mtm: MainThreadMarker) {
-    let hidden = app(mtm).isHidden();
+    let Some(a) = try_app(mtm) else {
+        return;
+    };
+    let hidden = a.isHidden();
     let (mut per_win, mut normal, mut any_vis) = (HashMap::new(), 0usize, false);
     for_each_window(mtm, |w| {
         let (vis, mini) = (w.isVisible(), w.isMiniaturized());
@@ -323,7 +354,7 @@ fn ensure_observers_registered() {
     if CACHED_DARK_MODE.load(Acquire) == 0 {
         refresh_cached_dark_mode();
     }
-    if crate::is_remote_worker_mode() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
@@ -477,7 +508,7 @@ pub fn macos_is_frontmost_this_app_bundle() -> bool {
 }
 
 pub fn perform_haptic_feedback() {
-    if crate::is_remote_worker_mode() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
         return;
     }
     let Some(_mtm) = MainThreadMarker::new() else {
@@ -500,11 +531,13 @@ pub fn trash_item_at_path(path: &Path) -> Result<(), String> {
 }
 
 pub fn bring_all_windows_to_front() {
-    if crate::is_remote_worker_mode() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
         return;
     }
     on_mt(|m| {
-        let a = app(m);
+        let Some(a) = try_app(m) else {
+            return;
+        };
         #[allow(deprecated)]
         a.activateIgnoringOtherApps(true);
         a.arrangeInFront(None);
@@ -546,10 +579,13 @@ pub(crate) fn rasterize_svg_to_nsimage(
 }
 
 pub fn apply_macos_native_menu_polish() {
-    if crate::is_remote_worker_mode() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
         return;
     }
-    let Some(menu) = MainThreadMarker::new().and_then(|m| app(m).mainMenu()) else {
+    let Some(menu) = MainThreadMarker::new()
+        .and_then(try_app)
+        .and_then(|a| a.mainMenu())
+    else {
         return;
     };
     let count = menu.numberOfItems();
@@ -710,14 +746,16 @@ pub fn bind_macos_window_uid_with_size_hint(
     width_pt: f32,
     height_pt: f32,
 ) {
-    if crate::is_remote_worker_mode() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     ensure_observers_registered();
-    let a = app(mtm);
+    let Some(a) = try_app(mtm) else {
+        return;
+    };
     let chosen = is_active
         .then(|| a.keyWindow().map(|w| win_ptr(&w)))
         .flatten()
@@ -750,12 +788,12 @@ pub fn bind_macos_window_uid_with_size_hint(
 }
 
 pub fn bind_macos_window_uid_to_key_window(window_uid: u64) {
-    if crate::is_remote_worker_mode() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
         return;
     }
     on_mt(|mtm| {
         ensure_observers_registered();
-        if let Some(w) = app(mtm).keyWindow() {
+        if let Some(w) = try_app(mtm).and_then(|a| a.keyWindow()) {
             bind_window_ptr(mtm, window_uid, win_ptr(&w));
         }
     });
@@ -785,7 +823,7 @@ fn find_nswindow_for_uid(
     window_uid: u64,
     visible_only: bool,
 ) -> Option<Retained<NSWindow>> {
-    let wins = app(mtm).windows();
+    let wins = try_app(mtm)?.windows();
     let mapped = lookup_bound_nswindow_ptr(window_uid);
     let (mut target, mut sole, mut cnt) = (None, None, 0usize);
     for i in 0..wins.count() {
@@ -836,7 +874,8 @@ pub fn move_key_window_to_next_display() -> Result<String, String> {
     if crate::is_remote_worker_mode() {
         return Err("远程渲染模式下请在主窗口执行跨屏移动".into());
     }
-    let a = app(MainThreadMarker::new().ok_or("无法获取应用窗口状态")?);
+    let a = try_app(MainThreadMarker::new().ok_or("无法获取应用窗口状态")?)
+        .ok_or("应用尚未完成初始化")?;
     let win = a
         .keyWindow()
         .or_else(|| a.mainWindow())
@@ -868,11 +907,13 @@ pub fn move_key_window_to_next_display() -> Result<String, String> {
 // ─── Unified Fullscreen & Overlap Handoff Window Choreographer ──────────────
 
 pub fn macos_prepare_app_for_fullscreen_restore() {
-    if crate::is_remote_worker_mode() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
         return;
     }
     on_mt(|mtm| {
-        activate_app_now(&app(mtm));
+        if let Some(a) = try_app(mtm) {
+            activate_app_now(&a);
+        }
         for_each_window(mtm, |w| {
             if w.isVisible() && w.level() == 0 && !w.styleMask().contains(Mask::FullScreen) {
                 ensure_fullscreen_primary(w);
@@ -895,7 +936,9 @@ fn prepare_unshown_windows(
     };
     if fs_primary {
         ensure_observers_registered();
-        activate_app_now(&app(mtm));
+        if let Some(a) = try_app(mtm) {
+            activate_app_now(&a);
+        }
     }
     let mut any = false;
     for_each_window(mtm, |w| {
@@ -931,7 +974,9 @@ fn apply_to_pending(pending: HashSet<usize>, activate: bool, mut f: impl FnMut(&
         return false;
     };
     if activate {
-        activate_app_now(&app(mtm));
+        if let Some(a) = try_app(mtm) {
+            activate_app_now(&a);
+        }
     }
     let mut any = false;
     for_each_window(mtm, |w| {
@@ -995,7 +1040,9 @@ pub fn macos_request_window_enter_fullscreen(window_uid: u64, activate_app: bool
         }
         ensure_fullscreen_primary(&w);
         if activate_app {
-            activate_app_now(&app(mtm));
+            if let Some(a) = try_app(mtm) {
+                activate_app_now(&a);
+            }
             w.makeKeyAndOrderFront(None);
         } else {
             w.orderFrontRegardless();
@@ -1028,6 +1075,566 @@ pub fn macos_reveal_hidden_fullscreen_windows_background() {
         w.setAlphaValue(1.0);
         w.orderBack(None);
         w.setAnimationBehavior(Anim::Default);
+    });
+}
+
+// ─── Unified 2-Process App + Muxd Dual-Window Relay AppKit Helpers ──────────
+
+/// Dispatch a closure asynchronously onto the macOS AppKit main queue via GCD.
+pub fn run_on_macos_main_async<F: FnOnce() + Send + 'static>(f: F) {
+    #[link(name = "System")]
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+    extern "C" fn trampoline<F: FnOnce() + Send + 'static>(ctx: *mut c_void) {
+        let boxed = unsafe { Box::from_raw(ctx.cast::<F>()) };
+        boxed();
+    }
+    let ctx = Box::into_raw(Box::new(f)).cast::<c_void>();
+    unsafe {
+        dispatch_async_f(&_dispatch_main_q as *const c_void, ctx, trampoline::<F>);
+    }
+}
+
+/// Execute a closure synchronously on the macOS AppKit main thread (runs inline if already on main).
+pub fn run_on_macos_main_sync_any<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> R {
+    if MainThreadMarker::new().is_some() {
+        return f();
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    run_on_macos_main_async(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv()
+        .expect("macOS main thread synchronous dispatch channel closed")
+}
+
+/// Return true when this `NSApplication` is currently the active foreground app.
+pub fn macos_is_this_app_active() -> bool {
+    if crate::is_remote_worker_mode() {
+        return true;
+    }
+    run_on_macos_main_sync_any(|| {
+        MainThreadMarker::new()
+            .and_then(try_app)
+            .is_some_and(|a| a.isActive())
+    })
+}
+
+fn dismiss_fullscreen_relay_cover_on_mt() {
+    let (cover_ptr, timer_ptr) = {
+        let mut st = state();
+        (
+            std::mem::replace(&mut st.relay_cover_win_ptr, 0),
+            std::mem::replace(&mut st.relay_cover_timer_ptr, 0),
+        )
+    };
+    unsafe {
+        if timer_ptr != 0 {
+            if let Some(t) = Retained::from_raw(timer_ptr as *mut NSTimer) {
+                t.invalidate();
+            }
+        }
+        if cover_ptr != 0 {
+            if let Some(w) = Retained::from_raw(cover_ptr as *mut NSWindow) {
+                if let Some(cat) = AnyClass::get(c"CATransaction") {
+                    let _: () = msg_send![cat, begin];
+                    let _: () = msg_send![cat, setDisableActions: Bool::YES];
+                }
+                w.orderOut(None);
+                w.close();
+                if let Some(cat) = AnyClass::get(c"CATransaction") {
+                    let _: () = msg_send![cat, commit];
+                    let _: () = msg_send![cat, flush];
+                }
+            }
+        }
+    }
+}
+
+/// Capture live native GPUI `NSWindow` states on the main thread for 2-phase dual-window relay.
+///
+/// Returns `(is_app_active, deferral_reason, records)`:
+/// - `deferral_reason` is `Some(...)` if any native fullscreen animation is in flight, an AppKit
+///   modal panel / attached sheet is open, Split View tiled fullscreen is active, or multiple
+///   windows are simultaneously in native fullscreen (`docs/architecture.md`).
+pub fn macos_capture_live_app_windows_for_relay() -> (bool, Option<String>, Vec<WindowRelaunchRecord>)
+{
+    if crate::is_remote_worker_mode() {
+        return (false, None, Vec::new());
+    }
+    run_on_macos_main_sync_any(|| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return (false, None, Vec::new());
+        };
+        let Some(a) = try_app(mtm) else {
+            return (false, None, Vec::new());
+        };
+        ensure_observers_registered();
+        let is_active = a.isActive();
+        let dark = is_macos_dark_mode();
+
+        let (transitioning, ptr_to_uid, cover_ptr) = {
+            let st = state();
+            let rev: HashMap<usize, u64> = st.uid_to_ptr.iter().map(|(&u, &p)| (p, u)).collect();
+            (!st.transitioning_fs.is_empty(), rev, st.relay_cover_win_ptr)
+        };
+        if transitioning {
+            return (
+                is_active,
+                Some("fullscreen_transition_in_progress".into()),
+                Vec::new(),
+            );
+        }
+        if a.modalWindow().is_some() {
+            return (
+                is_active,
+                Some("native_modal_window_active".into()),
+                Vec::new(),
+            );
+        }
+
+        let key_ptr = a
+            .keyWindow()
+            .or_else(|| a.mainWindow())
+            .map(|w| win_ptr(&w));
+        let screens = NSScreen::screens(mtm);
+        let default_screen = NSScreen::mainScreen(mtm)
+            .or_else(|| (screens.count() > 0).then(|| screens.objectAtIndex(0)));
+
+        let wins = a.windows();
+        let mut records = Vec::new();
+        let mut fullscreen_count = 0usize;
+        let mut split_view_detected = false;
+        let mut sheet_detected = false;
+        let mut fallback_uid = 10_000u64;
+
+        for i in 0..wins.count() {
+            let w = wins.objectAtIndex(i);
+            let ptr = win_ptr(&w);
+            if ptr == cover_ptr || w.level() != 0 {
+                continue;
+            }
+            let vis = w.isVisible();
+            let mini = w.isMiniaturized();
+            if !vis && !mini {
+                continue;
+            }
+            if w.attachedSheet().is_some() {
+                sheet_detected = true;
+            }
+            let is_fs = w.styleMask().contains(Mask::FullScreen);
+            let scr = w.screen().or_else(|| default_screen.clone());
+            let wf = w.frame();
+            if is_fs {
+                fullscreen_count += 1;
+                if let Some(ref s) = scr {
+                    if is_split_view_tiled_fullscreen(is_fs, wf.size.width, s.frame().size.width) {
+                        split_view_detected = true;
+                    }
+                }
+            }
+            let mut disp_idx = 1u32;
+            if let Some(ref s) = scr {
+                let want_cg = screen_display_id(s);
+                for idx in 0..screens.count() {
+                    let cand = screens.objectAtIndex(idx);
+                    if want_cg.is_some() && screen_display_id(&cand) == want_cg {
+                        disp_idx = idx as u32 + 1;
+                        break;
+                    }
+                }
+            }
+            let uid = ptr_to_uid.get(&ptr).copied().unwrap_or_else(|| {
+                fallback_uid += 1;
+                fallback_uid
+            });
+            let title = w.title().to_string();
+            let kind = if records.is_empty() {
+                "main".to_string()
+            } else {
+                "secondary".to_string()
+            };
+            records.push(WindowRelaunchRecord {
+                window_id: uid,
+                kind,
+                title,
+                frame: [wf.origin.x, wf.origin.y, wf.size.width, wf.size.height],
+                display_id: disp_idx,
+                display_uuid: scr.as_deref().and_then(screen_display_uuid),
+                was_fullscreen: is_fs,
+                was_borderless_fullscreen: false,
+                was_minimized: mini,
+                is_active: Some(ptr) == key_ptr,
+                is_dark_mode: dark,
+            });
+        }
+
+        let deferral = if sheet_detected {
+            Some("native_attached_sheet_active".into())
+        } else if split_view_detected {
+            Some("split_view_fullscreen_deferred".into())
+        } else if fullscreen_count > 1 {
+            Some("multi_window_fullscreen_deferred".into())
+        } else {
+            None
+        };
+
+        (is_active, deferral, records)
+    })
+}
+
+fn find_screen_for_uuid_or_frame(
+    mtm: MainThreadMarker,
+    want_uuid: Option<&str>,
+    frame: [f64; 4],
+) -> Option<Retained<NSScreen>> {
+    let screens = NSScreen::screens(mtm);
+    if let Some(want) = want_uuid.filter(|s| !s.trim().is_empty()) {
+        for i in 0..screens.count() {
+            let s = screens.objectAtIndex(i);
+            if screen_display_uuid(&s).is_some_and(|u| u.eq_ignore_ascii_case(want)) {
+                return Some(s);
+            }
+        }
+    }
+    let rect = NSRect::new(
+        NSPoint::new(frame[0], frame[1]),
+        NSSize::new(frame[2], frame[3]),
+    );
+    for i in 0..screens.count() {
+        let s = screens.objectAtIndex(i);
+        let sf = s.frame();
+        let ix0 = rect.origin.x.max(sf.origin.x);
+        let iy0 = rect.origin.y.max(sf.origin.y);
+        let ix1 = (rect.origin.x + rect.size.width).min(sf.origin.x + sf.size.width);
+        let iy1 = (rect.origin.y + rect.size.height).min(sf.origin.y + sf.size.height);
+        if (ix1 - ix0) >= 80.0 && (iy1 - iy0) >= 60.0 {
+            return Some(s);
+        }
+    }
+    NSScreen::mainScreen(mtm).or_else(|| (screens.count() > 0).then(|| screens.objectAtIndex(0)))
+}
+
+/// Place Standby `App B`'s hidden (`alphaValue == 0.0`, `ignoresMouseEvents == YES`) `NSWindow`s
+/// onto the exact target display/frame BEFORE `gpui::force_render_all_macos_windows_synchronously()`.
+pub fn macos_apply_standby_window_geometries(
+    records: &[WindowRelaunchRecord],
+    fullscreen_warmup: bool,
+) {
+    if crate::is_remote_worker_mode() || records.is_empty() {
+        return;
+    }
+    let recs = records.to_vec();
+    run_on_macos_main_sync_any(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        ensure_observers_registered();
+        unsafe {
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, begin];
+                let _: () = msg_send![cat, setDisableActions: Bool::YES];
+            }
+        }
+        for rec in &recs {
+            let Some(win) = find_nswindow_for_uid(mtm, rec.window_id, false) else {
+                continue;
+            };
+            let target_rect = if fullscreen_warmup && rec.was_fullscreen {
+                find_screen_for_uuid_or_frame(mtm, rec.display_uuid.as_deref(), rec.frame)
+                    .map_or_else(
+                        || {
+                            NSRect::new(
+                                NSPoint::new(rec.frame[0], rec.frame[1]),
+                                NSSize::new(rec.frame[2].max(800.0), rec.frame[3].max(600.0)),
+                            )
+                        },
+                        |s| s.frame(),
+                    )
+            } else {
+                NSRect::new(
+                    NSPoint::new(rec.frame[0], rec.frame[1]),
+                    NSSize::new(rec.frame[2].max(480.0), rec.frame[3].max(360.0)),
+                )
+            };
+            win.setAnimationBehavior(Anim::None);
+            win.setAlphaValue(0.0);
+            unsafe {
+                let _: () = msg_send![&*win, setIgnoresMouseEvents: Bool::YES];
+            }
+            ensure_fullscreen_primary(&win);
+            win.setFrame_display(target_rect, false);
+            win.orderBack(None);
+        }
+        unsafe {
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, commit];
+                let _: () = msg_send![cat, flush];
+            }
+        }
+    });
+}
+
+/// Show a temporary opaque fullscreen relay cover window on the active fullscreen Space
+/// (`MoveToActiveSpace | FullScreenAuxiliary | Stationary | Transient | IgnoresCycle`,
+/// `ignoresMouseEvents = YES`, 950ms failsafe timer; NEVER `CanJoinAllSpaces`).
+pub fn macos_show_fullscreen_relay_cover(display_uuid: Option<&str>, bg_rgb_hex: u32) {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
+        return;
+    }
+    let uuid_owned = display_uuid.map(str::to_string);
+    run_on_macos_main_sync_any(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        ensure_observers_registered();
+        dismiss_fullscreen_relay_cover_on_mt();
+        let Some(scr) =
+            find_screen_for_uuid_or_frame(mtm, uuid_owned.as_deref(), [0.0, 0.0, 1440.0, 900.0])
+        else {
+            return;
+        };
+        let frame = scr.frame();
+        let cover = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                mtm.alloc::<NSWindow>(),
+                frame,
+                Mask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        let r = ((bg_rgb_hex >> 16) & 0xFF) as f64 / 255.0;
+        let g = ((bg_rgb_hex >> 8) & 0xFF) as f64 / 255.0;
+        let b = (bg_rgb_hex & 0xFF) as f64 / 255.0;
+        cover.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            r, g, b, 1.0,
+        )));
+        cover.setCollectionBehavior(
+            Coll::MoveToActiveSpace
+                | Coll::FullScreenAuxiliary
+                | Coll::Stationary
+                | Coll::Transient
+                | Coll::IgnoresCycle,
+        );
+        cover.setAnimationBehavior(Anim::None);
+        unsafe {
+            let _: () = msg_send![&*cover, setLevel: 25isize];
+            let _: () = msg_send![&*cover, setIgnoresMouseEvents: Bool::YES];
+            let _: () = msg_send![&*cover, setOpaque: Bool::YES];
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, begin];
+                let _: () = msg_send![cat, setDisableActions: Bool::YES];
+            }
+            cover.setFrame_display(frame, true);
+            cover.orderFrontRegardless();
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, commit];
+                let _: () = msg_send![cat, flush];
+            }
+        }
+        let obs: Retained<AppObserver> = unsafe { msg_send![AppObserver::alloc(), init] };
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.95,
+                &obs,
+                sel!(onRelayCoverFailsafeTick:),
+                None,
+                false,
+            )
+        };
+        let _ = Retained::into_raw(obs);
+        let mut st = state();
+        st.relay_cover_win_ptr = Retained::into_raw(cover) as usize;
+        st.relay_cover_timer_ptr = Retained::into_raw(timer) as usize;
+    });
+}
+
+/// Immediately dismiss any active fullscreen relay cover window.
+pub fn macos_dismiss_fullscreen_relay_cover() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
+        return;
+    }
+    run_on_macos_main_sync_any(dismiss_fullscreen_relay_cover_on_mt);
+}
+
+/// Reveal Standby `App B`'s pre-painted `NSWindow`s at Phase 2 visual cutover inside an atomic
+/// zero-animation `CATransaction`:
+/// - Flips `ignoresMouseEvents = NO` and `alphaValue = 1.0`.
+/// - Preserves exact z-order, keeping minimized windows unexpanded and background fullscreen
+///   windows hidden (`orderOut`) until user activation.
+/// - Focuses ONLY the originally active window when `activate_focused && !silent_background`.
+/// - Dispatches a single native `toggleFullScreen:` when `enter_fullscreen` is true.
+pub fn macos_reveal_standby_windows_for_cutover(
+    records: &[WindowRelaunchRecord],
+    activate_focused: bool,
+    silent_background: bool,
+    enter_fullscreen: bool,
+) {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
+        return;
+    }
+    let recs = records.to_vec();
+    run_on_macos_main_sync_any(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(a) = try_app(mtm) else {
+            return;
+        };
+        ensure_observers_registered();
+        unsafe {
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, begin];
+                let _: () = msg_send![cat, setDisableActions: Bool::YES];
+            }
+        }
+
+        let mut focused_win: Option<Retained<NSWindow>> = None;
+        let mut fs_win: Option<Retained<NSWindow>> = None;
+
+        if recs.is_empty() {
+            for_each_window(mtm, |w| {
+                if w.level() != 0 {
+                    return;
+                }
+                unsafe {
+                    let _: () = msg_send![w, setIgnoresMouseEvents: Bool::NO];
+                }
+                w.setAlphaValue(1.0);
+                if silent_background {
+                    w.orderBack(None);
+                } else {
+                    w.makeKeyAndOrderFront(None);
+                }
+                w.setAnimationBehavior(Anim::Default);
+            });
+        } else {
+            // Iterate back-to-front (`recs.iter().rev()`) so WindowServer z-order matches `App A`.
+            for rec in recs.iter().rev() {
+                let Some(win) = find_nswindow_for_uid(mtm, rec.window_id, false) else {
+                    continue;
+                };
+                if rec.was_minimized {
+                    // Keep minimized windows unexpanded (`docs/architecture.md`).
+                    win.orderOut(None);
+                    unsafe {
+                        let _: () = msg_send![&*win, setIgnoresMouseEvents: Bool::NO];
+                    }
+                    win.setAlphaValue(1.0);
+                    win.setAnimationBehavior(Anim::Default);
+                    win.miniaturize(None);
+                    continue;
+                }
+                if silent_background && rec.was_fullscreen {
+                    // Background fullscreen: stay hidden off-screen without stealing Space/focus;
+                    // `SnailDockWorkspaceView` restores fullscreen when the user activates the app.
+                    win.orderOut(None);
+                    unsafe {
+                        let _: () = msg_send![&*win, setIgnoresMouseEvents: Bool::NO];
+                    }
+                    win.setAlphaValue(1.0);
+                    win.setAnimationBehavior(Anim::Default);
+                    continue;
+                }
+
+                unsafe {
+                    let _: () = msg_send![&*win, setIgnoresMouseEvents: Bool::NO];
+                }
+                win.setAlphaValue(1.0);
+                if silent_background {
+                    win.orderBack(None);
+                } else {
+                    win.orderFrontRegardless();
+                }
+                win.setAnimationBehavior(Anim::Default);
+
+                if rec.is_active || focused_win.is_none() {
+                    focused_win = Some(win.clone());
+                }
+                if enter_fullscreen && rec.was_fullscreen {
+                    fs_win = Some(win);
+                }
+            }
+        }
+
+        if activate_focused && !silent_background {
+            activate_app_now(&a);
+            if let Some(ref fw) = focused_win {
+                fw.makeKeyAndOrderFront(None);
+            }
+        }
+
+        unsafe {
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, commit];
+                let _: () = msg_send![cat, flush];
+            }
+        }
+
+        refresh_cached_key_display(mtm);
+        refresh_cached_window_occlusion(mtm);
+
+        if let Some(w) = fs_win {
+            if !w.styleMask().contains(Mask::FullScreen) {
+                ensure_fullscreen_primary(&w);
+                activate_app_now(&a);
+                w.makeKeyAndOrderFront(None);
+                w.toggleFullScreen(None);
+            } else {
+                dismiss_fullscreen_relay_cover_on_mt();
+            }
+        }
+    });
+}
+
+/// Instantly hide all `NSWindow`s of Old `App A` in an atomic zero-animation `CATransaction`
+/// immediately after Candidate `App B` presents its pre-painted window(s).
+pub fn macos_hide_all_windows_immediately() {
+    if crate::is_remote_worker_mode() || !is_nsapp_initialized() {
+        return;
+    }
+    run_on_macos_main_sync_any(|| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        unsafe {
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, begin];
+                let _: () = msg_send![cat, setDisableActions: Bool::YES];
+            }
+            for_each_window(mtm, |w| {
+                w.setAnimationBehavior(Anim::None);
+                let _: () = msg_send![w, setIgnoresMouseEvents: Bool::YES];
+                w.orderOut(None);
+            });
+            if let Some(cat) = AnyClass::get(c"CATransaction") {
+                let _: () = msg_send![cat, commit];
+                let _: () = msg_send![cat, flush];
+            }
+        }
+    });
+}
+
+/// Hide all windows immediately and terminate Old `App A` cleanly without running quit-save hooks.
+pub fn macos_fast_relay_terminate() {
+    macos_hide_all_windows_immediately();
+    let _ = std::thread::Builder::new()
+        .name("app-relay-exit-watchdog".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            std::process::exit(0);
+        });
+    run_on_macos_main_async(|| {
+        std::process::exit(0);
     });
 }
 

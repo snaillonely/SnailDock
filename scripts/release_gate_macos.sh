@@ -351,9 +351,7 @@ ctx = json.load(open(ctx_p, encoding="utf-8"))
 bin_dir = pathlib.Path(bin_dir_s)
 required_bins = [
     "snaildock",
-    "snaildock-ui-worker",
     "snaildock-muxd",
-    "snaildock-cored",
     "snaildock-hook",
 ]
 binaries = {}
@@ -430,9 +428,7 @@ if exp_commit and head_sha != "nogit" and not exp_commit.endswith("-dirty") and 
     sys.exit(f"Error: checked-out git HEAD ('{head_sha}') != expected build commit ('{exp_commit}')")
 required_bins = [
     "snaildock",
-    "snaildock-ui-worker",
     "snaildock-muxd",
-    "snaildock-cored",
     "snaildock-hook",
 ]
 rec_bins = man.get("binaries") or {}
@@ -453,7 +449,7 @@ for name in required_bins:
         sys.exit(
             f"Error: binary digest mismatch for '{name}': got ({got_sha}, {got_size}) != manifest ({rec_bins[name].get('sha256')}, {rec_bins[name].get('size')})"
         )
-print(f"[release-gate] Verified build provenance & 5 binary SHA-256 digests for commit {man.get('commit')} (build {man.get('build')}).")
+print(f"[release-gate] Verified build provenance & 3 binary SHA-256 digests for commit {man.get('commit')} (build {man.get('build')}).")
 PY
     ;;
 
@@ -1518,6 +1514,7 @@ def parse_env(path):
         "archive_sha256": pay["archive"]["sha256"],
         "tree_sha256": pay["bundle"]["tree_sha256"],
         "shell_build_id": shell_bid,
+        "component_ids": [c.get("id", "") for c in comps],
     }
 old_m = parse_env(old_env_p)
 cand_m = parse_env(cand_env_p)
@@ -1587,9 +1584,7 @@ PY
       for rel_bin in \
         "Contents/MacOS/snaildock" \
         "Contents/MacOS/snaildock-hook" \
-        "Contents/Helpers/snaildock-ui-worker" \
-        "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd" \
-        "Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored"; do
+        "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd"; do
         RI="$(SNAILDOCK_DATA_DIR="${UPG_ROOT}/probe-data" "${STAGED_CAND_APP}/${rel_bin}" --release-info)"
         python3 - "${rel_bin}" "${RI}" "${CAND_VER}" "${CAND_BUILD}" <<'PY'
 import json, sys
@@ -1907,7 +1902,16 @@ PY
 
     RESTART_JSON="{}"
     RESTART_RC=0
+    NEED_HOST_RESTART="0"
     if [[ "${APPLY_PHASE}" == "awaiting_shell_restart" ]]; then
+      NEED_HOST_RESTART="1"
+    elif [[ -f "${HOST_META_FILE}" ]]; then
+      CUR_BUILD_NOW="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("build",0))' "${HOST_META_FILE}" 2>/dev/null || echo 0)"
+      if [[ "${CUR_BUILD_NOW}" != "${CAND_BUILD}" ]]; then
+        NEED_HOST_RESTART="1"
+      fi
+    fi
+    if [[ "${NEED_HOST_RESTART}" == "1" ]]; then
       set +e
       RESTART_JSON="$("${OLD_CLI}" update restart-shell --wait --wait-timeout-secs 60 --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json)"
       RESTART_RC=$?
@@ -1920,7 +1924,7 @@ PY
     for _ in $(seq 1 450); do
       if [[ -S "${SOCK_PATH}" && -s "${HOST_META_FILE}" ]]; then
         CUR_HOST_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pid",0))' "${HOST_META_FILE}" 2>/dev/null || echo 0)"
-        if [[ "${APPLY_PHASE}" != "awaiting_shell_restart" || "${CUR_HOST_PID}" != "${OLD_HOST_PID}" ]]; then
+        if [[ "${NEED_HOST_RESTART}" != "1" || "${CUR_HOST_PID}" != "${OLD_HOST_PID}" ]]; then
           if POST_STATUS_JSON="$("${TARGET_APP}/Contents/MacOS/snaildock" update status --data-dir "${DATA_DIR}" --shell-ctl-socket "${SOCK_PATH}" --json 2>/dev/null)"; then
             break
           fi
@@ -1945,10 +1949,14 @@ env.pop("SNAILDOCK_ISOLATED_HEADLESS_WORKER", None)
 bins = [
     "Contents/MacOS/snaildock",
     "Contents/MacOS/snaildock-hook",
-    "Contents/Helpers/snaildock-ui-worker",
     "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd",
-    "Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored",
 ]
+for opt_rel in (
+    "Contents/Helpers/snaildock-ui-worker",
+    "Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored",
+):
+    if os.path.isfile(os.path.join(app, opt_rel)):
+        bins.append(opt_rel)
 res = {}
 for rel in bins:
     raw = subprocess.check_output([os.path.join(app, rel), "--release-info"], env=env, text=True)
@@ -2120,7 +2128,13 @@ if hidden_siblings:
     sys.exit(f"Error: backup/staging sibling dirs remained after BootReady: {hidden_siblings}")
 if inst_ident.get("tree_sha256") != cand_m["tree_sha256"] or inst_ident.get("release_id") != cand_rid:
     sys.exit(f"Error: installed_bundle_identity mismatch: {inst_ident} vs expected {cand_m}")
-for role_key in ("shell_release", "worker_release", "muxd_release", "cored_release", "hook_release"):
+cand_comp_ids = set(cand_m.get("component_ids") or ["shell", "muxd", "hook"])
+expected_role_keys = ["shell_release", "muxd_release", "hook_release"]
+if "ui_worker" in cand_comp_ids:
+    expected_role_keys.append("worker_release")
+if "cored" in cand_comp_ids:
+    expected_role_keys.append("cored_release")
+for role_key in expected_role_keys:
     if cur_set.get(role_key) != cand_rid:
         sys.exit(f"Error: current_runtime_set[{role_key}] != {cand_rid}: {cur_set}")
     if lkg_set.get(role_key) != cand_rid:
@@ -2145,11 +2159,16 @@ new_mux = after_roles.get("muxd") or {}
 old_cored = before_roles.get("cored") or {}
 new_cored = after_roles.get("cored") or {}
 if not old_mux.get("pid") or old_mux.get("pid") != new_mux.get("pid"):
-    sys.exit(f"Error: isolated muxd PID was not preserved across in-place execv + Shell restart: before={old_mux} after={new_mux}")
-if int(new_mux.get("exec_generation", 0)) <= int(old_mux.get("exec_generation", 0)):
-    sys.exit(f"Error: isolated muxd exec_generation did not advance: before={old_mux} after={new_mux}")
-if int(new_cored.get("writer_epoch", 0)) <= int(old_cored.get("writer_epoch", 0)):
-    sys.exit(f"Error: isolated cored writer_epoch did not advance: before={old_cored} after={new_cored}")
+    sys.exit(f"Error: isolated muxd PID was not preserved across upgrade: before={old_mux} after={new_mux}")
+if "ui_worker" in cand_comp_ids:
+    if int(new_mux.get("exec_generation", 0)) <= int(old_mux.get("exec_generation", 0)):
+        sys.exit(f"Error: isolated muxd exec_generation did not advance: before={old_mux} after={new_mux}")
+else:
+    if int(new_mux.get("exec_generation", 0)) < int(old_mux.get("exec_generation", 0)):
+        sys.exit(f"Error: isolated muxd exec_generation regressed: before={old_mux} after={new_mux}")
+if "cored" in after_roles and "cored" in before_roles:
+    if int(new_cored.get("writer_epoch", 0)) <= int(old_cored.get("writer_epoch", 0)):
+        sys.exit(f"Error: isolated cored writer_epoch did not advance: before={old_cored} after={new_cored}")
 
 restored_marker = pathlib.Path(handoff_p).with_suffix(".restored.json")
 if not restored_marker.is_file():

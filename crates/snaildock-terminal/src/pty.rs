@@ -389,6 +389,7 @@ impl PtyTerminal {
         ) -> Result<Arc<Self>> => {
             let shared = TermShared::new(seeded_grid(rows.max(6) as usize, cols.max(20) as usize, cwd, hist, div, sb_only), waker);
             let sink = MuxSessionSink::new(shared.clone(), 1);
+            sink.attached.store(true, Ordering::Release);
             let (child_pid, ar, ac) = client.spawn_and_attach(sid, prog, args, cwd, envs, rows.max(10), cols.max(30), hist, div, sb_only, sink.clone())?;
             {
                 let mut g = shared.grid.lock();
@@ -399,8 +400,14 @@ impl PtyTerminal {
         };
         pub fn attach_via_mux_with_options(client: Arc<MuxClient>, sid: &str, claim: bool, cp: bool, waker: Option<async_channel::Sender<()>>) -> Result<Arc<Self>> => {
             let shared = TermShared::new(ScreenGrid::new(24, 80, ""), waker);
-            let sink = MuxSessionSink::new(shared.clone(), 0);
+            let sink = MuxSessionSink::new_with_readonly(shared.clone(), 0, client.is_standby_readonly());
             let res = client.attach_existing_with_options(sid, claim, cp, sink.clone())?;
+            Ok(Self::from_parts(PtyBackend::Mux(MuxBackend { session_id: res.session_id, child_pid: res.child_pid, client, sink }), shared))
+        };
+        pub fn attach_via_mux_strict_readonly(client: Arc<MuxClient>, sid: &str, cp: bool, waker: Option<async_channel::Sender<()>>) -> Result<Arc<Self>> => {
+            let shared = TermShared::new(ScreenGrid::new(24, 80, ""), waker);
+            let sink = MuxSessionSink::new_with_readonly(shared.clone(), 0, true);
+            let res = client.attach_existing_strict_readonly(sid, cp, sink.clone(), Duration::from_secs(10))?;
             Ok(Self::from_parts(PtyBackend::Mux(MuxBackend { session_id: res.session_id, child_pid: res.child_pid, client, sink }), shared))
         };
         pub fn claim_mux_input_ownership_batch_async(ptys: Vec<Arc<Self>>) => {
@@ -416,6 +423,13 @@ impl PtyTerminal {
         pub fn is_mux_backed(&self) -> bool => self.mux().is_some();
         pub fn mux_session_id(&self) -> Option<&str> => self.mux().map(|m| m.session_id.as_str());
         pub fn mux_last_seq(&self) -> u64 => self.mux().map_or(0, |m| m.sink.last_seq.load(Ordering::Acquire));
+        pub fn mux_generation(&self) -> u64 => self.mux().map_or(1, |m| m.sink.generation.load(Ordering::Acquire).max(1));
+        pub fn sync_owner_dimensions_to_mux(&self) => {
+            let Some(m) = self.mux() else { return };
+            ret!(m.client.is_standby_readonly());
+            let (rows, cols, _) = self.geometry();
+            m.client.resize(&m.session_id, rows.max(6), cols.max(20));
+        };
         pub fn needs_resync(&self) -> bool => self.mux().is_some_and(|m| m.sink.needs_resync.load(Ordering::Acquire));
         pub fn mark_needs_resync(&self) => when!(let Some(m) = self.mux() => { *m.sink.next_resync_at.lock() = Instant::now(); m.sink.needs_resync.store(true, Ordering::Release); });
         pub fn set_wake_sender(&self, tx: async_channel::Sender<()>) => *self.shared.wake_tx.lock() = Some(tx);
@@ -432,7 +446,9 @@ impl PtyTerminal {
                 }
                 PtyBackend::Mux(m) => {
                     if m.client.supports_capability(crate::CAP_IDEMPOTENT_WRITE_OP) {
-                        m.client.write_input_op(&m.session_id, op_id, data, None, Duration::from_secs(5))
+                        let g = m.sink.generation.load(Ordering::Acquire);
+                        let exp = (g > 0).then_some(g);
+                        m.client.write_input_op(&m.session_id, op_id, data, exp, Duration::from_secs(5))
                     } else {
                         m.client.write_input(&m.session_id, data);
                         Ok(crate::MuxWriteOpOutcome { accepted: true, deduplicated: false, bytes_written: data.len(), generation: m.sink.generation.load(Ordering::Acquire) })
@@ -595,7 +611,13 @@ impl PtyTerminal {
         let tag: String = sid.chars().take(12).collect();
         let res = spawn_named(format!("mux-resync-{tag}"), move || {
             let t = Duration::from_secs(3);
-            match client.attach_existing_with_timeout(&sid, true, true, sink.clone(), t) {
+            let strict_ro = client.is_standby_readonly() || sink.strict_readonly.load(Ordering::Acquire);
+            let res = if strict_ro {
+                client.attach_existing_strict_readonly(&sid, true, sink.clone(), t)
+            } else {
+                client.attach_existing_with_timeout(&sid, true, true, sink.clone(), t)
+            };
+            match res {
                 Ok(_) => *sink.next_resync_at.lock() = Instant::now(),
                 Err(_) if !client.is_connected() => {
                     sink.needs_resync.store(false, Ordering::Release)

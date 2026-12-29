@@ -16,7 +16,10 @@ use anyhow::{Context as _, anyhow};
 use block::ConcreteBlock;
 use cocoa::{
     appkit::{
-        NSApplication, NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular,
+        NSApplication,
+        NSApplicationActivationPolicy::{
+            NSApplicationActivationPolicyAccessory, NSApplicationActivationPolicyRegular,
+        },
         NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSOpenPanel, NSPasteboard,
         NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
         NSPasteboardTypeTIFF, NSSavePanel, NSWindow,
@@ -150,6 +153,35 @@ unsafe fn build_classes() {
             );
 
             decl.register()
+        }
+    }
+}
+
+static MACOS_STANDBY_ACTIVATION_POLICY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Configure whether GPUI on macOS launches in hidden Standby Relay Mode
+/// (`NSApplicationActivationPolicyAccessory`, invisible `alphaValue = 0` windows, no focus theft).
+pub fn set_macos_standby_activation_policy(standby: bool) {
+    MACOS_STANDBY_ACTIVATION_POLICY.store(standby, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Return true if GPUI on macOS is currently operating in Standby Relay Mode.
+pub fn is_macos_standby_activation_policy() -> bool {
+    MACOS_STANDBY_ACTIVATION_POLICY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Promote a Standby GPUI macOS process to `NSApplicationActivationPolicyRegular`, optionally
+/// activating the app if the predecessor was frontmost.
+pub fn promote_macos_standby_activation_policy(activate_app: bool) {
+    MACOS_STANDBY_ACTIVATION_POLICY.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let app: id = msg_send![APP_CLASS, sharedApplication];
+        if app != nil {
+            app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+            if activate_app {
+                app.activateIgnoringOtherApps_(YES);
+            }
         }
     }
 }
@@ -562,6 +594,9 @@ impl Platform for MacPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        if is_macos_standby_activation_policy() {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             app.activateIgnoringOtherApps_(ignoring_other_apps.to_objc());
@@ -1387,7 +1422,12 @@ extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
 extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     unsafe {
         let app: id = msg_send![APP_CLASS, sharedApplication];
-        app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        let policy = if is_macos_standby_activation_policy() {
+            NSApplicationActivationPolicyAccessory
+        } else {
+            NSApplicationActivationPolicyRegular
+        };
+        app.setActivationPolicy_(policy);
 
         let notification_center: *mut Object =
             msg_send![class!(NSNotificationCenter), defaultCenter];

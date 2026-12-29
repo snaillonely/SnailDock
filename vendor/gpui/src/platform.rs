@@ -105,6 +105,15 @@ pub(crate) fn remote_surface_platform(
 #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
 pub use mac::remote_surface;
 
+#[cfg(target_os = "macos")]
+pub use mac::{
+    MacosQueuedInputItem, drain_macos_frozen_inputs, force_render_all_macos_windows_synchronously,
+    has_macos_pressed_keys_or_mouse_buttons, is_macos_input_gate_frozen,
+    is_macos_standby_activation_policy, promote_macos_standby_activation_policy,
+    set_macos_input_gate_frozen, set_macos_standby_activation_policy,
+    start_all_macos_window_display_links,
+};
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn current_platform(headless: bool) -> Rc<dyn Platform> {
     #[cfg(feature = "x11")]

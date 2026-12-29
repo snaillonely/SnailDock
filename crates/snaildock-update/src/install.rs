@@ -984,18 +984,32 @@ pub fn reconcile_interrupted_install(
             .then(|| compute_bundle_tree_seal(&intent.target_path).ok())
             .flatten()
             .map(|s| s.tree_sha256);
-        let backup_tree = intent
-            .backup_path
-            .is_dir()
-            .then(|| compute_bundle_tree_seal(&intent.backup_path).ok())
-            .flatten()
-            .map(|s| s.tree_sha256);
-        let staged_tree = intent
-            .staged_install_path
-            .is_dir()
-            .then(|| compute_bundle_tree_seal(&intent.staged_install_path).ok())
-            .flatten()
-            .map(|s| s.tree_sha256);
+        let mut backup_tree_cache: Option<Option<String>> = None;
+        let mut get_backup_tree = || -> Option<String> {
+            backup_tree_cache
+                .get_or_insert_with(|| {
+                    intent
+                        .backup_path
+                        .is_dir()
+                        .then(|| compute_bundle_tree_seal(&intent.backup_path).ok())
+                        .flatten()
+                        .map(|s| s.tree_sha256)
+                })
+                .clone()
+        };
+        let mut staged_tree_cache: Option<Option<String>> = None;
+        let mut get_staged_tree = || -> Option<String> {
+            staged_tree_cache
+                .get_or_insert_with(|| {
+                    intent
+                        .staged_install_path
+                        .is_dir()
+                        .then(|| compute_bundle_tree_seal(&intent.staged_install_path).ok())
+                        .flatten()
+                        .map(|s| s.tree_sha256)
+                })
+                .clone()
+        };
 
         // Case 1: Target ALREADY holds the verified new bundle -> confirm Installed (DO NOT re-swap!).
         if target_tree.as_deref() == Some(intent.new_tree_sha256.as_str()) {
@@ -1005,6 +1019,11 @@ pub fn reconcile_interrupted_install(
                     .is_ok()
                 {
                     let owns_backup = intent.effective_backup_owner_tx_id() == intent.tx_id;
+                    let staged_tree = if intent.staged_install_path.exists() {
+                        get_staged_tree()
+                    } else {
+                        None
+                    };
                     if owns_backup
                         && staged_tree.as_deref() == intent.old_tree_sha256.as_deref()
                         && intent.old_tree_sha256.is_some()
@@ -1079,7 +1098,7 @@ pub fn reconcile_interrupted_install(
                 "backup",
             )
             && (intent.old_tree_sha256.is_none()
-                || backup_tree.as_deref() == intent.old_tree_sha256.as_deref())
+                || get_backup_tree().as_deref() == intent.old_tree_sha256.as_deref())
         {
             if let Ok(backup_check) = adapter.inspect_installed_bundle(&intent.backup_path, trust) {
                 fs::rename(&intent.backup_path, &intent.target_path).map_err(|e| {
@@ -1147,7 +1166,7 @@ pub fn reconcile_interrupted_install(
             let baseline_ok = intent
                 .old_tree_sha256
                 .as_deref()
-                .is_none_or(|exp| backup_tree.as_deref() == Some(exp));
+                .is_none_or(|exp| get_backup_tree().as_deref() == Some(exp));
             if target_tree.as_deref() == Some(rep.tree_sha256.as_str()) && baseline_ok {
                 let _ = remove_controlled_unreferenced_dir(
                     journal,
@@ -1217,6 +1236,8 @@ pub fn reconcile_interrupted_install(
         }
 
         // Case 4: Ambiguous or damaged state -> RecoveryRequired without destroying evidence!
+        let backup_tree = get_backup_tree();
+        let staged_tree = get_staged_tree();
         Ok(InstallReconciliation::RecoveryRequired {
             tx_id: intent.tx_id,
             reason: format!(

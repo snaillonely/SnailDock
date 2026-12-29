@@ -140,15 +140,7 @@ fn populate_macho_app(
         build,
         true,
     );
-    write_plist(
-        &app.join("Contents/Helpers/SnailDockCored.app"),
-        &format!("{bundle_id}.cored"),
-        "snaildock-cored",
-        ver,
-        build,
-        true,
-    );
-    for cid in ComponentId::ALL {
+    for cid in ComponentId::REQUIRED_TWO_PROCESS {
         if omit_comp == Some(cid) {
             continue;
         }
@@ -163,40 +155,16 @@ fn populate_macho_app(
     }
 }
 
-fn adhoc_sign_app(app: &Path, bundle_id: &str, worker_id_override: Option<&str>) {
-    let worker_id = worker_id_override
+fn adhoc_sign_app(app: &Path, bundle_id: &str, hook_id_override: Option<&str>) {
+    let hook_id = hook_id_override
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{bundle_id}.worker"));
-    let hook_id = format!("{bundle_id}.hook");
+        .unwrap_or_else(|| format!("{bundle_id}.hook"));
     let muxd_app = app.join("Contents/Helpers/SnailDockMuxd.app");
-    let cored_app = app.join("Contents/Helpers/SnailDockCored.app");
-    let worker_bin = app.join("Contents/Helpers/snaildock-ui-worker");
     let hook_bin = app.join("Contents/MacOS/snaildock-hook");
 
     if muxd_app.join("Contents/MacOS/snaildock-muxd").exists() {
         assert!(Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-", muxd_app.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
-    }
-    if cored_app.join("Contents/MacOS/snaildock-cored").exists() {
-        assert!(Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-", cored_app.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
-    }
-    if worker_bin.exists() {
-        assert!(Command::new("/usr/bin/codesign")
-            .args([
-                "--force",
-                "--sign",
-                "-",
-                "--identifier",
-                &worker_id,
-                worker_bin.to_str().unwrap(),
-            ])
             .status()
             .unwrap()
             .success());
@@ -261,7 +229,7 @@ fn build_signed_payload_and_envelope(
 ) -> (ReleasePayload, Vec<u8>, ReleaseId) {
     let seal = compute_bundle_tree_seal(app_for_specs).unwrap();
     let mut components = Vec::new();
-    for cid in ComponentId::ALL {
+    for cid in ComponentId::REQUIRED_TWO_PROCESS {
         let p = app_for_specs.join(cid.bundle_rel_path());
         let mut protocols = BTreeMap::new();
         protocols.insert("surface".into(), ProtocolRange(1, 1));
@@ -635,7 +603,7 @@ fn r12_sec01_to_sec04_real_macos_dmg_macho_signature_cache_escape_limits_and_rep
         assert_invariants_untouched("case3_wrong_helper_code_id");
     }
 
-    // --- Case 4 (SEC-02 / SEC-04): Missing helper binary (`snaildock-cored` absent from DMG `.app`)! ---
+    // --- Case 4 (SEC-02 / SEC-04): Missing helper binary (`snaildock-muxd` absent from DMG `.app`)! ---
     {
         let spec_app = dir.join("case4-spec/SnailDock Dev.app");
         populate_macho_app(&spec_app, DEV_BUNDLE_ID, "0.2.0", 23, &arm64_bin, None, None);
@@ -650,7 +618,7 @@ fn r12_sec01_to_sec04_real_macos_dmg_macho_signature_cache_escape_limits_and_rep
             23,
             &arm64_bin,
             None,
-            Some(ComponentId::Cored),
+            Some(ComponentId::Muxd),
         );
         let dmg = dir.join("SnailDock-Dev-0.2.0-23-macos-arm64.dmg");
         create_real_udzo_dmg(&c4_stage, &dmg, "SnailDock Dev");
@@ -958,11 +926,11 @@ fn r12_sec01_to_sec04_real_macos_dmg_macho_signature_cache_escape_limits_and_rep
         assert_eq!(ver30.id(), id30);
         assert_eq!(sha256_file_hex(&pkg_cache).unwrap(), p30.archive.sha256);
 
-        // Now corrupt 1 byte inside the staged slot's `snaildock-ui-worker` binary -> `open_verified` MUST reject!
-        let slot_worker = ver30.component_path(ComponentId::UiWorker);
-        let mut bytes = fs::read(&slot_worker).unwrap();
+        // Now corrupt 1 byte inside the staged slot's `snaildock-muxd` binary -> `open_verified` MUST reject!
+        let slot_muxd = ver30.component_path(ComponentId::Muxd);
+        let mut bytes = fs::read(&slot_muxd).unwrap();
         bytes[0] ^= 0xFF;
-        fs::write(&slot_worker, &bytes).unwrap();
+        fs::write(&slot_muxd, &bytes).unwrap();
         let slot_err = c11_eng
             .open_verified(id30)
             .expect_err("tampered staged slot MUST be rejected by open_verified");
@@ -1059,10 +1027,10 @@ fn r12_isolated_release_rehearsal_ordering_draft_notary_readback_and_archived_up
     let snaildock_bin = workspace_bin("snaildock");
     let target_profile_dir = snaildock_bin.parent().unwrap();
     let muxd_bin = target_profile_dir.join("snaildock-muxd");
-    let cored_bin = target_profile_dir.join("snaildock-cored");
+    let hook_bin = target_profile_dir.join("snaildock-hook");
     assert!(
-        muxd_bin.is_file() && cored_bin.is_file(),
-        "build snaildock, snaildock-muxd, snaildock-cored before running R12 rehearsal"
+        muxd_bin.is_file() && hook_bin.is_file(),
+        "build snaildock, snaildock-muxd, snaildock-hook before running R12 rehearsal"
     );
 
     // Build mock `gh` CLI backed by `${dir}/gh_registry.json` (zero real GitHub calls!).
@@ -1519,23 +1487,7 @@ elif tool == "stapler":
             build,
             true,
         );
-        write_plist(
-            &app_dir.join("Contents/Helpers/SnailDockCored.app"),
-            &format!("{DEV_BUNDLE_ID}.cored"),
-            "snaildock-cored",
-            &ver,
-            build,
-            true,
-        );
 
-        // Copy real compiled `snaildock`, `snaildock-muxd`, `snaildock-cored`, and provide thin Mach-O
-        // wrappers for any binary whose `--release-info` needs the dynamically bumped `(ver, build)`.
-        // Notice `snaildock` itself is copied directly for `verify-local` / `import-local` / `doctor` / `pack-envelope`,
-        // while `--release-info` returns exact `(ver, build)` when wrapped or compiled.
-        // Wait: `snaildock` embeds `env!("CARGO_PKG_VERSION")` at compile time; in `pack-envelope` it takes
-        // `--version` and `--build` CLI flags! Let's copy the real `snaildock`, `snaildock-muxd`, `snaildock-cored`
-        // AND for `verify-archived-upgrade`'s `--release-info` check compile tiny real Mach-O binaries for
-        // `ui-worker` & `hook` + forward non-`--release-info` invocations on `snaildock` to the real binary!
         let host_sd_escaped = snaildock_bin
             .to_string_lossy()
             .replace('\\', "\\\\")
@@ -1547,13 +1499,7 @@ elif tool == "stapler":
                 "shell",
                 r#"{"surface":[1,1],"control":[1,1]}"#,
             ),
-            (
-                ComponentId::UiWorker,
-                "ui_worker",
-                r#"{"surface":[1,1],"mux":[1,1],"cored":[1,1]}"#,
-            ),
             (ComponentId::Muxd, "muxd", r#"{"mux":[1,1]}"#),
-            (ComponentId::Cored, "cored", r#"{"cored":[1,1]}"#),
             (ComponentId::Hook, "hook", r#"{"cored":[1,1]}"#),
         ] {
             let bin_out = app_dir.join(cid.bundle_rel_path());
@@ -2516,19 +2462,7 @@ fn p1_06_verify_archived_upgrade_executes_full_isolated_old_to_new_skip_and_roll
     let gate_script = root_repo.join("scripts/release_gate_macos.sh");
 
     let snaildock_bin = workspace_bin("snaildock");
-    let worker_bin = snaildock_sys::try_locate_workspace_binary("snaildock-ui-worker")
-        .ok()
-        .filter(|p| {
-            fs::read(p)
-                .map(|b| {
-                    b.windows(38)
-                        .any(|w| w == b"@@SNAILDOCK_EMBEDDED_RELEASE_STAMP_V1:")
-                })
-                .unwrap_or(false)
-        })
-        .unwrap_or_else(|| snaildock_bin.clone());
     let muxd_bin = workspace_bin("snaildock-muxd");
-    let cored_bin = workspace_bin("snaildock-cored");
     let hook_bin = workspace_bin("snaildock-hook");
 
     // Isolated dev trust root for real UDZO DMG + Ed25519 envelope verification.
@@ -2613,9 +2547,7 @@ else:
         dst
     };
     let base_shell = cache_strip("snaildock", &snaildock_bin);
-    let base_worker = cache_strip("snaildock-ui-worker", &worker_bin);
     let base_muxd = cache_strip("snaildock-muxd", &muxd_bin);
-    let base_cored = cache_strip("snaildock-cored", &cored_bin);
     let base_hook = cache_strip("snaildock-hook", &hook_bin);
 
     let stamp_release_slot = |bin_path: &Path, ver: &str, build: u64, commit: &str| {
@@ -2656,21 +2588,12 @@ else:
         fs::create_dir_all(&rel_dir).unwrap();
         let app_dir = rel_dir.join("SnailDock Dev.app");
         let muxd_app = app_dir.join("Contents/Helpers/SnailDockMuxd.app");
-        let cored_app = app_dir.join("Contents/Helpers/SnailDockCored.app");
 
         write_plist(&app_dir, DEV_BUNDLE_ID, "snaildock", ver, build, false);
         write_plist(
             &muxd_app,
             &format!("{DEV_BUNDLE_ID}.muxd"),
             "snaildock-muxd",
-            ver,
-            build,
-            true,
-        );
-        write_plist(
-            &cored_app,
-            &format!("{DEV_BUNDLE_ID}.cored"),
-            "snaildock-cored",
             ver,
             build,
             true,
@@ -2684,9 +2607,7 @@ else:
 
         for (cid, src_bin) in [
             (ComponentId::Shell, &base_shell),
-            (ComponentId::UiWorker, &base_worker),
             (ComponentId::Muxd, &base_muxd),
-            (ComponentId::Cored, &base_cored),
             (ComponentId::Hook, &base_hook),
         ] {
             let dst = app_dir.join(cid.bundle_rel_path());

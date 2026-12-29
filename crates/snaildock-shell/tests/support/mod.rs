@@ -524,6 +524,7 @@ pub fn query_muxd_session_snapshot(
             client_version: "0.1.6".into(),
             client_pid: std::process::id(),
             capabilities: vec![CAP_SEQUENCED_OUTPUT.into()],
+            standby_readonly: false,
         },
     )
     .ok()?;
@@ -551,6 +552,7 @@ pub fn query_muxd_session_snapshot(
             session_id: session_id.to_string(),
             claim_input: false,
             prefer_checkpoint: false,
+            strict_readonly: false,
         },
     )
     .ok()?;
@@ -773,6 +775,7 @@ if hold_secs > 0:
                             client_version: "0.1.6".into(),
                             client_pid: std::process::id(),
                             capabilities: vec![CAP_SEQUENCED_OUTPUT.into()],
+                            standby_readonly: false,
                         },
                     )
                     .is_err()
@@ -787,6 +790,7 @@ if hold_secs > 0:
                             session_id: ipc_sid.clone(),
                             claim_input: false,
                             prefer_checkpoint: false,
+                            strict_readonly: false,
                         },
                     )
                     .is_err()

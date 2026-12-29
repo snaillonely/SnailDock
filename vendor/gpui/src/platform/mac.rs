@@ -52,7 +52,16 @@ pub(crate) use display::*;
 pub(crate) use display_link::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
+pub use platform::{
+    is_macos_standby_activation_policy, promote_macos_standby_activation_policy,
+    set_macos_standby_activation_policy,
+};
 pub(crate) use window::*;
+pub use window::{
+    MacosQueuedInputItem, drain_macos_frozen_inputs, force_render_all_macos_windows_synchronously,
+    has_macos_pressed_keys_or_mouse_buttons, is_macos_input_gate_frozen,
+    set_macos_input_gate_frozen, start_all_macos_window_display_links,
+};
 
 #[cfg(feature = "font-kit")]
 pub(crate) use text_system::*;

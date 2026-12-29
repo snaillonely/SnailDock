@@ -68,11 +68,22 @@ pub struct HostedMediaServer {
 }
 
 pub struct LocalMediaServer {
-    inner: Arc<HostedMediaServer>,
+    slot: Mutex<Option<Arc<HostedMediaServer>>>,
 }
 
-static SERVER_INSTANCE: OnceLock<Option<LocalMediaServer>> = OnceLock::new();
+static SERVER_INSTANCE: OnceLock<LocalMediaServer> = OnceLock::new();
 static CORED_GENERATION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEDIA_STANDBY_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Defer automatic loopback listener binding on `LocalMediaServer` while Standby App B warms up
+/// so B can adopt Old App A's `SCM_RIGHTS`-transferred listener FD, port, token, and grants cleanly.
+pub fn set_media_server_standby_deferred(deferred: bool) {
+    MEDIA_STANDBY_DEFERRED.store(deferred, Ordering::SeqCst);
+}
+
+pub fn is_media_server_standby_deferred() -> bool {
+    MEDIA_STANDBY_DEFERRED.load(Ordering::Acquire)
+}
 
 /// Configure the active Tier 3b `cored` fencing generation used by the transparent media proxy.
 pub fn set_media_proxy_generation_id(generation_id: u64) {
@@ -211,6 +222,15 @@ impl HostedMediaServer {
         secret_token: String,
         initial_grants: Vec<SerializedMediaGrant>,
     ) -> io::Result<Self> {
+        Self::start_with_listener_and_pause(listener, secret_token, initial_grants, false)
+    }
+
+    pub fn start_with_listener_and_pause(
+        listener: TcpListener,
+        secret_token: String,
+        initial_grants: Vec<SerializedMediaGrant>,
+        start_paused: bool,
+    ) -> io::Result<Self> {
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let lfd = listener.as_raw_fd();
@@ -243,7 +263,7 @@ impl HostedMediaServer {
             secret_token,
             grants: Mutex::new(map),
             next_grant_id: AtomicUsize::new(max_gid + 1),
-            accept_paused: AtomicBool::new(false),
+            accept_paused: AtomicBool::new(start_paused),
             shutdown: AtomicBool::new(false),
             wake_wr,
         });
@@ -459,16 +479,102 @@ impl MediaServerCore {
 }
 
 impl LocalMediaServer {
+    fn instance() -> &'static LocalMediaServer {
+        SERVER_INSTANCE.get_or_init(|| LocalMediaServer {
+            slot: Mutex::new(None),
+        })
+    }
+
+    fn ensure_started(&self) -> Option<Arc<HostedMediaServer>> {
+        let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref s) = *g {
+            return Some(Arc::clone(s));
+        }
+        if is_media_server_standby_deferred() {
+            return None;
+        }
+        let srv = Arc::new(HostedMediaServer::start_fresh().ok()?);
+        *g = Some(Arc::clone(&srv));
+        Some(srv)
+    }
+
     pub fn global() -> Option<&'static LocalMediaServer> {
-        SERVER_INSTANCE
-            .get_or_init(|| {
-                HostedMediaServer::start_fresh()
-                    .ok()
-                    .map(|inner| LocalMediaServer {
-                        inner: Arc::new(inner),
-                    })
-            })
-            .as_ref()
+        let inst = Self::instance();
+        if is_media_server_standby_deferred() {
+            return Some(inst);
+        }
+        inst.ensure_started()?;
+        Some(inst)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.ensure_started().map_or(0, |s| s.port())
+    }
+
+    /// Pause accept on Old App A's in-process media server and export `(listener_fd, port, secret_token, grants)`
+    /// for `SCM_RIGHTS` transfer to New App B. Returns `None` if no media server was started yet.
+    pub fn pause_and_export_handoff() -> Option<(RawFd, u16, String, Vec<SerializedMediaGrant>)> {
+        let inst = SERVER_INSTANCE.get()?;
+        let g = inst.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let srv = g.as_ref()?;
+        srv.pause_accept();
+        Some((
+            srv.listener_raw_fd(),
+            srv.port(),
+            srv.secret_token().to_string(),
+            srv.export_grants(),
+        ))
+    }
+
+    pub fn resume_after_aborted_handoff() {
+        if let Some(inst) = SERVER_INSTANCE.get() {
+            let g = inst.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref srv) = *g {
+                srv.resume_accept();
+            }
+        }
+    }
+
+    /// Adopt a handed-off `TcpListener` + `secret_token` + `grants` on Standby App B.
+    pub fn adopt_handed_off_server(
+        listener: TcpListener,
+        secret_token: String,
+        grants: Vec<SerializedMediaGrant>,
+        start_paused: bool,
+    ) -> io::Result<u16> {
+        set_media_server_standby_deferred(false);
+        let hosted = Arc::new(HostedMediaServer::start_with_listener_and_pause(
+            listener,
+            secret_token,
+            grants,
+            start_paused,
+        )?);
+        let port = hosted.port();
+        let inst = Self::instance();
+        let mut g = inst.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = g.replace(hosted) {
+            prev.shutdown();
+        }
+        Ok(port)
+    }
+
+    pub fn resume_adopted_server() {
+        set_media_server_standby_deferred(false);
+        if let Some(inst) = SERVER_INSTANCE.get() {
+            let g = inst.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref srv) = *g {
+                srv.resume_accept();
+            }
+        }
+    }
+
+    pub fn shutdown_global() {
+        if let Some(inst) = SERVER_INSTANCE.get() {
+            let mut g = inst.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = g.take() {
+                prev.shutdown();
+            }
+        }
     }
 
     pub fn release_window(window: u64) {
@@ -486,8 +592,11 @@ impl LocalMediaServer {
                 return;
             }
         }
-        if let Some(Some(s)) = SERVER_INSTANCE.get() {
-            s.inner.release_window(window);
+        if let Some(inst) = SERVER_INSTANCE.get() {
+            let g = inst.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref s) = *g {
+                s.release_window(window);
+            }
         }
     }
 
@@ -514,8 +623,10 @@ impl LocalMediaServer {
                 return url;
             }
         }
-        self.inner
-            .build_preview_url(window, project_root, file_path, mode, colors)
+        let Some(srv) = self.ensure_started() else {
+            return String::new();
+        };
+        srv.build_preview_url(window, project_root, file_path, mode, colors)
     }
 }
 
@@ -998,7 +1109,7 @@ mod tests {
         let Some(srv) = LocalMediaServer::global() else {
             return;
         };
-        let port = srv.inner.port();
+        let port = srv.port();
         let base =
             std::env::temp_dir().join(format!("snaildock_media_http_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

@@ -279,6 +279,10 @@ pub struct DeploymentStatusMeta {
     pub waiting_safe_reason: Option<String>,
     pub recovery_required_reason: Option<String>,
     pub has_managed_disk_bundle: bool,
+    /// Set when the running Tier 1 Shell's embedded source code fingerprint (`SHELL_CODE_FP_V1`)
+    /// matched the desired release's Shell binary (so only build metadata / bundle signature
+    /// differed and no Shell restart is required). Used by offline journal evaluation for parity.
+    pub shell_code_matched_release_id: Option<ReleaseId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

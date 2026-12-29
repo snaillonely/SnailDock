@@ -393,7 +393,7 @@ if [[ "${SKIP_BUILD}" != "1" ]]; then
 fi
 
 BIN_DIR="${CARGO_TARGET_ROOT}/aarch64-apple-darwin/${PROFILE}"
-for bin_name in snaildock snaildock-ui-worker snaildock-muxd snaildock-cored snaildock-hook; do
+for bin_name in snaildock snaildock-muxd snaildock-hook; do
   if [[ ! -x "${BIN_DIR}/${bin_name}" ]]; then
     echo "Error: expected compiled binary missing at ${BIN_DIR}/${bin_name}" >&2
     exit 1
@@ -411,7 +411,7 @@ fi
 # Confirm embedded --release-info matches release_context before assembling/signing (Doc 07 §4.2.2).
 # Candidate binaries are probed under `env -i` so zero signing/CI variables can ever be inherited (S01).
 PRE_PROBE_DATA="$(mktemp -d "${TMPDIR:-/tmp}/snaildock-pre-probe-XXXXXX")"
-for bin_name in snaildock snaildock-ui-worker snaildock-muxd snaildock-cored snaildock-hook; do
+for bin_name in snaildock snaildock-muxd snaildock-hook; do
   RI="$(env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="${TMPDIR:-/tmp}" SNAILDOCK_DATA_DIR="${PRE_PROBE_DATA}" "${BIN_DIR}/${bin_name}" --release-info)"
   python3 - "${bin_name}" "${RI}" "${APP_VERSION}" "${BUILD_NUMBER}" <<'PY'
 import json, sys
@@ -434,16 +434,12 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${HELPERS_DIR}" "${RESOURCES_DIR}"
 
-# Tier 1 Shell + Hook CLI
+# Unified Native In-Process GPUI App + Hook CLI
 cp "${BIN_DIR}/snaildock" "${MACOS_DIR}/snaildock"
 cp "${BIN_DIR}/snaildock-hook" "${MACOS_DIR}/snaildock-hook"
 chmod 755 "${MACOS_DIR}/snaildock" "${MACOS_DIR}/snaildock-hook"
 
-# Tier 2 Stateless UI Worker
-cp "${BIN_DIR}/snaildock-ui-worker" "${HELPERS_DIR}/snaildock-ui-worker"
-chmod 755 "${HELPERS_DIR}/snaildock-ui-worker"
-
-# Tier 3a Embedded LSBackgroundOnly Helper: SnailDockMuxd.app
+# Embedded LSBackgroundOnly Helper: SnailDockMuxd.app (sole resident helper in 2-process architecture)
 MUXD_HELPER_BUNDLE="${HELPERS_DIR}/SnailDockMuxd.app"
 mkdir -p "${MUXD_HELPER_BUNDLE}/Contents/MacOS"
 cp "${BIN_DIR}/snaildock-muxd" "${MUXD_HELPER_BUNDLE}/Contents/MacOS/snaildock-muxd"
@@ -474,38 +470,6 @@ cat > "${MUXD_HELPER_BUNDLE}/Contents/Info.plist" <<MUXD_PLIST
 </dict>
 </plist>
 MUXD_PLIST
-
-# Tier 3b Embedded LSBackgroundOnly Helper: SnailDockCored.app
-CORED_HELPER_BUNDLE="${HELPERS_DIR}/SnailDockCored.app"
-mkdir -p "${CORED_HELPER_BUNDLE}/Contents/MacOS"
-cp "${BIN_DIR}/snaildock-cored" "${CORED_HELPER_BUNDLE}/Contents/MacOS/snaildock-cored"
-chmod 755 "${CORED_HELPER_BUNDLE}/Contents/MacOS/snaildock-cored"
-cat > "${CORED_HELPER_BUNDLE}/Contents/Info.plist" <<CORED_PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDisplayName</key>
-    <string>SnailDockCored</string>
-    <key>CFBundleExecutable</key>
-    <string>snaildock-cored</string>
-    <key>CFBundleIdentifier</key>
-    <string>${BUNDLE_ID}.cored</string>
-    <key>CFBundleName</key>
-    <string>SnailDockCored</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>${APP_VERSION}</string>
-    <key>CFBundleVersion</key>
-    <string>${BUILD_NUMBER}</string>
-    <key>LSBackgroundOnly</key>
-    <true/>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-</dict>
-</plist>
-CORED_PLIST
 
 cp "${ROOT_DIR}/assets/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
@@ -543,10 +507,15 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Strictly forbid legacy duplicate daemon files or symlinks under Contents/MacOS/ (Doc 07 §4.1).
-for forbidden in snaildock-muxd snaildock-cored; do
-  if [[ -e "${MACOS_DIR}/${forbidden}" || -L "${MACOS_DIR}/${forbidden}" ]]; then
-    echo "Error: forbidden legacy entry ${MACOS_DIR}/${forbidden}" >&2
+# Strictly forbid legacy duplicate daemon/worker files or symlinks inside the 2-process bundle.
+for forbidden in \
+  "${MACOS_DIR}/snaildock-muxd" \
+  "${MACOS_DIR}/snaildock-cored" \
+  "${MACOS_DIR}/snaildock-ui-worker" \
+  "${HELPERS_DIR}/snaildock-ui-worker" \
+  "${HELPERS_DIR}/SnailDockCored.app"; do
+  if [[ -e "${forbidden}" || -L "${forbidden}" ]]; then
+    echo "Error: forbidden legacy entry ${forbidden}" >&2
     exit 1
   fi
 done
@@ -570,8 +539,6 @@ fi
 if [[ "${CODESIGN_ID}" != "-" ]]; then
   CODESIGN_FLAGS=(--force --options runtime "${CODESIGN_TS_FLAG}" --sign "${CODESIGN_ID}")
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "${MUXD_HELPER_BUNDLE}"
-  /usr/bin/codesign "${CODESIGN_FLAGS[@]}" "${CORED_HELPER_BUNDLE}"
-  /usr/bin/codesign "${CODESIGN_FLAGS[@]}" --identifier "${BUNDLE_ID}.worker" "${HELPERS_DIR}/snaildock-ui-worker"
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" --identifier "${BUNDLE_ID}.hook" "${MACOS_DIR}/snaildock-hook"
   /usr/bin/codesign "${CODESIGN_FLAGS[@]}" --entitlements "${ENTITLEMENTS_PLIST}" "${APP_BUNDLE}"
   /usr/bin/codesign --verify --deep --strict "${APP_BUNDLE}"
@@ -588,8 +555,6 @@ if [[ "${CODESIGN_ID}" != "-" ]]; then
 else
   # Strictly isolated local dev ad-hoc signing (never silent || true).
   /usr/bin/codesign --force --sign "-" "${MUXD_HELPER_BUNDLE}"
-  /usr/bin/codesign --force --sign "-" "${CORED_HELPER_BUNDLE}"
-  /usr/bin/codesign --force --sign "-" --identifier "${BUNDLE_ID}.worker" "${HELPERS_DIR}/snaildock-ui-worker"
   /usr/bin/codesign --force --sign "-" --identifier "${BUNDLE_ID}.hook" "${MACOS_DIR}/snaildock-hook"
   /usr/bin/codesign --force --sign "-" --entitlements "${ENTITLEMENTS_PLIST}" "${APP_BUNDLE}"
   /usr/bin/codesign --verify --deep --strict "${APP_BUNDLE}"
@@ -712,8 +677,6 @@ if [[ "${CODESIGN_ID}" != "-" ]]; then
   for check_pair in \
     "${MOUNTED_COPY_APP}|${BUNDLE_ID}" \
     "${MOUNTED_COPY_APP}/Contents/Helpers/SnailDockMuxd.app|${BUNDLE_ID}.muxd" \
-    "${MOUNTED_COPY_APP}/Contents/Helpers/SnailDockCored.app|${BUNDLE_ID}.cored" \
-    "${MOUNTED_COPY_APP}/Contents/Helpers/snaildock-ui-worker|${BUNDLE_ID}.worker" \
     "${MOUNTED_COPY_APP}/Contents/MacOS/snaildock-hook|${BUNDLE_ID}.hook"; do
     IFS='|' read -r target_p exp_id <<< "${check_pair}"
     CS_DV="$(/usr/bin/codesign -dvv "${target_p}" 2>&1)"
@@ -747,10 +710,15 @@ if [[ "${NOTARIZE}" == "1" ]]; then
   echo "[packager] Stapler & Gatekeeper spctl assessment passed (status=accepted)."
 fi
 
-# Re-verify Mach-O arm64 architecture, helper Info.plists, absence of flat daemons, and --release-info protocols!
-for forbidden in snaildock-muxd snaildock-cored; do
-  if [[ -e "${MOUNTED_COPY_APP}/Contents/MacOS/${forbidden}" || -L "${MOUNTED_COPY_APP}/Contents/MacOS/${forbidden}" ]]; then
-    echo "Error: mounted copy contains forbidden flat daemon ${forbidden}" >&2
+# Re-verify Mach-O arm64 architecture, helper Info.plists, absence of legacy worker/cored, and --release-info protocols!
+for forbidden in \
+  "Contents/MacOS/snaildock-muxd" \
+  "Contents/MacOS/snaildock-cored" \
+  "Contents/MacOS/snaildock-ui-worker" \
+  "Contents/Helpers/snaildock-ui-worker" \
+  "Contents/Helpers/SnailDockCored.app"; do
+  if [[ -e "${MOUNTED_COPY_APP}/${forbidden}" || -L "${MOUNTED_COPY_APP}/${forbidden}" ]]; then
+    echo "Error: mounted copy contains forbidden legacy entry ${forbidden}" >&2
     exit 1
   fi
 done
@@ -758,9 +726,7 @@ done
 for rel_bin in \
   "Contents/MacOS/snaildock" \
   "Contents/MacOS/snaildock-hook" \
-  "Contents/Helpers/snaildock-ui-worker" \
-  "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd" \
-  "Contents/Helpers/SnailDockCored.app/Contents/MacOS/snaildock-cored"; do
+  "Contents/Helpers/SnailDockMuxd.app/Contents/MacOS/snaildock-muxd"; do
   BIN_P="${MOUNTED_COPY_APP}/${rel_bin}"
   if [[ ! -x "${BIN_P}" || -L "${BIN_P}" ]]; then
     echo "Error: mounted copy missing executable regular file ${rel_bin}" >&2
