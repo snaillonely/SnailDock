@@ -702,6 +702,25 @@ fn stage03_planner_five_outcomes_muxd_probe_failed_and_dual_fingerprints() {
         ActivationPlan::Deferred { .. }
     ));
 
+    // A bundled muxd supporting v1 and v2 cannot make a v2 App speak to a live v1 daemon.
+    let mut mixed = v25.payload().clone();
+    let bundled_mux = mixed.bundle.components.iter_mut()
+        .find(|c| c.id == ComponentId::Muxd)
+        .unwrap();
+    bundled_mux.protocols.insert("mux".into(), ProtocolRange(1, 2));
+    mixed.validate().unwrap();
+    assert!(matches!(
+        snaildock_update::plan_activation(&mixed, v25.id(), &base_inv, PlanOptions::default()),
+        ActivationPlan::Deferred { .. }
+    ));
+
+    // Even offline, a release must work with its own daemon after a cold start.
+    mixed.bundle.components.iter_mut()
+        .find(|c| c.id == ComponentId::Muxd)
+        .unwrap()
+        .protocols.insert("mux".into(), ProtocolRange(1, 1));
+    assert_eq!(mixed.validate().unwrap_err().code, UpdateErrorCode::InvalidEnvelope);
+
     // Host arch mismatch -> `Reject`!
     let mut x86_inv = base_inv;
     x86_inv.host_arch = "x86_64".into();
@@ -1032,6 +1051,213 @@ fn stage03_unified_installer_install_only_auto_cleanup_consecutive_abc_and_crash
     )
     .unwrap_err();
     assert_eq!(loop_err.code, UpdateErrorCode::RecoveryRequired);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stage03_rejected_import_error_clears_after_subsequent_clean_check_without_shadowing_waiting_safe()
+{
+    use snaildock_domain::{UpdateOperation, UpdatePhase};
+    use snaildock_update::AttemptStatus;
+
+    let dir = tmp_dir("rejected-error-clears-on-check");
+    let (pkcs8, pub_bytes) = generate_ed25519_keypair().unwrap();
+    let key_id = "test-k1";
+    let adapter = Stage03Adapter::new();
+    let trust = TrustRoot::custom_for_channel(
+        ReleaseChannel::Stable,
+        STABLE_BUNDLE_ID,
+        vec![TrustedPublicKey::from_bytes(key_id, pub_bytes)],
+        Some("TEAMSTAGE3".into()),
+        AppleSignaturePolicy::DeveloperIdLocal,
+        "owner/repo",
+    )
+    .unwrap();
+    let engine = UpdateEngine::open(&dir.join("data"), trust, adapter.clone()).unwrap();
+    let cancel = Cancellation::new();
+
+    let fp_40 = "40".repeat(32);
+    let fp_m40 = "41".repeat(32);
+    let (b40_app, b40_dmg, b40_env, b40_payload) = build_3comp_fixture(
+        &dir,
+        &adapter,
+        40,
+        Some(&fp_40),
+        Some(&fp_m40),
+        ProtocolRange(1, 1),
+        key_id,
+        &pkcs8,
+    );
+    let src = LocalFileSource::new(&b40_dmg, &b40_env);
+    let cand = engine.discover(&src, &cancel).unwrap().unwrap();
+    let v40 = engine
+        .prepare(&src, &cand, "tx-prep-40", &cancel, |_| {})
+        .unwrap();
+
+    let target_app = dir.join("Applications/SnailDock.app");
+    fs::create_dir_all(target_app.parent().unwrap()).unwrap();
+    copy_tree(&b40_app, &target_app).unwrap();
+    let seal = compute_bundle_tree_seal(&target_app).unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    let mut dep = engine.journal().load_deployment().unwrap();
+    dep.desired_release_id = Some(v40.id());
+    dep.status_meta.app_code_matched_release_id = Some(v40.id());
+    dep.status_meta.has_managed_disk_bundle = true;
+    dep.installed_bundle_identity = Some(snaildock_update::InstalledBundleIdentity {
+        path: target_app.to_string_lossy().into_owned(),
+        bundle_id: STABLE_BUNDLE_ID.into(),
+        version: b40_payload.version.clone(),
+        build: 40,
+        tree_sha256: seal.tree_sha256,
+        release_id: Some(v40.id()),
+        bootstrap_id: None,
+        verified_at: now,
+    });
+    engine.journal().save_deployment(&dep).unwrap();
+    for (role, pid) in [(ComponentId::App, 4001u32), (ComponentId::Muxd, 4002u32)] {
+        let comp = b40_payload
+            .bundle
+            .components
+            .iter()
+            .find(|c| c.id == role)
+            .unwrap();
+        engine
+            .journal()
+            .upsert_component_instance(&snaildock_update::ComponentInstanceRow {
+                role,
+                release_id: Some(v40.id()),
+                bootstrap_id: None,
+                component_hash: comp.sha256.clone(),
+                build_id: comp.build_id.clone(),
+                pid,
+                pid_start_identity: format!("{pid}:100"),
+                exec_generation: 0,
+                protocol_json: serde_json::to_string(&comp.protocols).unwrap(),
+                writer_epoch: 1,
+                health: "healthy".into(),
+                tx_id: None,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+    engine
+        .journal()
+        .save_attempt(&snaildock_update::AttemptRow {
+            tx_id: "tx-apply-40".into(),
+            target_release_id: Some(v40.id()),
+            source_runtime_set_id: None,
+            operation: UpdateOperation::Apply,
+            phase: UpdatePhase::FullyApplied,
+            status: AttemptStatus::Completed,
+            retry_after: None,
+            created_at: now,
+            updated_at: now,
+            error_code: None,
+            error_context: None,
+            cleanup_pending: false,
+        })
+        .unwrap();
+
+    // 1. Record a rejected `ImportLocal` attempt while deployment is `FullyApplied`:
+    //    immediate snapshot surfaces the non-retryable error (`retryable == false`).
+    engine
+        .journal()
+        .save_attempt(&snaildock_update::AttemptRow {
+            tx_id: "local-rejected-1".into(),
+            target_release_id: None,
+            source_runtime_set_id: None,
+            operation: UpdateOperation::ImportLocal,
+            phase: UpdatePhase::Idle,
+            status: AttemptStatus::Rejected,
+            retry_after: None,
+            created_at: now + 1,
+            updated_at: now + 1,
+            error_code: Some("schema_unsupported".into()),
+            error_context: Some("unsupported envelope format".into()),
+            cleanup_pending: false,
+        })
+        .unwrap();
+    let snap_err = engine
+        .snapshot_from_journal_with_target(1, true, Some(&target_app))
+        .unwrap();
+    assert_eq!(snap_err.phase, UpdatePhase::FullyApplied);
+    let dto_err = snap_err.error.expect("immediate rejected attempt error");
+    assert_eq!(dto_err.code, "schema_unsupported");
+    assert!(!dto_err.retryable);
+
+    // 2. Subsequent clean `Check` attempt MUST clear the stale rejected error while keeping `FullyApplied`!
+    engine
+        .journal()
+        .save_attempt(&snaildock_update::AttemptRow {
+            tx_id: "chk-clean-2".into(),
+            target_release_id: None,
+            source_runtime_set_id: None,
+            operation: UpdateOperation::Check,
+            phase: UpdatePhase::Idle,
+            status: AttemptStatus::Completed,
+            retry_after: None,
+            created_at: now + 2,
+            updated_at: now + 2,
+            error_code: None,
+            error_context: None,
+            cleanup_pending: false,
+        })
+        .unwrap();
+    let snap_clean = engine
+        .snapshot_from_journal_with_target(2, true, Some(&target_app))
+        .unwrap();
+    assert_eq!(snap_clean.phase, UpdatePhase::FullyApplied);
+    assert!(
+        snap_clean.error.is_none(),
+        "clean check must clear stale closed error, got {:?}",
+        snap_clean.error
+    );
+
+    // 3. Conversely, an open `WaitingSafe` deployment attempt MUST NOT be shadowed by a periodic `Check` (`P01`).
+    let mut dep_wait = engine.journal().load_deployment().unwrap();
+    dep_wait.status_meta.waiting_safe_reason = Some("active IME composition".into());
+    engine.journal().save_deployment(&dep_wait).unwrap();
+    engine
+        .journal()
+        .save_attempt(&snaildock_update::AttemptRow {
+            tx_id: "tx-wait-41".into(),
+            target_release_id: Some(v40.id()),
+            source_runtime_set_id: None,
+            operation: UpdateOperation::Apply,
+            phase: UpdatePhase::WaitingSafe,
+            status: AttemptStatus::Waiting,
+            retry_after: None,
+            created_at: now + 3,
+            updated_at: now + 3,
+            error_code: None,
+            error_context: Some("active IME composition".into()),
+            cleanup_pending: false,
+        })
+        .unwrap();
+    engine
+        .journal()
+        .save_attempt(&snaildock_update::AttemptRow {
+            tx_id: "chk-periodic-4".into(),
+            target_release_id: None,
+            source_runtime_set_id: None,
+            operation: UpdateOperation::Check,
+            phase: UpdatePhase::Idle,
+            status: AttemptStatus::Completed,
+            retry_after: None,
+            created_at: now + 4,
+            updated_at: now + 4,
+            error_code: None,
+            error_context: None,
+            cleanup_pending: false,
+        })
+        .unwrap();
+    let snap_waiting = engine
+        .snapshot_from_journal_with_target(3, true, Some(&target_app))
+        .unwrap();
+    assert_eq!(snap_waiting.phase, UpdatePhase::WaitingSafe);
+    assert_eq!(snap_waiting.tx_id.as_deref(), Some("tx-wait-41"));
 
     let _ = fs::remove_dir_all(&dir);
 }

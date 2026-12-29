@@ -28,7 +28,6 @@ edition = "2021"
 anyhow = "1.0"
 async-channel = "2.5"
 base64 = "0.22"
-block2 = "0.6"
 chrono = "0.4"
 dirs = "6.0"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }

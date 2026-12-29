@@ -234,9 +234,12 @@ pub fn plan_activation_with_fingerprints(
     // 2. Check live `muxd` reachability and protocol compatibility BEFORE `Noop` (`A3`):
     //    - ProbeFailed -> Deferred (never collapse into 0 sessions or Noop!).
     //    - Protocol mismatch against live muxd -> Deferred (block disk swap & relay without killing tasks!).
-    let mut deferred_muxd: Option<String> = None;
-    let muxd_code_satisfied: bool;
-    match &inv.muxd {
+    if !t_app.supports_mux(&t_muxd.protocols) {
+        return ActivationPlan::Reject {
+            reason: "bundled App and muxd have no common mux protocol".into(),
+        };
+    }
+    let deferred_muxd = match &inv.muxd {
         MuxdProbeState::ProbeFailed { reason } => {
             return ActivationPlan::Deferred {
                 reason: format!("muxd status unknown ({reason}); refusing automatic disk swap or relay"),
@@ -253,36 +256,25 @@ pub fn plan_activation_with_fingerprints(
                     unblock_condition: "restore muxd connectivity and retry".into(),
                 };
             }
-            let app_to_live_mux_ok = protocol_overlap_specs_and_live(t_app, live, "mux")
-                .or_else(|| protocol_overlap_live(live, t_muxd, "mux"))
-                .is_some();
-            if !app_to_live_mux_ok {
+            // The new App must speak directly to the resident daemon during relay.
+            if !t_app.supports_mux(&live.protocols) {
                 return ActivationPlan::Deferred {
                     reason: "running muxd protocol is incompatible with candidate App; refusing disk swap or relay to protect terminal tasks".into(),
                     unblock_condition: "close active terminal sessions and let old muxd exit before upgrading".into(),
                 };
             }
-            let mux_code_eq = component_code_matches(live, t_muxd, target_muxd_code_fp);
-            if !mux_code_eq {
-                if *live_pty_count > 0 {
-                    deferred_muxd = Some(format!(
-                        "muxd 代码已更新，当前有 {live_pty_count} 个活跃终端会话，保持现有 muxd 持续运行，待会话空闲后生效"
-                    ));
-                    muxd_code_satisfied = false;
-                } else {
-                    deferred_muxd = Some(
-                        "muxd 代码已更新，保持现有空闲守护进程平滑退出后启用新版".into(),
-                    );
-                    muxd_code_satisfied = false;
-                }
+            if component_code_matches(live, t_muxd, target_muxd_code_fp) {
+                None
+            } else if *live_pty_count > 0 {
+                Some(format!(
+                    "muxd 代码已更新，当前有 {live_pty_count} 个活跃终端会话，保持现有 muxd 持续运行，待会话空闲后生效"
+                ))
             } else {
-                muxd_code_satisfied = true;
+                Some("muxd 代码已更新，保持现有空闲守护进程平滑退出后启用新版".into())
             }
         }
-        MuxdProbeState::NotRunning => {
-            muxd_code_satisfied = true;
-        }
-    }
+        MuxdProbeState::NotRunning => None,
+    };
 
     let app_code_matches = component_code_matches(&inv.app, t_app, target_app_code_fp);
     let disk_matches = inv
@@ -296,12 +288,9 @@ pub fn plan_activation_with_fingerprints(
             .is_some_and(|h| h == target.bundle.tree_sha256);
 
     // 3. Noop: disk and running target satisfied, AND no unconfirmed pending install!
-    if !opts.explicit_relaunch_app
-        && !inv.pending_install_unconfirmed
-        && app_code_matches
-        && disk_matches
-        && muxd_code_satisfied
-    {
+    let keep_running_app =
+        app_code_matches && !opts.explicit_relaunch_app && !inv.pending_install_unconfirmed;
+    if keep_running_app && disk_matches && deferred_muxd.is_none() {
         return ActivationPlan::Noop {
             reason: format!(
                 "App, muxd, and installed bundle already satisfy v{} (build {})",
@@ -311,7 +300,7 @@ pub fn plan_activation_with_fingerprints(
     }
 
     // 4. Disk target sanity checks when disk bundle needs to be installed/swapped.
-    if !disk_matches && inv.disk.target_bundle_path.is_some() {
+    if !disk_matches {
         if inv.disk.app_translocated {
             return ActivationPlan::Deferred {
                 reason: "application is running under macOS App Translocation".into(),
@@ -334,7 +323,7 @@ pub fn plan_activation_with_fingerprints(
 
     // 5. InstallOnly: App functional fingerprint matches (only build metadata / signature / muxd changed)
     //    and no unconfirmed install requires App boot confirmation.
-    if app_code_matches && !opts.explicit_relaunch_app && !inv.pending_install_unconfirmed {
+    if keep_running_app {
         return ActivationPlan::InstallOnly {
             reason: format!(
                 "已安装 v{} (build {})，App 功能代码一致，无需重启窗口（下次启动切换新二进制）",
@@ -656,24 +645,4 @@ pub fn check_relay_safepoint(act: &ActivityInventory, silent: bool) -> Option<(S
         ));
     }
     None
-}
-
-fn protocol_overlap_live(
-    live: &LiveComponentInventory,
-    spec: &ComponentSpec,
-    proto: &str,
-) -> Option<u32> {
-    let a = live.protocols.get(proto).copied()?;
-    let b = spec.protocols.get(proto).copied()?;
-    a.highest_overlap(b)
-}
-
-fn protocol_overlap_specs_and_live(
-    spec: &ComponentSpec,
-    live: &LiveComponentInventory,
-    proto: &str,
-) -> Option<u32> {
-    let a = spec.protocols.get(proto).copied()?;
-    let b = live.protocols.get(proto).copied()?;
-    a.highest_overlap(b)
 }

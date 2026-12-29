@@ -730,11 +730,14 @@ fn right_wing(v: &Ws, u: Ui<'_>, cx: &Context<Ws>) -> Div {
             Some((pick(en, "↻ Restart Shell", "↻ 重启外壳").into(), p.accent))
         }
         _ => crate::remote_hooks::actionable_update_release(&s).map(|a| {
-            let cur_shell = s.runtime_components.iter().find(|c| c.role == "shell");
-            let cur_ver = cur_shell
+            let cur_app = s
+                .runtime_components
+                .iter()
+                .find(|c| c.role == "app" || c.role == "shell");
+            let cur_ver = cur_app
                 .map(|c| c.version.as_str())
                 .unwrap_or(env!("CARGO_PKG_VERSION"));
-            let cur_build = cur_shell
+            let cur_build = cur_app
                 .map(|c| c.build)
                 .unwrap_or_else(snaildock_domain::compiled_build_number);
             let (_, ver_lbl) =

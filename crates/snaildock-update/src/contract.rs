@@ -264,6 +264,15 @@ pub struct ReleasePayload {
     pub bundle: BundleSpec,
 }
 
+impl ComponentSpec {
+    pub(crate) fn supports_mux(&self, daemon: &BTreeMap<String, ProtocolRange>) -> bool {
+        self.protocols
+            .get("mux")
+            .zip(daemon.get("mux"))
+            .is_some_and(|(app, mux)| app.highest_overlap(*mux).is_some())
+    }
+}
+
 impl ReleasePayload {
     pub fn component(&self, id: ComponentId) -> Option<&ComponentSpec> {
         self.bundle.components.iter().find(|c| c.id == id)
@@ -482,6 +491,13 @@ impl ReleasePayload {
             return Err(invalid_env(
                 "bundle.components must declare [app, muxd, hook]".to_string(),
             ));
+        }
+        if !self
+            .component(ComponentId::App)
+            .zip(self.component(ComponentId::Muxd))
+            .is_some_and(|(app, muxd)| app.supports_mux(&muxd.protocols))
+        {
+            return Err(invalid_env("bundled App and muxd have no common mux protocol"));
         }
         Ok(())
     }

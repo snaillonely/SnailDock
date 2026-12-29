@@ -265,9 +265,16 @@ echo "[hot-upgrade] Building local ${PROFILE} binaries (version=${APP_VERSION}, 
 cargo "${CARGO_BUILD_ARGS[@]}"
 
 BUILT_CLI="${WORKTREE_TARGET}/aarch64-apple-darwin/${PROFILE}/snaildock"
+INSTALLED_CLI="${TARGET_APP}/Contents/MacOS/snaildock"
 TRUSTED_CLI="${BUILT_CLI}"
-if [[ -x "${TARGET_APP}/Contents/MacOS/snaildock" ]]; then
-  TRUSTED_CLI="${TARGET_APP}/Contents/MacOS/snaildock"
+LEGACY_V1_INSTALLED="0"
+if [[ -x "${INSTALLED_CLI}" ]]; then
+  INSTALLED_UPDATE_USAGE="$("${INSTALLED_CLI}" update 2>&1 || true)"
+  if [[ "${INSTALLED_UPDATE_USAGE}" == *"|rollback|"* ]]; then
+    TRUSTED_CLI="${INSTALLED_CLI}"
+  else
+    LEGACY_V1_INSTALLED="1"
+  fi
 fi
 
 # Pre-established trust root MUST NEVER be overwritten or weakened by a candidate build (`B4`).
@@ -380,6 +387,32 @@ if [[ "${RELAUNCH_APP}" == "1" ]]; then
 fi
 if [[ "${WAIT}" == "1" ]]; then
   IMPORT_ARGS+=(--wait)
+fi
+
+if [[ "${LEGACY_V1_INSTALLED}" == "1" ]]; then
+  LEGACY_STATUS_JSON="$(SNAILDOCK_DATA_DIR="${DATA_DIR}" "${INSTALLED_CLI}" update status --data-dir "${DATA_DIR}" --json 2>/dev/null || true)"
+  LEGACY_LIVE="$(python3 - "${LEGACY_STATUS_JSON}" <<'PY'
+import json, sys
+raw = sys.argv[1].strip()
+try:
+    obj = json.loads(raw) if raw else {}
+    print("1" if obj.get("live_probed") is True and int(obj.get("schema_version") or 1) < 2 else "0")
+except Exception:
+    print("0")
+PY
+)"
+  if [[ "${LEGACY_LIVE}" == "1" ]]; then
+    BUILT_CLI_HINT="$(redact_home_path_shell_arg "${BUILT_CLI}")"
+    DMG_HINT="$(redact_home_path_shell_arg "${DMG_PATH}")"
+    ENV_HINT="$(redact_home_path_shell_arg "${ENVELOPE_PATH}")"
+    DATA_DIR_HINT="$(redact_home_path_shell_arg "${DATA_DIR}")"
+    echo "[hot-upgrade] Packaged verified v2 baseline candidate (v${APP_VERSION}, build ${NEXT_BUILD}) at $(redact_home_path "${OUT_DIR}")." >&2
+    echo "[hot-upgrade] Detected running pre-v2 SnailDock at $(redact_home_path "${TARGET_APP}") (speaks v1 envelope only; skipped submitting v2 envelope to avoid recording schema_unsupported in v1 ledger)." >&2
+    echo "[hot-upgrade] Quit the running pre-v2 SnailDock once (Cmd+Q), then complete the one-time v2 baseline cutover without rebuilding:" >&2
+    echo "  \"${BUILT_CLI_HINT}\" update import-local \"${DMG_HINT}\" \"${ENV_HINT}\" --data-dir \"${DATA_DIR_HINT}\" --wait" >&2
+    exit 2
+  fi
+  echo "[hot-upgrade] Installed $(redact_home_path "${TARGET_APP}") is pre-v2 and offline; performing one-time v2 baseline cutover via verified local trust..."
 fi
 
 echo "[hot-upgrade] Submitting verified local candidate via trusted engine ($(redact_home_path "${TRUSTED_CLI}"))..."

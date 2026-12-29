@@ -1702,13 +1702,14 @@ fn upd_info(v: &SV, p: &P) -> UpdViewModel {
         ),
     };
 
+    let retryable_err = upd.error.as_ref().is_some_and(|e| e.retryable);
     let can_retry = !busy
         && (upd.bundle_sync_pending
             || upd.partial_compatible
             || upd.phase == UP::PartialCompatible
             || upd.phase == UP::WaitingSafe
             || upd.phase == UP::RecoveryRequired
-            || upd.error.is_some());
+            || retryable_err);
     let can_apply = !busy && (has_nu || can_retry);
     let hot = busy
         || has_nu
@@ -1764,9 +1765,12 @@ fn upd_info(v: &SV, p: &P) -> UpdViewModel {
             bi("重试同步", "Retry Sync").into(),
         ),
         _ if has_nu => {
-            let cur_shell = upd.runtime_components.iter().find(|c| c.role == "shell");
-            let cur_ver = cur_shell.map(|c| c.version.as_str()).unwrap_or(APP_VERSION);
-            let cur_build = cur_shell
+            let cur_app = upd
+                .runtime_components
+                .iter()
+                .find(|c| c.role == "app" || c.role == "shell");
+            let cur_ver = cur_app.map(|c| c.version.as_str()).unwrap_or(APP_VERSION);
+            let cur_build = cur_app
                 .map(|c| c.build)
                 .unwrap_or_else(snaildock_domain::compiled_build_number);
             let (bdg, ver_lbl) = actionable_rel.map_or_else(
@@ -1803,10 +1807,10 @@ fn upd_info(v: &SV, p: &P) -> UpdViewModel {
     });
 
     let shell_ready = upd.shell_restart_required.then(|| {
-        let cur_shell = upd
+        let cur_app = upd
             .runtime_components
             .iter()
-            .find(|c| c.role == "shell")
+            .find(|c| c.role == "app" || c.role == "shell")
             .map(|c| c.version.clone())
             .unwrap_or_else(|| APP_VERSION.to_string());
         let new_ver = upd
@@ -1815,7 +1819,7 @@ fn upd_info(v: &SV, p: &P) -> UpdViewModel {
             .or(upd.desired_release.as_ref())
             .map(|r| r.version.clone())
             .unwrap_or_else(|| APP_VERSION.to_string());
-        (cur_shell, new_ver)
+        (cur_app, new_ver)
     });
 
     let components_line = (!upd.runtime_components.is_empty()).then(|| {
@@ -1823,6 +1827,7 @@ fn upd_info(v: &SV, p: &P) -> UpdViewModel {
             .iter()
             .map(|c| {
                 let name = match c.role.as_str() {
+                    "app" => "App",
                     "shell" => "Shell",
                     "ui_worker" => "UI",
                     "muxd" => "muxd",

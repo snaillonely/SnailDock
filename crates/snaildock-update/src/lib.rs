@@ -1037,15 +1037,38 @@ impl UpdateEngine {
         target_app: Option<&Path>,
     ) -> UpdateResult<UpdateSnapshotDto> {
         let dep = self.journal.load_deployment()?;
-        let latest = if dep.desired_release_id.is_some() {
-            self.journal
-                .load_latest_deployment_attempt()?
-                .or(self.journal.load_latest_attempt()?)
-        } else {
-            self.journal.load_latest_attempt()?
-        };
         let instances = self.journal.list_component_instances()?;
         let evaluated = self.evaluate_journal_outcome(target_app)?;
+        let latest_any = self.journal.load_latest_attempt()?;
+        let latest_dep = if dep.desired_release_id.is_some() {
+            self.journal.load_latest_deployment_attempt()?
+        } else {
+            None
+        };
+        let latest = match (latest_dep, latest_any) {
+            (Some(dep_att), Some(any_att)) => {
+                let dep_is_active_or_pending = dep_att.phase.is_busy()
+                    || matches!(
+                        dep_att.status,
+                        AttemptStatus::Running
+                            | AttemptStatus::Waiting
+                            | AttemptStatus::Committed
+                            | AttemptStatus::Recovering
+                    )
+                    || !matches!(
+                        evaluated.phase,
+                        UpdatePhase::Idle | UpdatePhase::FullyApplied
+                    )
+                    || evaluated.recovery_required;
+                if !dep_is_active_or_pending && any_att.tx_id != dep_att.tx_id {
+                    Some(any_att)
+                } else {
+                    Some(dep_att)
+                }
+            }
+            (Some(dep_att), None) => Some(dep_att),
+            (None, any_opt) => any_opt,
+        };
 
         let summarize = |id: Option<ReleaseId>| -> Option<ReleaseSummaryDto> {
             let rid = id?;

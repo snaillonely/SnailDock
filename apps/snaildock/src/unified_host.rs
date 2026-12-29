@@ -266,6 +266,11 @@ pub struct UnifiedAppUpdateManager {
     standby_relay_override: Option<StandbyRelayHook>,
 }
 
+enum DiskSyncMode {
+    InstallOnly,
+    Relay { silent: bool },
+}
+
 impl UnifiedAppUpdateManager {
     fn new(
         engine: Arc<UpdateEngine>,
@@ -2235,42 +2240,7 @@ impl UnifiedAppUpdateManager {
                 deferred_muxd,
             } => {
                 if let Some(target_app) = self.resolve_target_app_bundle() {
-                    let cur_tree = target_app
-                        .is_dir()
-                        .then(|| {
-                            compute_bundle_tree_seal(&target_app)
-                                .ok()
-                                .map(|s| s.tree_sha256)
-                        })
-                        .flatten();
-                    if cur_tree.as_deref() != Some(verified.payload().bundle.tree_sha256.as_str())
-                        || inv.pending_install_unconfirmed
-                    {
-                        let now = chrono::Utc::now().timestamp();
-                        let req = InstallRequest {
-                            tx_id: tx_id.clone(),
-                            nonce: uuid::Uuid::new_v4().to_string(),
-                            verified_release_id: verified.id(),
-                            expected_target_tree_sha256: cur_tree,
-                            expected_new_tree_sha256: Some(
-                                verified.payload().bundle.tree_sha256.clone(),
-                            ),
-                            recorded_target_path: target_app,
-                            channel: self.engine.trust().channel,
-                            await_boot_receipt: false,
-                            silent_relaunch: false,
-                            created_at_epoch: now,
-                            expires_at_epoch: Some(now.saturating_add(300)),
-                        };
-                        execute_install_request(
-                            &req,
-                            &verified,
-                            self.engine.trust(),
-                            self.engine.adapter().as_ref(),
-                            self.engine.journal(),
-                            None,
-                        )?;
-                    }
+                    self.sync_verified_bundle(&tx_id, &verified, &target_app, DiskSyncMode::InstallOnly)?;
                     // If `muxd` is running idle (`0` PTYs) and its binary changed on disk,
                     // retire the idle daemon so the updated `muxd` spawns cleanly on demand.
                     if deferred_muxd.is_none() {
@@ -2305,6 +2275,53 @@ impl UnifiedAppUpdateManager {
                 )
             }
         }
+    }
+
+    fn sync_verified_bundle(
+        &self,
+        tx_id: &str,
+        release: &VerifiedRelease,
+        target: &Path,
+        mode: DiskSyncMode,
+    ) -> UpdateResult<Duration> {
+        let start = Instant::now();
+        // Use the same observation for the skip decision and the installer's precondition.
+        let current = target
+            .is_dir()
+            .then(|| compute_bundle_tree_seal(target))
+            .transpose()?
+            .map(|seal| seal.tree_sha256);
+        let expected = &release.payload().bundle.tree_sha256;
+        if current.as_ref() == Some(expected) {
+            return Ok(Duration::ZERO);
+        }
+        let (await_boot_receipt, silent_relaunch) = match mode {
+            DiskSyncMode::InstallOnly => (false, false),
+            DiskSyncMode::Relay { silent } => (true, silent),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let request = InstallRequest {
+            tx_id: tx_id.to_owned(),
+            nonce: uuid::Uuid::new_v4().to_string(),
+            verified_release_id: release.id(),
+            expected_target_tree_sha256: current,
+            expected_new_tree_sha256: Some(expected.clone()),
+            recorded_target_path: target.to_owned(),
+            channel: self.engine.trust().channel,
+            await_boot_receipt,
+            silent_relaunch,
+            created_at_epoch: now,
+            expires_at_epoch: Some(now.saturating_add(300)),
+        };
+        execute_install_request(
+            &request,
+            release,
+            self.engine.trust(),
+            self.engine.adapter().as_ref(),
+            self.engine.journal(),
+            None,
+        )?;
+        Ok(start.elapsed())
     }
 
     fn retire_idle_outdated_muxd_if_safe(&self, verified: &VerifiedRelease) {
@@ -2555,41 +2572,14 @@ impl UnifiedAppUpdateManager {
 
         // ── Phase 1A: Sync target `.app` on disk WHILE `App A` stays 100% interactive ──
         if let Some(ref rel) = verified_opt {
-            let needs_disk_sync = !target_app.is_dir()
-                || compute_bundle_tree_seal(&target_app)
-                    .map(|s| s.tree_sha256 != rel.payload().bundle.tree_sha256)
-                    .unwrap_or(true);
-            if needs_disk_sync {
-                let t_sync = Instant::now();
-                let cur_tree = target_app
-                    .is_dir()
-                    .then(|| compute_bundle_tree_seal(&target_app).ok().map(|s| s.tree_sha256))
-                    .flatten();
-                let now = chrono::Utc::now().timestamp();
-                let sync_req = InstallRequest {
-                    tx_id: tx_id.clone(),
-                    nonce: uuid::Uuid::new_v4().to_string(),
-                    verified_release_id: rel.id(),
-                    expected_target_tree_sha256: cur_tree,
-                    expected_new_tree_sha256: Some(rel.payload().bundle.tree_sha256.clone()),
-                    recorded_target_path: target_app.clone(),
-                    channel: self.engine.trust().channel,
-                    await_boot_receipt: true,
-                    silent_relaunch: silent,
-                    created_at_epoch: now,
-                    expires_at_epoch: Some(now.saturating_add(300)),
-                };
-                execute_install_request(
-                    &sync_req,
-                    rel,
-                    self.engine.trust(),
-                    self.engine.adapter().as_ref(),
-                    self.engine.journal(),
-                    None,
-                )?;
-                disk_sync_ms = disk_sync_ms.saturating_add(t_sync.elapsed().as_millis() as u64);
-                timings.disk_sync_ms = disk_sync_ms;
-            }
+            let elapsed = self.sync_verified_bundle(
+                &tx_id,
+                rel,
+                &target_app,
+                DiskSyncMode::Relay { silent },
+            )?;
+            disk_sync_ms = disk_sync_ms.saturating_add(elapsed.as_millis() as u64);
+            timings.disk_sync_ms = disk_sync_ms;
             if deferred_muxd.is_none() {
                 self.retire_idle_outdated_muxd_if_safe(rel);
             }
