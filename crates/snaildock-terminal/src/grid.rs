@@ -37,6 +37,7 @@ pub_struct! {
         resize_blank_seen: bool,
         grid_mutation_gen: u64, snapshot_cache_key: Option<(u64, usize, usize, usize)>,
         headless: bool, pending_replies: Vec<u8>, pending_osc1337_images: Vec<(usize, Vec<u8>)>,
+        pending_osc52_clipboard: Option<String>,
     }
 }
 
@@ -56,10 +57,15 @@ impl TermShared {
         pub(crate) fn bump_and_wake(&self) => { self.version.fetch_add(1, Ordering::Relaxed); self.wake(); };
         pub(crate) fn finish_exit(&self, code: i32) => { self.exit_code.store(code, Ordering::Release); self.sync_active.store(false, Ordering::Relaxed); self.exited.store(true, Ordering::Release); self.bump_and_wake(); };
     }
-    pub(crate) fn apply_chunk_post(self: &Arc<Self>, buffering: bool, imgs: Vec<(usize, Vec<u8>)>) {
+    pub(crate) fn apply_chunk_post(
+        self: &Arc<Self>,
+        buffering: bool,
+        imgs: Vec<(usize, Vec<u8>)>,
+        osc52_ready: bool,
+    ) {
         when!(!imgs.is_empty() => ScreenGrid::spawn_async_osc1337_commit(self, imgs));
         self.sync_active.store(buffering, Ordering::Relaxed);
-        when!(!buffering => self.bump_and_wake());
+        when!(!buffering || osc52_ready => self.bump_and_wake());
     }
 }
 
@@ -199,6 +205,7 @@ impl ScreenGrid {
             rows.drain(..s + (e - s).saturating_sub(max_lines.max(1)));
             rows
         };
+        pub(crate) fn has_pending_osc52_clipboard(&self) -> bool => self.pending_osc52_clipboard.is_some();
         pub(crate) fn build_live_snapshot(&self) -> TerminalSnapshot => {
             let (sb, first_abs, rows, cols) = (self.scrollback.len(), self.first_visible_abs_line(), self.meta.rows, self.meta.cols);
             let (off, last_abs) = (self.scroll_offset.min(sb), first_abs + rows);
@@ -223,6 +230,7 @@ impl ScreenGrid {
     }
     fwd! { mut
         pub(crate) fn take_pending_osc1337_images(&mut self) -> Vec<(usize, Vec<u8>)> => std::mem::take(&mut self.pending_osc1337_images);
+        pub(crate) fn take_pending_osc52_clipboard(&mut self) -> Option<String> => self.pending_osc52_clipboard.take();
         pub(crate) fn take_pending_replies(&mut self) -> Vec<u8> => std::mem::take(&mut self.pending_replies);
         pub(crate) fn save_cursor(&mut self) => self.meta.saved_cursor = self.current_saved_cursor();
         pub(crate) fn restore_cursor(&mut self) => { let (sc, m) = (self.meta.saved_cursor, &mut self.meta); (m.cursor_row, m.cursor_col, m.cur_attr, m.origin_mode, m.auto_wrap) = (sc.row.min(m.rows.saturating_sub(1)), sc.col.min(m.cols.saturating_sub(1)), sc.attr, sc.origin_mode, sc.auto_wrap); m.pending_wrap = sc.pending_wrap && m.cursor_col + 1 == m.cols; };
@@ -276,6 +284,7 @@ impl ScreenGrid {
             self.hyperlinks.clear();
             self.prompt_marks.clear();
             self.pending_osc1337_images.clear();
+            self.pending_osc52_clipboard = None;
             (self.alt_cells, self.scroll_offset, self.sync_output_since, self.cached_sync_snapshot, self.snapshot_cache_key) = (None, 0, None, None, None);
             self.clear_resize_hold();
             self.grid_mutation_gen = self.grid_mutation_gen.wrapping_add(1);
@@ -306,6 +315,7 @@ impl ScreenGrid {
             self.clear_and_shrink_osc_buf();
             self.pending_replies.clear();
             self.pending_osc1337_images.clear();
+            self.pending_osc52_clipboard = None;
             self.end_sync_output();
             self.clear_resize_hold();
             self.grid_mutation_gen = self.grid_mutation_gen.wrapping_add(1);

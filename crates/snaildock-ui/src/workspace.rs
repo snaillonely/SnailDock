@@ -426,6 +426,7 @@ pub struct SnailDockWorkspaceView {
     pub prompt_search_selected_idx: usize,
     pub prompts_limit: usize,
     pub dashboard_page: usize,
+    pub term_selection_session_id: Option<String>,
     pub term_selection_anchor: Option<(usize, usize)>,
     pub term_selection_end: Option<(usize, usize)>,
     pub palette_scroll_handle: ScrollHandle,
@@ -812,6 +813,7 @@ impl Ws {
             prompt_search_selected_idx: 0,
             prompts_limit: 30,
             dashboard_page: 0,
+            term_selection_session_id: None,
             term_selection_anchor: None,
             term_selection_end: None,
             palette_scroll_handle: ScrollHandle::new(),
@@ -958,6 +960,11 @@ impl Ws {
         let hub = self.coordinator.pull_from_hub_if_newer();
         when!(hub => self.win_track.last_captured_bounds_key = None);
         let ctl = self.coordinator.poll_ctl_requests();
+        for sess in &self.coordinator.sessions {
+            if_some!(clip = sess.live_pty().and_then(|p| p.take_osc52_clipboard()) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(clip));
+            });
+        }
         ret!(self.is_effectively_occluded());
         let in_term = matches!(
             self.route,
@@ -2756,6 +2763,8 @@ impl Ws {
     }
 
     pub fn selected_terminal_text(&self) -> Option<String> {
+        let act_sid = self.coordinator.active_session_id.as_deref()?;
+        ret!(self.term_selection_session_id.as_deref() != Some(act_sid) => None);
         let (a, b) = (self.term_selection_anchor?, self.term_selection_end?);
         ret!(a == b => None);
         let txt = self.active_pty()?.extract_text_abs_range(a, b);
@@ -2771,7 +2780,7 @@ impl Ws {
             self.deck_view.update(cx, |d, cx| d.select_all(cx));
             return
         });
-        if_some!((a, b) = self.active_pty().and_then(|p| p.select_all_abs_range()) => seq!(self.term_selection_anchor = Some(a); self.term_selection_end = Some(b); cx.notify()));
+        if_some!((sid, (a, b)) = self.coordinator.active_session_id.clone().zip(self.active_pty().and_then(|p| p.select_all_abs_range())) => seq!(self.term_selection_session_id = Some(sid); self.term_selection_anchor = Some(a); self.term_selection_end = Some(b); cx.notify()));
     }
     fn refresh_terminal_matches(&mut self, cx: &mut Ctx) {
         let q = self.terminal_find_buf.as_str().trim();
@@ -2814,10 +2823,15 @@ impl Ws {
             return
         });
         if_some!(s = self.selected_terminal_text() => {
-            seq!(cx.write_to_clipboard(ClipboardItem::new_string(s)); self.term_selection_anchor = None; self.term_selection_end = None);
+            seq!(cx.write_to_clipboard(ClipboardItem::new_string(s)); self.term_selection_session_id = None; self.term_selection_anchor = None; self.term_selection_end = None);
             return self.toast_n("✓ 已复制终端选区文本", cx);
         });
         if_some!(p = self.active_pty() => {
+            if_some!(s = p.take_osc52_clipboard().filter(|s| !s.is_empty()).or_else(|| p.extract_tui_inverse_selection()) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(s));
+                return self.toast_n("✓ 已复制终端选区文本", cx);
+            });
+            ret!(p.is_mouse_tracking());
             cx.write_to_clipboard(ClipboardItem::new_string(p.shared_snapshot().plain_lines.join("\n")));
             self.toast_n("✓ 已复制当前终端屏幕文本", cx);
         });
@@ -2877,7 +2891,7 @@ impl Ws {
                 || (self.route == MR::MissionControl
                     && self.matrix_state.view_mode != mcs::MatrixViewMode::ProjectLive)
         );
-        seq!(self.term_selection_anchor = None; self.term_selection_end = None);
+        seq!(self.term_selection_session_id = None; self.term_selection_anchor = None; self.term_selection_end = None);
         let keep = self.active_pinned_composer_status().is_some();
         seq!(self.send_to_active_pty(text.as_bytes(), keep); cx.notify());
     }
@@ -3065,7 +3079,7 @@ impl Ws {
             });
         }
         if_some!(bytes = terminal::encode_special_terminal_key_event(ev, app_cur) => {
-            seq!(self.term_selection_anchor = None; self.term_selection_end = None);
+            seq!(self.term_selection_session_id = None; self.term_selection_anchor = None; self.term_selection_end = None);
             let plain_ent = key == "enter" && !mods.shift && !mods.alt && !mods.control;
             let keep = self.active_pinned_composer_status().is_some_and(|st| !plain_ent || st.footer_rows >= 3);
             seq!(self.send_to_active_pty(&bytes, keep); Self::stop_n(cx));
@@ -4224,9 +4238,70 @@ impl Ws {
             cx.notify();
         } else if self.dragging_text_input.is_some() {
             when!(ev.dragging() => self.extend_text_input_drag_selection(ev.position.x, w); cx.notify(); else => self.dragging_text_input = None);
+        } else if (self.term_mouse_captured || self.term_is_selecting)
+            && (!ev.dragging() || !self.term_canvas_bounds.contains(&ev.position))
+        {
+            let fs = self.cfg().font_size.clamp(10.0, 32.0);
+            let lh = (fs * 1.42).round().max(14.0);
+            let cw = terminal::text_layout::effective_cell_width(self.measured_char_width, fs);
+            if let Some(p) = self.active_pty().cloned() {
+                let snap = p.shared_snapshot();
+                let (rows, cols) = (snap.rows.max(1), snap.cols.max(1));
+                let cell = terminal::text_layout::pixel_to_cell(
+                    ev.position,
+                    self.term_canvas_bounds,
+                    cw,
+                    lh,
+                    rows,
+                    cols,
+                );
+                let m = &ev.modifiers;
+                if !ev.dragging() {
+                    if take(&mut self.term_mouse_captured) {
+                        let _ = p.handle_mouse_event(
+                            0,
+                            false,
+                            false,
+                            m.shift,
+                            m.alt,
+                            m.control,
+                            cell.1 + 1,
+                            cell.0 + 1,
+                        );
+                    }
+                    if take(&mut self.term_is_selecting) {
+                        if self.term_selection_anchor == self.term_selection_end {
+                            self.term_selection_session_id = None;
+                            (self.term_selection_anchor, self.term_selection_end) = (None, None);
+                        } else if self.cfg().copy_on_select {
+                            if_some!(s = self.selected_terminal_text() => cx.write_to_clipboard(ClipboardItem::new_string(s)));
+                        }
+                        cx.notify();
+                    }
+                } else if self.term_mouse_captured {
+                    let _ = p.handle_mouse_event(
+                        0,
+                        true,
+                        true,
+                        m.shift,
+                        m.alt,
+                        m.control,
+                        cell.1 + 1,
+                        cell.0 + 1,
+                    );
+                } else if self.term_is_selecting {
+                    let abs = (p.vis_row_to_abs_line(cell.0), cell.1);
+                    if self.term_selection_end != Some(abs) {
+                        self.term_selection_end = Some(abs);
+                        self.notify_terminal_only(cx);
+                    }
+                }
+            } else {
+                (self.term_mouse_captured, self.term_is_selecting) = (false, false);
+            }
         }
     }
-    fn handle_root_mouse_up(&mut self, cx: &mut Ctx) {
+    fn handle_root_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Ctx) {
         let mut dirty = false;
         when!(take(&mut self.dragging_sidebar_splitter) => {
             when!(take(&mut self.sidebar_snap_preview) => self.cfg_mut().sidebar_compact = true);
@@ -4240,6 +4315,42 @@ impl Ws {
         when!(self.dragging_matrix_splitter.take().is_some() => self.save(); dirty = true);
         dirty |= self.dragging_sidebar_project.take().is_some()
             | self.dragging_text_input.take().is_some();
+        if take(&mut self.term_mouse_captured) {
+            if let Some(p) = self.active_pty().cloned() {
+                let fs = self.cfg().font_size.clamp(10.0, 32.0);
+                let lh = (fs * 1.42).round().max(14.0);
+                let cw = terminal::text_layout::effective_cell_width(self.measured_char_width, fs);
+                let snap = p.shared_snapshot();
+                let cell = terminal::text_layout::pixel_to_cell(
+                    ev.position,
+                    self.term_canvas_bounds,
+                    cw,
+                    lh,
+                    snap.rows.max(1),
+                    snap.cols.max(1),
+                );
+                let m = &ev.modifiers;
+                let _ = p.handle_mouse_event(
+                    0,
+                    false,
+                    false,
+                    m.shift,
+                    m.alt,
+                    m.control,
+                    cell.1 + 1,
+                    cell.0 + 1,
+                );
+            }
+        }
+        if take(&mut self.term_is_selecting) {
+            if self.term_selection_anchor == self.term_selection_end {
+                self.term_selection_session_id = None;
+                (self.term_selection_anchor, self.term_selection_end) = (None, None);
+            } else if self.cfg().copy_on_select {
+                if_some!(s = self.selected_terminal_text() => cx.write_to_clipboard(ClipboardItem::new_string(s)));
+            }
+            dirty = true;
+        }
         when!(dirty => cx.notify());
     }
     fn root_div(&self, id: &'static str, bg: u32, cx: &mut Ctx) -> gpui::Stateful<Div> {
@@ -4702,7 +4813,8 @@ impl Render for Ws {
                 sel!(matches!(d.axis, A::SplitVertical | A::MainLeftRightRow | A::GridRow) => el.cursor_row_resize(); el.cursor_col_resize())
             })
             .on_mouse_move(cx.listener(|t, ev: &MouseMoveEvent, w, cx| t.handle_root_mouse_move(ev, w, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|t, _: &MouseUpEvent, _, cx| t.handle_root_mouse_up(cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|t, ev: &MouseUpEvent, _, cx| t.handle_root_mouse_up(ev, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|t, ev: &MouseUpEvent, _, cx| t.handle_root_mouse_up(ev, cx)))
             .on_drop(cx.listener(|t, ext: &ExternalPaths, _, cx| t.handle_external_drop(ext.paths(), None, cx)));
 
         let root = on_ws_actions!(root, cx,

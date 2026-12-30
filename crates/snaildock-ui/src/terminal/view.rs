@@ -92,6 +92,7 @@ fn tr(lang: Language, k: &'static str) -> &'static str {
 }
 fn clear_sel(ws: &mut Ws) {
     ws.term_is_selecting = false;
+    ws.term_selection_session_id = None;
     (ws.term_selection_anchor, ws.term_selection_end) = (None, None);
 }
 fn vis_to_abs(ws: &Ws, c: (usize, usize)) -> (usize, usize) {
@@ -274,6 +275,7 @@ fn handle_left_down(
         ws.coordinator.show_toast(msg);
         return cx.notify();
     }
+    let mouse_tracking = active_pty(ws).is_some_and(|p| p.is_mouse_tracking());
     if send_mouse(ws, true, false, &ev.modifiers, cell) {
         ws.term_mouse_captured = true;
         clear_sel(ws);
@@ -289,6 +291,7 @@ fn handle_left_down(
             }
         });
         if let Some((a, b)) = rng {
+            ws.term_selection_session_id = Some(c.sid.clone());
             (ws.term_selection_anchor, ws.term_selection_end) = (Some(a), Some(b));
             ws.term_is_selecting = false;
             copy_sel(ws, cx);
@@ -296,9 +299,17 @@ fn handle_left_down(
         }
     }
     let abs = vis_to_abs(ws, cell);
-    if !(ev.modifiers.shift && ws.term_selection_anchor.is_some()) {
+    let extend_existing = should_extend_existing_selection(
+        ev.modifiers.shift,
+        mouse_tracking,
+        ws.term_selection_session_id.as_deref(),
+        &c.sid,
+        ws.term_selection_anchor.is_some(),
+    );
+    if !extend_existing {
         ws.term_selection_anchor = Some(abs);
     }
+    ws.term_selection_session_id = Some(c.sid.clone());
     ws.term_selection_end = Some(abs);
     ws.term_is_selecting = true;
     cx.notify();
@@ -338,19 +349,34 @@ fn check_hover(ws: &mut Ws, ev: &MouseMoveEvent, c: &StageCtx) -> bool {
 }
 
 fn handle_mouse_move(ws: &mut Ws, ev: &MouseMoveEvent, c: &StageCtx, cx: &mut Context<Ws>) {
-    if !ev.dragging() && !ws.term_is_selecting {
+    if !ev.dragging() {
+        if ws.term_mouse_captured {
+            ws.term_mouse_captured = false;
+            let cell = c.g.cell(ws, ev.position, c.g.2);
+            let _ = send_mouse(ws, false, false, &ev.modifiers, cell);
+        }
+        if ws.term_is_selecting {
+            ws.term_is_selecting = false;
+            if ws.term_selection_anchor == ws.term_selection_end {
+                clear_sel(ws);
+            } else {
+                copy_sel(ws, cx);
+            }
+            ws.notify_terminal_only(cx);
+        }
         let next = check_hover(ws, ev, c);
         if ws.term_cmd_hover_link != next {
             ws.term_cmd_hover_link = next;
             ws.notify_terminal_only(cx);
         }
+        return;
     }
-    if ws.term_mouse_captured && ev.dragging() {
+    if ws.term_mouse_captured {
         let cell = c.g.cell(ws, ev.position, c.g.2);
         let _ = send_mouse(ws, true, true, &ev.modifiers, cell);
         return;
     }
-    if ws.term_is_selecting && ev.dragging() {
+    if ws.term_is_selecting {
         let ry = c.g.rel_y(ws, ev.position);
         let ch = f32::from(ws.term_canvas_bounds.size.height);
         let bot = pick(c.g.5 > 0, c.g.6.min(ch), ch);
@@ -366,7 +392,13 @@ fn handle_mouse_move(ws: &mut Ws, ev: &MouseMoveEvent, c: &StageCtx, cx: &mut Co
     }
 }
 
-fn handle_left_up(ws: &mut Ws, ev: &MouseUpEvent, c: &StageCtx, cx: &mut Context<Ws>) {
+fn handle_left_up(
+    ws: &mut Ws,
+    ev: &MouseUpEvent,
+    c: &StageCtx,
+    in_bounds: bool,
+    cx: &mut Context<Ws>,
+) {
     if ws.term_mouse_captured {
         ws.term_mouse_captured = false;
         let cell = c.g.cell(ws, ev.position, c.g.2);
@@ -379,7 +411,8 @@ fn handle_left_up(ws: &mut Ws, ev: &MouseUpEvent, c: &StageCtx, cx: &mut Context
     ws.term_is_selecting = false;
     let m = &ev.modifiers;
     let same = ws.term_selection_anchor == ws.term_selection_end;
-    let plain = same && !m.platform && !m.shift && !m.control && !m.alt && ev.click_count == 1;
+    let plain =
+        in_bounds && same && !m.platform && !m.shift && !m.control && !m.alt && ev.click_count == 1;
     if same {
         clear_sel(ws);
     } else {
@@ -901,7 +934,9 @@ pub fn render_terminal_stage(
     let sel_u16 = view.ime_marked_selection_utf16.as_ref().map(|r| r.end);
     let end_u16 = || sel_u16.unwrap_or_else(|| pre.encode_utf16().count());
     let pre_caret = (owns_ime && !pre.is_empty()).then(end_u16).unwrap_or(0);
-    let se = view.term_selection_anchor.zip(view.term_selection_end);
+    let se = (view.term_selection_session_id.as_deref() == Some(sid.as_str()))
+        .then(|| view.term_selection_anchor.zip(view.term_selection_end))
+        .flatten();
     let norm = |(a, b)| pick(a <= b, (a, b), (b, a));
     let sel = se.filter(|(a, b)| a != b).map(norm);
     let mk_grid = |paint_rows, pad_y| TerminalGridPaintData {
@@ -926,7 +961,7 @@ pub fn render_terminal_stage(
         root: sess.project_path.clone(),
         links: Arc::clone(&snap.visible_link_ranges),
     });
-    let (sc1, sc2) = (Arc::clone(&sc), Arc::clone(&sc));
+    let (sc1, sc2, sc3) = (Arc::clone(&sc), Arc::clone(&sc), Arc::clone(&sc));
     let (e1, e2) = (cx.entity().clone(), cx.entity().clone());
     let fh = view.focus_handle.clone();
     let mut cache = view.term_paint_cache.borrow_mut();
@@ -1006,7 +1041,8 @@ pub fn render_terminal_stage(
 
     let on_ld = cx.listener(move |ws, ev, win, cx| handle_left_down(ws, ev, win, &sc1, cx));
     let on_mv = cx.listener(move |ws, ev, _, cx| handle_mouse_move(ws, ev, &sc2, cx));
-    let on_lu = cx.listener(move |ws, ev, _, cx| handle_left_up(ws, ev, &sc, cx));
+    let on_lu = cx.listener(move |ws, ev, _, cx| handle_left_up(ws, ev, &sc3, true, cx));
+    let on_lu_out = cx.listener(move |ws, ev, _, cx| handle_left_up(ws, ev, &sc, false, cx));
     let on_wh = cx.listener(move |ws, ev, _, cx| handle_wheel(ws, ev, g, cx));
     let sf = div().id("terminal-surface-canvas").flex_1().w_full();
     let sf = sf.relative().pad(TERM_PAD_X, TERM_PAD_Y).overflow_hidden();
@@ -1015,7 +1051,9 @@ pub fn render_terminal_stage(
     let sf = sf.when(view.term_cmd_hover_link, |e| e.cursor_pointer());
     let sf = sf.on_mouse_down(MouseButton::Left, on_ld);
     let sf = sf.on_mouse_move(on_mv).on_scroll_wheel(on_wh);
-    let sf = sf.on_mouse_up(MouseButton::Left, on_lu);
+    let sf = sf
+        .on_mouse_up(MouseButton::Left, on_lu)
+        .on_mouse_up_out(MouseButton::Left, on_lu_out);
     let sf = sf.on_mouse_down(MouseButton::Right, cx.listener(handle_right_down));
     let sf = sf.child(main_canvas).children(imgs);
     let sf = sf.opt(dock_el).opt(scroll_el).opt(menu_el);
@@ -1056,6 +1094,16 @@ pub fn render_terminal_stage(
     st.children(top).child(sf).opt(exited).into_any_element()
 }
 
+pub(crate) fn should_extend_existing_selection(
+    shift: bool,
+    mouse_tracking: bool,
+    selection_session_id: Option<&str>,
+    active_session_id: &str,
+    has_anchor: bool,
+) -> bool {
+    shift && !mouse_tracking && selection_session_id == Some(active_session_id) && has_anchor
+}
+
 pub(crate) fn compute_context_menu_origin(
     click_x: f32,
     click_y: f32,
@@ -1076,7 +1124,50 @@ pub(crate) fn compute_context_menu_origin(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_context_menu_origin;
+    use super::{compute_context_menu_origin, should_extend_existing_selection};
+
+    #[test]
+    fn shift_selection_never_extends_stale_anchor_under_mouse_tracking_or_other_session() {
+        // Normal non-mouse-tracking terminal (e.g. agy / shell): Shift+Click extends same-session anchor
+        assert!(should_extend_existing_selection(
+            true,
+            false,
+            Some("s-agy"),
+            "s-agy",
+            true
+        ));
+        // TUI mouse tracking (e.g. codex ?1003h): Shift is the mouse-capture override modifier, so
+        // Shift+Click/Drag must start a fresh selection instead of extending a previous anchor
+        assert!(!should_extend_existing_selection(
+            true,
+            true,
+            Some("s-codex"),
+            "s-codex",
+            true
+        ));
+        // Cross-session stale anchor from another tab must never extend into active session
+        assert!(!should_extend_existing_selection(
+            true,
+            false,
+            Some("s-agy"),
+            "s-codex",
+            true
+        ));
+        assert!(!should_extend_existing_selection(
+            false,
+            false,
+            Some("s-agy"),
+            "s-agy",
+            true
+        ));
+        assert!(!should_extend_existing_selection(
+            true,
+            false,
+            Some("s-agy"),
+            "s-agy",
+            false
+        ));
+    }
 
     #[test]
     fn context_menu_flips_above_bottom_and_left_of_right_edge() {

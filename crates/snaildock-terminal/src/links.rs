@@ -71,6 +71,62 @@ impl ScreenGrid {
         out
     }
 
+    pub(crate) fn extract_tui_inverse_selection(&self) -> Option<String> {
+        ret!(self.meta.mouse_tracking == 0 || self.rows == 0 || self.cols == 0 => None);
+        let mut inv_rows: Vec<(usize, bool, String, usize)> = Vec::new();
+        let (mut total_glyphs, mut non_space_glyphs) = (0usize, 0usize);
+        for vr in 0..self.rows {
+            let row = self.visible_row(vr);
+            let mut inv_cols = 0usize;
+            let mut line = String::new();
+            for (c, cell) in row.cells.iter().enumerate() {
+                if !cell.inverse() {
+                    continue;
+                }
+                inv_cols += 1;
+                if !cell.wide_continuation() {
+                    total_glyphs += 1;
+                    when!(cell.ch != ' ' => non_space_glyphs += 1);
+                    line.push(cell.ch);
+                } else if line.is_empty() && c > 0 && !row.cells[c - 1].wide_continuation() {
+                    total_glyphs += 1;
+                    when!(row.cells[c - 1].ch != ' ' => non_space_glyphs += 1);
+                    line.push(row.cells[c - 1].ch);
+                }
+            }
+            if inv_cols > 0 {
+                inv_rows.push((vr, row.wrapped, line, inv_cols));
+            }
+        }
+        ret!(inv_rows.is_empty() || (total_glyphs <= 1 && non_space_glyphs == 0) => None);
+        if inv_rows.len() == 1 {
+            let (vr, _, _, inv_cols) = inv_rows[0];
+            let edge_bar = vr == 0 || vr >= self.rows.saturating_sub(2);
+            ret!(edge_bar && inv_cols >= self.cols => None);
+        }
+        let mut out = String::new();
+        for (idx, (vr, wrapped, line, _)) in inv_rows.iter().enumerate() {
+            if idx > 0 {
+                let prev_vr = inv_rows[idx - 1].0;
+                if *vr > prev_vr + 1 {
+                    for mid in (prev_vr + 1)..*vr {
+                        if crate::types::row_is_blank(&self.visible_row(mid).cells) {
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+            let next_contiguous = inv_rows.get(idx + 1).is_some_and(|n| n.0 == vr + 1);
+            if *wrapped && next_contiguous {
+                out.push_str(line);
+            } else {
+                out.push_str(line.trim_end());
+                when!(idx + 1 < inv_rows.len() => out.push('\n'));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     pub(crate) fn extract_link_at_grid_cell(&self, row: usize, col: usize) -> Option<String> {
         ret!(row >= self.rows => None);
         let tbuf = self.abs_line_to_buf_idx(self.first_visible_abs_line() + row);

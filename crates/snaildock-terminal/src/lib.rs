@@ -516,5 +516,48 @@ mod tests {
             }
             panic!("missing prefork output: {:?}", pty.snapshot().plain_lines);
         };
+
+        #[test]
+        fn osc52_clipboard_and_tui_inverse_selection_extraction() => {
+            let mut g = grid(12, 60);
+            // BEL and ST OSC 52 writes, >8KB payload, and security ignore on "?" read query
+            feed(&mut g, b"\x1b]52;c;SGVsbG8gQ29kZXg=\x07");
+            eq(g.take_pending_osc52_clipboard().as_deref(), Some("Hello Codex"));
+            eq(g.take_pending_osc52_clipboard(), None);
+            let big = "代码规模测试 Line\n".repeat(700);
+            let big_seq = format!("\x1b]52;;{}\x1b\\", b64_encode(big.as_bytes()));
+            feed(&mut g, big_seq.as_bytes());
+            eq(g.take_pending_osc52_clipboard().as_deref(), Some(big.as_str()));
+            feed(&mut g, b"\x1b]52;c;?\x07");
+            eq(g.take_pending_osc52_clipboard(), None);
+
+            // Headless daemon grid must never retain OSC 52 clipboard buffers
+            let mut hg = grid(12, 60);
+            hg.headless = true;
+            feed(&mut hg, big_seq.as_bytes());
+            eq(hg.take_pending_osc52_clipboard(), None);
+
+            // TUI inverse-video selection extraction (Codex ?1003h mode)
+            feed(&mut g, b"\x1b[?1049h\x1b[?1003h\x1b[2J");
+            // Single-cell space block cursor must be ignored
+            feed(&mut g, b"\x1b[10;3H\x1b[7m \x1b[27m");
+            eq(g.extract_tui_inverse_selection(), None);
+            // Full-width bottom status bar must be ignored
+            let bar = " ".repeat(60);
+            feed(&mut g, format!("\x1b[10;3H \x1b[12;1H\x1b[7m{bar}\x1b[27m").as_bytes());
+            eq(g.extract_tui_inverse_selection(), None);
+            // Multi-row Codex inverse selection with Chinese + trailing space + footer hint
+            feed(
+                &mut g,
+                "\x1b[2J\x1b[2;6H\x1b[7mOpenAI Codex (v0.180.0) \x1b[3;1H     代码规模\x1b[10;1H\x1b[27m› Ask Codex\x1b[12;3H⌃c copy".as_bytes(),
+            );
+            eq(
+                g.extract_tui_inverse_selection().as_deref(),
+                Some("OpenAI Codex (v0.180.0)\n     代码规模"),
+            );
+            // Disabled when mouse_tracking == 0 (host owns selection instead)
+            feed(&mut g, b"\x1b[?1003l");
+            eq(g.extract_tui_inverse_selection(), None);
+        };
     }
 }

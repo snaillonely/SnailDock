@@ -106,14 +106,18 @@ fwd! { fn
     };
     fn apply_output_bytes(sink: &MuxSessionSink, bytes: &[u8]) => {
         ret!(bytes.is_empty());
-        let (buf, imgs) = {
+        let (buf, imgs, osc52) = {
             let mut g = sink.shared.grid.lock();
             g.feed_bytes_no_io(bytes, false);
-            let (imgs, active) = (g.take_pending_osc1337_images(), g.is_frame_buffering());
+            let (imgs, active, osc52) = (
+                g.take_pending_osc1337_images(),
+                g.is_frame_buffering(),
+                g.has_pending_osc52_clipboard(),
+            );
             when!(!active => g.record_visible_cursor());
-            (active, imgs)
+            (active, imgs, osc52)
         };
-        sink.shared.apply_chunk_post(buf, imgs);
+        sink.shared.apply_chunk_post(buf, imgs, osc52);
     };
     #[allow(clippy::too_many_arguments)]
     fn apply_attach_replay(

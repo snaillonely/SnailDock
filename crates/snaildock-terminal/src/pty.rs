@@ -330,24 +330,27 @@ fn run_local_pty_reader(
         let n = unsafe { libc::read(mfd, buf.as_mut_ptr() as *mut _, buf.len()) };
         if n > 0 {
             let chunk = &buf[..n as usize];
-            let (buf_on, reps, imgs) = {
+            let (buf_on, reps, imgs, osc52) = {
                 let mut g = sh.grid.lock();
                 let run = std::panic::AssertUnwindSafe(|| g.feed_bytes_collect_replies(chunk));
                 match std::panic::catch_unwind(run) {
                     Ok(reps) => {
-                        let (imgs, active) =
-                            (g.take_pending_osc1337_images(), g.is_frame_buffering());
+                        let (imgs, active, osc52) = (
+                            g.take_pending_osc1337_images(),
+                            g.is_frame_buffering(),
+                            g.has_pending_osc52_clipboard(),
+                        );
                         when!(!active => g.record_visible_cursor());
-                        (active, reps, imgs)
+                        (active, reps, imgs, osc52)
                     }
                     Err(_) => {
                         g.recover_after_parse_panic();
-                        (false, Vec::new(), Vec::new())
+                        (false, Vec::new(), Vec::new(), false)
                     }
                 }
             };
             when!(!reps.is_empty() => { let _ = rw.write(&reps); });
-            sh.apply_chunk_post(buf_on, imgs);
+            sh.apply_chunk_post(buf_on, imgs, osc52);
         } else if n < 0 && last_err_kind() == ErrorKind::Interrupted {
             continue;
         } else {
@@ -474,6 +477,9 @@ impl PtyTerminal {
         pub fn osc_cwd(&self) -> Option<String> => { let c = self.grid().cwd.clone(); (!c.is_empty()).then_some(c) };
         pub fn is_bracketed_paste(&self) -> bool => self.grid().bracketed_paste;
         pub fn is_in_alt_screen(&self) -> bool => self.grid().in_alt_screen;
+        pub fn is_mouse_tracking(&self) -> bool => self.grid().mouse_tracking != 0;
+        pub fn take_osc52_clipboard(&self) -> Option<String> => self.grid().take_pending_osc52_clipboard();
+        pub fn extract_tui_inverse_selection(&self) -> Option<String> => self.grid().extract_tui_inverse_selection();
         pub fn reset_terminal(&self) => { self.grid().reset_all(); self.shared.version.fetch_add(1, Ordering::Relaxed); };
         pub fn clear_screen(&self) => {
             let mut g = self.grid();
@@ -516,8 +522,9 @@ impl PtyTerminal {
         pub fn handle_mouse_event(&self, btn: u8, pressed: bool, motion: bool, shift: bool, alt: bool, ctrl: bool, c1: usize, r1: usize) -> bool => {
             ret!(shift => false);
             let (mode, sgr) = { let g = self.grid(); (g.mouse_tracking, g.sgr_mouse) };
-            ret!(mode == 0 || (motion && mode < 1002) => false);
-            let cb = btn + if motion { 32 } else { 0 } + if alt { 8 } else { 0 } + if ctrl { 16 } else { 0 };
+            ret!(mode == 0 || (motion && (mode < 1002 || (!pressed && mode < 1003))) => false);
+            let base = if motion && !pressed { 3 } else { btn };
+            let cb = base + if motion { 32 } else { 0 } + if alt { 8 } else { 0 } + if ctrl { 16 } else { 0 };
             let mut out = Vec::with_capacity(16);
             let ok = encode_mouse_seq(&mut out, sgr, cb, pressed || motion, c1.max(1), r1.max(1));
             when!(ok => self.write_input(&out));
@@ -819,13 +826,22 @@ mod tests {
         pty.handle_wheel(-1, 250, 5);
 
         feed(&pty, b"\x1b[?1002h\x1b[?1006h");
+        assert!(pty.is_mouse_tracking());
+        chk((0, false, true, false, false, false, 10, 5), false);
         chk((0, true, true, false, true, true, 10, 5), true);
         chk((0, false, false, false, false, false, 10, 5), true);
+        feed(&pty, b"\x1b[?1003h");
+        let _ = drain_pipe(rfd);
+        chk((0, false, true, false, false, false, 10, 5), true);
+        assert_eq!(String::from_utf8_lossy(&drain_pipe(rfd)), "\x1b[<35;10;5M");
         pty.handle_wheel(1, 10, 5);
         pty.handle_wheel(-1, 10, 5);
         assert!(String::from_utf8_lossy(&drain_pipe(rfd)).contains("\x1b[<64;10;5M"));
+        feed(&pty, b"\x1b]52;c;T3BlbkFJIENvZGV4\x07");
+        assert_eq!(pty.take_osc52_clipboard().as_deref(), Some("OpenAI Codex"));
+        assert_eq!(pty.take_osc52_clipboard(), None);
 
-        let alt_seq = b"\x1b[?1002l\x1b[?1006l\x1b[?1049h\x1b[?1007h\x1b[?1h";
+        let alt_seq = b"\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?1049h\x1b[?1007h\x1b[?1h";
         feed(&pty, alt_seq);
         assert!(pty.is_in_alt_screen() && pty.app_cursor_keys());
         pty.handle_wheel(1, 1, 1);

@@ -259,12 +259,20 @@ impl ScreenGrid {
                     0x07 => self.finish_osc(rep, false),
                     0x1b => self.state = ParseState::OscEsc,
                     _ => {
-                        let lim = if !self.osc_buf.starts_with(b"1337;") {
-                            8192
-                        } else if self.headless {
-                            64
+                        let lim = if self.osc_buf.starts_with(b"1337;") {
+                            if self.headless {
+                                64
+                            } else {
+                                4 << 20
+                            }
+                        } else if self.osc_buf.starts_with(b"52;") {
+                            if self.headless {
+                                64
+                            } else {
+                                2 << 20
+                            }
                         } else {
-                            4 << 20
+                            8192
                         };
                         when!(self.osc_buf.len() < lim => self.osc_buf.push(b));
                     }
@@ -308,6 +316,26 @@ impl ScreenGrid {
                     let s =
                         format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{t}");
                     self.queue_reply(s.as_bytes());
+                }
+                "52" if !self.headless => {
+                    if let Some((sel_targets, payload)) = rest.split_once(';') {
+                        let p = payload.trim();
+                        let targets_clip = sel_targets.is_empty()
+                            || sel_targets
+                                .bytes()
+                                .any(|b| matches!(b, b'c' | b's' | b'p' | b'0'));
+                        if targets_clip && p != "?" {
+                            if p.is_empty() {
+                                self.pending_osc52_clipboard = Some(String::new());
+                            } else if let Some(bytes) =
+                                crate::mux_protocol::decode_base64_bytes(p.as_bytes(), true)
+                            {
+                                if let Ok(text) = String::from_utf8(bytes) {
+                                    self.pending_osc52_clipboard = Some(text);
+                                }
+                            }
+                        }
+                    }
                 }
                 "133" => self.dispatch_osc133(rest),
                 "1337" if !self.headless => {
